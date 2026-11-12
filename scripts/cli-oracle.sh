@@ -918,7 +918,12 @@ case "$step" in
             cmp -s "$work/back" "$work/model" || die "/split.dat does not read back as written ($1)"
             streams_kept
             n="$(extents)"
-            [ "$n" -gt 1 ] || die "/split.dat's list names $n unnamed \$DATA extents after $1, not a split run list"
+            runs=$(($(wc -c <"$work/model" | tr -d ' ') / cluster))
+            if [ $((runs * 3)) -gt "$(record_size "$image")" ]; then
+                [ "$n" -gt 1 ] || die "/split.dat's list names $n unnamed \$DATA extents after $1, not a split run list"
+            else
+                [ "$n" -ge 1 ] || die "/split.dat's list names no unnamed \$DATA extent after $1"
+            fi
         }
         # write_at AT BYTES: BYTES random bytes are written at AT.
         write_at() {

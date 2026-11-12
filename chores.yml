@@ -698,7 +698,7 @@ tasks:
     # 30 with positioned writes (#656); 31 with import (#1079); 34, the
     # group's count, with the object ID, timestamp and security id
     # scenarios (#1065).
-    deps: [cli:install]
+    deps: [cli:install, build:cli]
     cmds:
       - 'bash ../rust-fs-core/scripts/tier.sh --refuse-skips cli-host -- python3 scripts/fs-windows-test-harness/run-host-steps --group cli --floor 34'
 
