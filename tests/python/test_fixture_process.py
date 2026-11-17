@@ -90,6 +90,35 @@ class FixtureProcess(unittest.TestCase):
         time.sleep(3.5)
         self.assertFalse(marker.exists(), "the owned descendant outlived the watchdog")
 
+    def test_timeout_kills_orphans_started_up_to_the_deadline(self):
+        # Until the deadline the fixture starts intermediate processes in a
+        # tight loop. Each starts a leaf and exits at once, so every leaf
+        # but the last is an orphan before the watchdog fires. A kill that
+        # walks parent links from the fixture process (taskkill /T) cannot
+        # reach an orphan; only ownership taken at creation (a Windows job
+        # object, a POSIX process group) can.
+        leaves = self.work / "leaves"
+        leaves.mkdir()
+        orphaned = self.work / "first orphan started"
+        leaf = "import pathlib,sys,time; time.sleep(3); pathlib.Path(sys.argv[1]).write_text('alive')"
+        middle = f"import subprocess,sys; subprocess.Popen([sys.executable, '-c', {leaf!r}, sys.argv[1]])"
+        source = (
+            "import pathlib,subprocess,sys\n"
+            f"leaves = pathlib.Path({str(leaves)!r})\n"
+            "started = 0\n"
+            "while True:\n"
+            f"    subprocess.run([sys.executable, '-c', {middle!r}, str(leaves / f'leaf {{started}}')])\n"
+            "    started += 1\n"
+            "    if started == 1:\n"
+            f"        pathlib.Path({str(orphaned)!r}).write_text('orphaned')\n"
+        )
+        result = self.run_child(source, timeout=1)
+        self.assertEqual(result.returncode, 124, result.stdout + result.stderr)
+        self.assertTrue(orphaned.exists(), "no orphan was started before the deadline")
+        time.sleep(5)
+        survivors = sorted(path.name for path in leaves.iterdir())
+        self.assertEqual(survivors, [], "orphaned descendants outlived the watchdog")
+
     def test_invalid_timeout_is_refused(self):
         result = self.run_child("raise SystemExit('must not run')", timeout=0)
         self.assertEqual(result.returncode, 2)
