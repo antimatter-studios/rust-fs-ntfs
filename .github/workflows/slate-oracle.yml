@@ -140,10 +140,16 @@ jobs:
         env:
           CARGO_BUILD_JOBS: 2
         run: cargo build --locked --profile test-opt --features cli --bin rust-fs-ntfs
+      - name: Prove the Slate fixture watchdog interrupts a blocked phase
+        shell: pwsh
+        run: python tests/python/test_fixture_process.py FixtureProcess.test_powershell_phase_deadline_covers_uninterruptible_storage
       - name: Format the cases and grade each with Windows chkdsk
         shell: pwsh
         run: >-
-          ./test-disks/build-slate-oracle-cases.ps1
+          python scripts/run-fixture-process.py --watch-phases --timeout-seconds 900
+          --log-dir tmp/slate-fixture-process
+          --lifecycle tmp/slate-fixture-process/lifecycle.log
+          -- pwsh -NoProfile -File test-disks/build-slate-oracle-cases.ps1
           -Cli target/test-opt/rust-fs-ntfs.exe
           -OutDir tmp/slate-oracle
           -WriterCases tmp/writer-input/slate-writer/captures.tsv
@@ -156,6 +162,7 @@ jobs:
           path: |
             tmp/slate-oracle/cases.tsv
             tmp/slate-oracle/lab-source.json
+            tmp/slate-fixture-process/
             tmp/slate-oracle/writer-captures.tsv
             tmp/slate-oracle/images/*.img
             tmp/slate-oracle/*.mkfs.json
@@ -303,7 +310,10 @@ jobs:
       - name: Grade each Slate-written copy with read-only Windows chkdsk
         shell: pwsh
         run: >-
-          ./test-disks/build-slate-oracle-cases.ps1
+          python scripts/run-fixture-process.py --watch-phases --timeout-seconds 900
+          --log-dir tmp/slate-write-fixture-process
+          --lifecycle tmp/slate-write-fixture-process/lifecycle.log
+          -- pwsh -NoProfile -File test-disks/build-slate-oracle-cases.ps1
           -OutDir tmp/slate-write-grades
           -SlateWrites tmp/slate-writes-input/writes/slate-writes.tsv
           -SlateWriteImages tmp/slate-writes-input/writes/images
@@ -319,5 +329,6 @@ jobs:
             tmp/slate-write-grades/windows-alloc/
             tmp/slate-write-grades/windows-acl/
             tmp/slate-write-grades/windows-read-diag/
+            tmp/slate-write-fixture-process/
           if-no-files-found: error
           retention-days: 14

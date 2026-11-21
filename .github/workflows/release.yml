@@ -74,7 +74,18 @@ jobs:
           cargo install --locked --path $env:RUNNER_TEMP/rust-img-vhd --features cli --bin rust-img-vhd
       - name: Build Windows-authored fixtures
         shell: pwsh
-        run: pwsh -File test-disks/build-windows-native-read-fixtures.ps1
+        run: >-
+          python scripts/run-fixture-process.py --watch-phases --timeout-seconds 900
+          --log-dir tmp/native-fixture-process
+          --lifecycle tmp/native-fixture-process/lifecycle.log
+          -- pwsh -NoProfile -File test-disks/build-windows-native-read-fixtures.ps1
+      - name: Retain native fixture watchdog diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ntfs-native-fixture-watchdog
+          path: tmp/native-fixture-process/
+          if-no-files-found: warn
       - name: Measure which names Win32 can create as files
         shell: pwsh
         run: pwsh -File test-disks/measure-win32-names.ps1
