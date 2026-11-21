@@ -20,7 +20,7 @@ class FixtureProcess(unittest.TestCase):
         self.logs = self.work / "logs"
         self.lifecycle = self.work / "lifecycle.log"
 
-    def run_child(self, source, timeout=10, executable=None):
+    def run_child(self, source, timeout=10, executable=None, watch_phases=False):
         executable = executable or sys.executable
         suffix = ".ps1" if pathlib.Path(executable).stem == "pwsh" else ".py"
         script = self.work / ("child fixture" + suffix)
@@ -31,7 +31,7 @@ class FixtureProcess(unittest.TestCase):
         return subprocess.run(
             [sys.executable, str(RUNNER), "--timeout-seconds", str(timeout),
              "--log-dir", str(self.logs), "--lifecycle", str(self.lifecycle),
-             "--", *arguments],
+             *(["--watch-phases"] if watch_phases else []), "--", *arguments],
             capture_output=True, text=True, timeout=25,
         )
 
@@ -51,6 +51,23 @@ class FixtureProcess(unittest.TestCase):
         self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
         self.assertEqual(self.report()["exit_code"], 7)
         self.assertIn("native failed", (self.logs / "stderr.log").read_text())
+
+    def test_phase_deadline_ends_the_producer_before_its_overall_deadline(self):
+        source = (
+            "import json,os,pathlib,time\n"
+            "phase = {'id': 'phase-7', 'name': 'win-read', 'seconds': 1}\n"
+            "state = pathlib.Path(os.environ['NTFS_FIXTURE_PHASE_STATE'])\n"
+            "state.write_text(json.dumps(phase))\n"
+            "time.sleep(0.5)\n"
+            "state.write_text('{')\n"
+            "time.sleep(30)\n"
+        )
+        started = time.monotonic()
+        result = self.run_child(source, timeout=15, watch_phases=True)
+        self.assertEqual(result.returncode, 124, result.stdout + result.stderr)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(self.report()["timed_out_phase"], "win-read")
+        self.assertIn("win-read", result.stderr)
 
     def test_uninterruptible_phase_is_killed_and_retains_its_last_phase(self):
         pwsh = shutil.which("pwsh")
@@ -73,6 +90,24 @@ class FixtureProcess(unittest.TestCase):
         self.assertIsNotNone(self.report()["exit_code"])
         self.assertIn("phase=blocking-storage state=started", self.lifecycle.read_text())
         self.assertIn("phase=blocking-storage state=started", result.stderr)
+
+    def test_powershell_phase_deadline_covers_uninterruptible_storage(self):
+        pwsh = shutil.which("pwsh")
+        self.assertIsNotNone(pwsh, "install PowerShell with chore setup:tools")
+        helper = str(ROOT / "test-disks/windows-fixture.ps1").replace("'", "''")
+        source = (
+            "$ErrorActionPreference = 'Stop'\n"
+            f". '{helper}'\n"
+            "Write-FixturePhase test-fixture attach\n"
+            "Invoke-FixturePhase -PhaseName attach -PhaseTimeoutSeconds 1 -PhaseAction {\n"
+            "    [Threading.Thread]::Sleep(30000)\n"
+            "}\n"
+        )
+        result = self.run_child(source, timeout=20, executable=pwsh, watch_phases=True)
+        self.assertEqual(result.returncode, 124, result.stdout + result.stderr)
+        self.assertEqual(self.report()["timed_out_phase"], "attach")
+        self.assertLess(self.report()["elapsed_seconds"], 15)
+        self.assertIn("test-fixture attach", self.lifecycle.read_text())
 
     def test_timeout_kills_descendants_not_just_the_parent(self):
         marker = self.work / "descendant survived"
