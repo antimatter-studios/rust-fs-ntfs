@@ -1370,8 +1370,6 @@ mod tests {
         apply_fixup_on_read(&mut fixed, 4096).unwrap();
     }
 
-    /// The writers must preserve Windows' 512-byte USA layout on 4Kn
-    /// media, including when the FILE record itself is only 1024 bytes.
     #[test]
     fn a_512_byte_stride_record_smaller_than_sector_is_written() {
         let mut record = protected_record(1024, 512);
