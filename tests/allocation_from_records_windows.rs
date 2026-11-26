@@ -338,3 +338,50 @@ fn destroyed_records_are_named_and_record_zero_is_walked_through_the_mirror() {
     .unwrap();
     assert!(damaged.derive_allocation(&guess, fixture.clusters).is_err());
 }
+
+#[test]
+fn undecodable_and_out_of_volume_runs_are_reported_and_leave_it_incomplete() {
+    let fixture = fixture();
+    let volume = fixture.volume(fixture.bytes.clone());
+    let map = fixture.map(&volume);
+
+    // A volume that ends half way: the runs past it are named.
+    let half = volume
+        .derive_allocation(&map, fixture.clusters / 2)
+        .unwrap();
+    assert!(!half.complete);
+    assert!(!half.outside.is_empty());
+    assert!(half
+        .ranges
+        .iter()
+        .all(|&(first, count)| first + count <= fixture.clusters / 2));
+
+    // $Bitmap's mapping pairs no longer decode.
+    let record = volume.read_mapped_record(&map, BITMAP_RECORD).unwrap();
+    let data = record
+        .attributes
+        .iter()
+        .find(|a| a.type_code == fs_ntfs::attr_io::AttrType::Data as u32)
+        .unwrap();
+    let mut fixed = record.fixed.clone().unwrap();
+    let pairs = data.offset
+        + usize::from(u16::from_le_bytes([
+            fixed[data.offset + 0x20],
+            fixed[data.offset + 0x21],
+        ]));
+    fixed[pairs] = 0xff;
+    fs_ntfs::mft_io::apply_fixup_on_write(&mut fixed, fixture.boot.bytes_per_sector).unwrap();
+    let mut bytes = fixture.bytes.clone();
+    bytes.write(record.offset, &fixed);
+    let damaged = fixture.volume(bytes);
+    let derived = damaged
+        .derive_allocation(&fixture.map(&damaged), fixture.clusters)
+        .unwrap();
+    assert!(!derived.complete);
+    assert!(
+        derived.damaged.iter().any(|d| d.record == BITMAP_RECORD),
+        "{:?} {:?}",
+        derived.damaged,
+        derived.unreadable
+    );
+}
