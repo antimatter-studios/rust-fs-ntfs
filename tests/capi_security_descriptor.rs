@@ -88,17 +88,20 @@ fn malformed_input_is_located_from_the_descriptor_start() {
     b[20] = 2;
     let (rc, _, e) = parse(&b);
     assert_eq!((rc, e.offset, e.kind), (-1, 20, 7));
+    assert_eq!((e.component, e.ace_index), (1, -1), "owner");
     // The second ACE claims more than AclSize holds.
     let mut b = descriptor();
     b[66] = 12;
     let (rc, _, e) = parse(&b);
     assert_eq!((rc, e.offset, e.kind), (-1, 66, 9));
+    assert_eq!((e.component, e.ace_index), (4, 1), "second DACL ACE");
     // The first ACE's SID is malformed: framing parses, its fields do not.
     let mut b = descriptor();
     b[49] = 16;
     assert_eq!(parse(&b).0, 0);
     let (rc, _, e) = ace(&b, 0, 0);
     assert_eq!((rc, e.offset, e.kind), (-1, 49, 8));
+    assert_eq!((e.component, e.ace_index), (4, 0), "first DACL ACE");
 }
 
 #[test]
