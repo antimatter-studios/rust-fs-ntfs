@@ -237,6 +237,16 @@ jobs:
         if: always()
         shell: pwsh
         run: ./test-disks/slate-guest-writes.ps1 -Phase grading-end
+      # An artifact of its own: beside tmp/slate-oracle/ it would move the
+      # cases artifact's root up to tmp/.
+      - name: Retain Slate case watchdog diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: slate-case-fixture-watchdog-${{ github.sha }}-${{ matrix.shard }}
+          path: tmp/slate-fixture-process/
+          if-no-files-found: warn
+          retention-days: 7
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -245,7 +255,6 @@ jobs:
             tmp/slate-oracle/cases.shard-*.tsv
             tmp/slate-oracle/case-order.txt
             tmp/slate-oracle/lab-source.json
-            tmp/slate-fixture-process/
             tmp/slate-oracle/writer-captures.tsv
             tmp/slate-oracle/images/*.img
             tmp/slate-oracle/*.mkfs.json
@@ -464,6 +473,14 @@ jobs:
           -SlateWrites tmp/slate-writes-input/writes/slate-writes.tsv
           -SlateWriteImages tmp/slate-writes-input/writes/images
           -MoveWriterInputs
+      - name: Retain Slate write-grading watchdog diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: slate-write-fixture-watchdog-${{ github.sha }}
+          path: tmp/slate-write-fixture-process/
+          if-no-files-found: warn
+          retention-days: 14
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -476,6 +493,5 @@ jobs:
             tmp/slate-write-grades/windows-alloc/
             tmp/slate-write-grades/windows-acl/
             tmp/slate-write-grades/windows-read-diag/
-            tmp/slate-write-fixture-process/
           if-no-files-found: error
           retention-days: 14
