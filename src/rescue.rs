@@ -128,6 +128,11 @@ pub enum ReadFailure {
 pub trait RescueSource {
     /// The source's length in bytes.
     fn size(&self) -> u64;
+    /// The logical sector size a block device reports, which the scan then
+    /// works in. `None` for a source that is not a device, an image file.
+    fn logical_sector_size(&self) -> Option<u32> {
+        None
+    }
     /// Fill `buf` from `offset`. On failure the contents of `buf` are not
     /// to be trusted, even where the source wrote some of it.
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), ReadFailure>;
