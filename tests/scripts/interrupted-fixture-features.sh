@@ -16,9 +16,9 @@ chores = (root / "chores.yml").read_text()
 test_name = "a_dry_run_plans_the_writes_that_reach_what_windows_recovered_and_makes_none"
 checks = [
     (
-        manifest["profile"].get("test-opt") == {"inherits": "dev", "lto": False}
+        manifest["profile"].get("test-opt") == {"inherits": "dev", "lto": False, "debug": False}
         and manifest["profile"]["dev"].get("opt-level") == 1,
-        "test-opt inherits dev's opt-level 1 and default codegen units without LTO",
+        "test-opt inherits dev's opt-level 1 and default codegen units without LTO or debug info",
     ),
     (
         manifest["profile"]["release"]
