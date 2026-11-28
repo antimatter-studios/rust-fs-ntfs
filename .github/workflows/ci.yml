@@ -147,6 +147,9 @@ jobs:
         with:
           name: ntfs-windows-native-read-fixtures
           path: test-disks
+      # The images arrive dense, and most of each is zeros.
+      - name: Make the downloaded images sparse, their SHA-256 unchanged
+        run: bash scripts/sparse-fixtures.sh test-disks
       - name: Python client agrees with fsutil fsinfo ntfsinfo
         env:
           FS_NTFS_SHARED_LIB: ${{ github.workspace }}/target/test-opt/libfs_ntfs.so
@@ -1891,6 +1894,9 @@ jobs:
         with:
           name: ntfs-windows-native-read-fixtures
           path: test-disks
+      # The images arrive dense, and most of each is zeros.
+      - name: Make the downloaded images sparse, their SHA-256 unchanged
+        run: bash scripts/sparse-fixtures.sh test-disks
       # The Windows checkpoint captures these two steps read are pinned
       # (test-disks/logfile-checkpoint-captures.json): snapshots of a volume
       # Windows is writing hold whatever the timing gave them, so a live
@@ -2986,6 +2992,9 @@ jobs:
         with:
           name: ntfs-windows-native-read-fixtures
           path: test-disks
+      # The images arrive dense, and most of each is zeros.
+      - name: Make the downloaded images sparse, their SHA-256 unchanged
+        run: bash scripts/sparse-fixtures.sh test-disks
       # Volumes Windows formatted and wrote, read by the installed fs.ntfs
       # and compared with the hashes and link targets Windows reported; and
       # volumes fs.ntfs wrote, read by ntfs-3g.
