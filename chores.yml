@@ -734,14 +734,9 @@ tasks:
     cmds:
       - |
         set -u
-        out=$(cargo test --profile test-opt --locked --features cli,harness -- --ignored 2>&1)
-        printf '%s\n' "$out" | grep -E '^test .* \.\.\. (ok|FAILED)' || true
-        passed=$(printf '%s\n' "$out" | grep -cE '^test .* \.\.\. ok' || true)
-        if [ "${passed:-0}" -gt 0 ]; then
-            echo "test:ignored: $passed ignored test(s) PASSED -- the defect each documents is fixed; drop its #[ignore]" >&2
-        else
-            echo "test:ignored: every ignored test still fails, which is what 'known defect' means"
-        fi
+        mkdir -p tmp/logs
+        cargo test --profile test-opt --locked --features cli,harness -- --ignored > tmp/logs/ignored.log 2>&1
+        bash scripts/ignored-report.sh tmp/logs/ignored.log
 
   check:semver:
     desc: Refuse a public-API break the version in Cargo.toml does not declare
