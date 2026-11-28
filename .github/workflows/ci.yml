@@ -1906,8 +1906,10 @@ jobs:
         timeout-minutes: 10
         env:
           CARGO_BUILD_JOBS: 2
+        # The same target directory as the compare scripts, so the oracle
+        # and its dependencies are built once in this job, not twice.
         run: |
-          nice -n 10 cargo test --locked --manifest-path scripts/logfile-record-oracle/Cargo.toml --test checkpoint_identity
+          nice -n 10 cargo test --locked --manifest-path scripts/logfile-record-oracle/Cargo.toml --target-dir tmp/logfile-record-oracle/target --test checkpoint_identity
           bash scripts/compare-logfile-record-type.sh
       - name: Compare independently varied native records and explicit checkpoint length
         if: ${{ !cancelled() }}
