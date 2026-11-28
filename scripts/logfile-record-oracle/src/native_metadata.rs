@@ -53,7 +53,7 @@ fn varied(
         .find(|r| matches!(r.body, ntfslog::Body::Checkpoint(_)))
         .ok_or("native-metadata precondition: no independent checkpoint")?;
     let base = metadata(checkpoint);
-    let mut selected = vec![*checkpoint];
+    let mut selected = vec![checkpoint];
     // One independently decoded witness per varying field; no production lookup
     // participates. Zero values are ordinary observations, never filtered out.
     for (field, value) in base.iter().enumerate() {
