@@ -93,7 +93,7 @@ if grep -Eq 'needs:|vagrant up|chore (test|linux:up|vm:up)' <<<"$box_cache_witho
 else
     ok
 fi
-grep -q "CI_GATE_NON_GATING='asan asan-gate box-cache box-cache-gate validate-mkfs-windows validate-mkfs-windows-gate ci-ok-gate'" "$ROOT/chores.yml" && ok || bad "main-only box cache is not declared non-gating"
+grep -q "CI_GATE_NON_GATING='asan asan-gate box-cache box-cache-gate cargo-cache cargo-cache-gate validate-mkfs-windows validate-mkfs-windows-gate ci-ok-gate'" "$ROOT/chores.yml" && ok || bad "main-only box cache is not declared non-gating"
 ci_ok="$(sed -n '/^  ci-ok:/,$p' "$CI")"
 if grep -q 'needs:.*box-cache' <<<"$ci_ok"; then
     bad "box cache must not lengthen the merge queue path"

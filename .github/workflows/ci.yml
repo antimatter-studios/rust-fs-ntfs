@@ -218,13 +218,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-deps-${{ runner.os }}-${{ runner.arch }}-
       - name: Run the unchanged readonly test through the existing suite tier
         run: |
           bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- \
@@ -293,16 +295,16 @@ jobs:
         with:
           toolchain: "1.95.0"
           components: rustfmt, clippy
-      - name: Cache cargo registry
-        uses: actions/cache@v4
+      - name: Restore the Cargo dependencies main saved
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          # runner.arch: both Linux legs report runner.os == Linux, and a
-          # shared key would restore one architecture's target/ on the other.
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-deps-${{ runner.os }}-${{ runner.arch }}-
       - run: cargo fmt --check
 
       - name: Retain independent physical positions in the immutable Windows log
@@ -508,7 +510,8 @@ jobs:
               exit 1
           fi
       # The same features as the step above, so it reuses that build. Measured
-      # 5 executed on 2026-11-04; the floor catches the drop to zero.
+      # 5 executed on 2026-11-04; the floor catches the drop to zero. The 5
+      # include the unordered-target refusals for #1253.
       - name: fixture-free copy-repair tests with an executed-test floor
         run: |
           bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features cli,harness --test repair_plan_copy
@@ -516,16 +519,6 @@ jobs:
           echo "tests executed: $n (floor 5)"
           if [ "$n" -lt 5 ]; then
               echo "::error::only $n tests executed, floor is 5 -- 5 ran on 2026-11-04, and a run that executes less than that stopped early rather than passed"
-              exit 1
-          fi
-
-      - name: fixture-free copy-repair tests with an executed-test floor
-        run: |
-          bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features cli,harness --test repair_plan_copy
-          n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/suite.log | awk '{s+=$4} END{print s+0}')
-          echo "tests executed: $n (floor 5)"
-          if [ "$n" -lt 5 ]; then
-              echo "::error::only $n tests executed, floor is 5 -- 5 tests are required on 2026-11-04, including the unordered-target refusals for #1253"
               exit 1
           fi
 
@@ -689,16 +682,16 @@ jobs:
         with:
           toolchain: "1.95.0"
           components: rustfmt, clippy
-      - name: Cache cargo registry
-        uses: actions/cache@v4
+      - name: Restore the Cargo dependencies main saved
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          # runner.arch: both Linux legs report runner.os == Linux, and a
-          # shared key would restore one architecture's target/ on the other.
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-deps-${{ runner.os }}-${{ runner.arch }}-
       - run: cargo fmt --check
 
       - name: cargo clippy
@@ -741,7 +734,8 @@ jobs:
               exit 1
           fi
       # The same features as the step above, so it reuses that build. Measured
-      # 5 executed on 2026-11-04; the floor catches the drop to zero.
+      # 5 executed on 2026-11-04; the floor catches the drop to zero. The 5
+      # include the unordered-target refusals for #1253.
       - name: fixture-free copy-repair tests with an executed-test floor
         run: |
           bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features cli,harness --test repair_plan_copy
@@ -749,16 +743,6 @@ jobs:
           echo "tests executed: $n (floor 5)"
           if [ "$n" -lt 5 ]; then
               echo "::error::only $n tests executed, floor is 5 -- 5 ran on 2026-11-04, and a run that executes less than that stopped early rather than passed"
-              exit 1
-          fi
-
-      - name: fixture-free copy-repair tests with an executed-test floor
-        run: |
-          bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features cli,harness --test repair_plan_copy
-          n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/suite.log | awk '{s+=$4} END{print s+0}')
-          echo "tests executed: $n (floor 5)"
-          if [ "$n" -lt 5 ]; then
-              echo "::error::only $n tests executed, floor is 5 -- 5 tests are required on 2026-11-04, including the unordered-target refusals for #1253"
               exit 1
           fi
 
@@ -974,14 +958,16 @@ jobs:
           toolchain: "1.95.0"
       # Full manual, merge-group and tag runs share the dedicated oracle's
       # descriptor/rights/hash contract. ci-ok directly needs this job.
-      - name: Cache the Windows fixture Rust builds
-        uses: actions/cache@v4
+      - name: Restore the Cargo dependencies main saved
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-${{ runner.arch }}-fixtures-cargo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-deps-${{ runner.os }}-${{ runner.arch }}-
       - name: Check out rust-fs-core at the sibling pin
         shell: bash
         run: |
@@ -1318,7 +1304,7 @@ jobs:
           $m = Get-Content -Raw $env:NTFS_I30_SLACK_MANIFEST | ConvertFrom-Json
           $h = (Get-FileHash $env:NTFS_I30_SLACK_IMAGE -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($h -ne $m.image_sha256) { throw "image $h is not the captured $($m.image_sha256)" }
-          cargo test --profile test-opt --locked --lib --features windows-i30-oracle index_slack::windows_capture
+          cargo test --locked --lib --features windows-i30-oracle index_slack::windows_capture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # The capture writes its manifest and raw-scan diagnostic before it
       # judges PRECONDITION i30-raw-deleted-candidate, so a failed capture or
@@ -1483,14 +1469,16 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
-      - name: Cache the Windows fixture Rust builds
-        uses: actions/cache@v4
+      - name: Restore the Cargo dependencies main saved
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-${{ runner.arch }}-fixtures-cargo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-deps-${{ runner.os }}-${{ runner.arch }}-
       # ntfs-cli-read.sha256.tsv names the files the 4Kn volume holds.
       - name: Download Windows-authored native read fixtures
         uses: actions/download-artifact@v4
@@ -1887,14 +1875,16 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
-      - name: Cache cargo registry
-        uses: actions/cache@v4
+      - name: Restore the Cargo dependencies main saved
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-integration-${{ hashFiles('**/Cargo.lock') }}
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-deps-${{ runner.os }}-${{ runner.arch }}-
       # Fixture toolchain: ntfs-3g ships both mkntfs (format) and ntfs-3g
       # (loop-mount), the only tools the fixture builder needs. ntfs-3g is
       # used ONLY to author the fixtures — the test binary reads the images
@@ -2156,15 +2146,17 @@ jobs:
         if: steps.nightly.outcome != 'success'
         run: |
           echo "::notice::${ASAN_TOOLCHAIN} could not be installed, so nothing was sanitized in this run. This job is advisory and stays green; bump ASAN_TOOLCHAIN in ci.yml."
-      - name: Cache cargo registry
+      - name: Restore the Cargo dependencies main saved
         if: steps.nightly.outcome == 'success'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: asan-${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-deps-${{ runner.os }}-${{ runner.arch }}-
       - name: Run unit tests under ASan
         # No continue-on-error: a finding here is the job's whole output.
         if: steps.nightly.outcome == 'success'
@@ -2973,14 +2965,16 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
-      - name: Cache cargo registry
-        uses: actions/cache@v4
+      - name: Restore the Cargo dependencies main saved
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-${{ runner.arch }}-cli-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-deps-${{ runner.os }}-${{ runner.arch }}-
       # man-db: tests/cli/test-docs.sh finds each page with `man -w`, from
       # PATH, as a user would. ntfs-3g: its own tools read what fs.ntfs
       # wrote (tests/cli-oracle/test-ntfs3g.sh), a second, independent
@@ -3031,6 +3025,91 @@ jobs:
           name: test-logs-cli
           path: tmp/logs/*.log
           if-no-files-found: error
+
+  cargo-cache-gate:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: antimatter-vps-gate
+    timeout-minutes: 1
+    outputs:
+      linux-x64: ${{ steps.pick-linux-x64.outputs.runner }}
+      linux-arm64: ${{ steps.pick-linux-arm64.outputs.runner }}
+      windows-x64: ${{ steps.pick-windows-x64.outputs.runner }}
+    steps:
+      - id: pick-linux-x64
+        run: runner-gate pick linux-x64
+      - id: pick-linux-arm64
+        run: runner-gate pick linux-arm64
+      - id: pick-windows-x64
+        run: runner-gate pick windows-x64
+
+  # THE ONLY WRITER OF THE CARGO CACHES (#1439). A cache saved on a pull
+  # request or merge-queue ref is visible to that ref alone, so every job
+  # saving its own filled the repository's cache limit with copies nothing
+  # else could read, and they evicted each other. A cache saved on main is
+  # readable by every ref. This job saves registry sources and compiled
+  # dependencies, one key per platform; every other job only restores it.
+  # tests/scripts/ci-cargo-cache.sh holds that.
+  cargo-cache:
+    name: Cargo dependency cache on main (${{ matrix.os }})
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: cargo-cache-gate
+    runs-on: ${{ needs.cargo-cache-gate.outputs[matrix.os] }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [linux-x64, linux-arm64, windows-x64]
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        run: bash scripts/apt-ubuntu.sh build-essential
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95.0"
+          components: clippy
+      # No restore-keys: a new key is built from nothing, so a dependency
+      # that left the lockfile does not ride along for ever.
+      - name: Look for this lockfile's cache
+        id: cargo
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          lookup-only: true
+      # `--lib --no-run` compiles every dependency, dev-dependencies
+      # included, and links one test program, not the integration tests.
+      - name: Build the dependencies
+        if: steps.cargo.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --features cli,harness --lib --no-run
+          cargo test --profile test-opt --locked --features cli,harness --lib --no-run
+          cargo clippy --locked --all-targets --features cli,harness
+      - name: Remove this crate's own artifacts
+        if: steps.cargo.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clean --locked -p rust-fs-ntfs
+          cargo clean --locked --profile test-opt -p rust-fs-ntfs
+      - name: Save the Cargo dependencies
+        if: steps.cargo.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
 
   box-cache-gate:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -3150,8 +3229,9 @@ jobs:
       - name: KVM, QEMU, virtiofsd and Vagrant
         id: vm-host
         run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
-      - name: Cache the Vagrant box
-        uses: actions/cache@v4
+      # Restore only: box-cache on main is the one writer (#1439).
+      - name: Restore the Vagrant box main saved
+        uses: actions/cache/restore@v4
         with:
           path: ~/.vagrant.d/boxes
           key: ${{ steps.vm-host.outputs.box-cache-key }}
@@ -3159,14 +3239,16 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
-      - name: Cache cargo registry
-        uses: actions/cache@v4
+      - name: Restore the Cargo dependencies main saved
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-${{ runner.arch }}-kernel-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-deps-${{ runner.os }}-${{ runner.arch }}-
       - name: chore test:kernel
         id: tier
         run: chore test:kernel
@@ -3230,14 +3312,16 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-semver-checks@${{ env.CARGO_SEMVER_CHECKS_VERSION }}
-      - name: Cache cargo registry
-        uses: actions/cache@v4
+      - name: Restore the Cargo dependencies main saved
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-semver-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-deps-${{ runner.os }}-${{ runner.arch }}-
       - name: chore check:semver
         run: chore check:semver
 

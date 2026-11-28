@@ -45,6 +45,12 @@ def validate(configuration):
         for job_name, job in workflow["jobs"].items():
             if name == "ci.yml" and job_name in ("box-cache", "box-cache-gate"):
                 continue
+            # The Cargo cache writer runs on main alone (#1439). Only that
+            # exact condition is excused; tests/scripts/ci-cargo-cache.sh
+            # holds what the job does.
+            if (name == "ci.yml" and job_name in ("cargo-cache", "cargo-cache-gate")
+                    and job.get("if") == "github.event_name == 'push' && github.ref == 'refs/heads/main'"):
+                continue
             # !cancelled() is a lifecycle gate, not a filter: the job runs
             # after a failed dependency (always() does too) and is skipped
             # only when the run itself was cancelled. Anything narrower fails.
