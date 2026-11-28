@@ -107,7 +107,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::raw::{c_int, c_void};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// The SHA-256 of each decompressed partition after bootstrap-only removal.
 const PARTITIONS: [(&str, &str); 30] = [
@@ -241,15 +241,100 @@ fn hex_sha256(bytes: &(impl TestDigest + ?Sized)) -> String {
         .collect()
 }
 
+/// The partition `name`, decompressed once for this whole test program and
+/// shared by every test that only reads it.
+///
+/// Every test used to run `gzip -dc` for each partition it touched, 133 MB
+/// each time, and eight tests at a time held more than 18 copies at once
+/// (4.9 GB of a CI runner's 10 GiB work volume). Now each partition is
+/// decompressed once, with its zero blocks left as holes, and checked once
+/// for its length and its recorded SHA-256. It is read-only on Unix, so a
+/// test that writes to it by mistake, run as anyone but root, fails instead
+/// of changing what the tests after it read. A test that writes takes its
+/// own copy, [`unpack`].
+fn shared(name: &str) -> String {
+    static SHARED: Mutex<BTreeMap<String, Arc<OnceLock<String>>>> = Mutex::new(BTreeMap::new());
+    let cell = SHARED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry(name.to_string())
+        .or_default()
+        .clone();
+    cell.get_or_init(|| decompress(name)).clone()
+}
+
+fn decompress(name: &str) -> String {
+    let path = common::shared_temp_image_path(name.replace('.', "_"));
+    let mut out = File::create(&path).expect("create shared image");
+    let mut gzip = Command::new("gzip")
+        .args(["-dc", &format!("test-disks/{name}.img.gz")])
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("run gzip");
+    let mut stream = gzip.stdout.take().expect("gzip's output");
+    // Zero blocks are skipped, not written, so they stay holes.
+    let (mut length, mut buf) = (0u64, vec![0u8; 64 * 1024]);
+    loop {
+        let mut filled = 0;
+        while filled < buf.len() {
+            let n = stream.read(&mut buf[filled..]).expect("read gzip's output");
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        if filled == 0 {
+            break;
+        }
+        for block in buf[..filled].chunks(4096) {
+            if block.iter().all(|&b| b == 0) {
+                out.seek(SeekFrom::Current(block.len() as i64)).unwrap();
+            } else {
+                out.write_all(block).expect("write shared image");
+            }
+        }
+        length += filled as u64;
+    }
+    out.set_len(length).expect("size shared image");
+    drop(out);
+    assert!(
+        gzip.wait().expect("wait for gzip").success(),
+        "decompress test-disks/{name}.img.gz"
+    );
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().len(),
+        133_103_616,
+        "{name} is the 133,103,616-byte partition"
+    );
+    let want = PARTITIONS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .unwrap_or_else(|| panic!("{name} has no recorded SHA-256"))
+        .1;
+    assert_eq!(
+        common::sha256_file(&path).unwrap(),
+        want,
+        "{name} is not the captured partition with only bootstrap code removed"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444))
+            .expect("make the shared image read-only");
+    }
+    path
+}
+
+/// A copy of the partition `name` for this test alone, to write to.
 fn unpack(name: &str) -> String {
     let path = common::temp_image_path(name.replace('.', "_"));
-    let out = File::create(&path).expect("create image copy");
-    let status = Command::new("gzip")
-        .args(["-dc", &format!("test-disks/{name}.img.gz")])
-        .stdout(Stdio::from(out))
-        .status()
-        .expect("run gzip");
-    assert!(status.success(), "decompress test-disks/{name}.img.gz");
+    common::copy_sparse(shared(name), &path).expect("copy the shared image");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .expect("make the image copy writable");
+    }
     assert_eq!(
         std::fs::metadata(&path).unwrap().len(),
         133_103_616,
@@ -572,8 +657,8 @@ fn fsck_replays_a_volume_windows_left_mid_write_to_what_windows_recovered() {
             "snapshot {k}: ntfs-3g.probe --readwrite after replay: {err}"
         );
 
-        let pre = Image::read(&unpack(&format!("windows-interrupted-{k}")));
-        let win = Image::read(&unpack(&format!("windows-interrupted-{k}.recovered")));
+        let pre = Image::read(&shared(&format!("windows-interrupted-{k}")));
+        let win = Image::read(&shared(&format!("windows-interrupted-{k}.recovered")));
         let ours = Image::read(&img);
         oracle::same_metadata_as_windows(k, &pre, &ours, &win, log_end);
     }
@@ -873,7 +958,7 @@ fn a_quota_entry_update_leaves_the_record_lsn_where_windows_left_it() {
     // would have (#137). The comparison blanks LSNs, so this is checked
     // here.
     let want = QUOTA_RECORD_LSN;
-    let win = Image::read(&unpack("windows-interrupted-quota.recovered"));
+    let win = Image::read(&shared("windows-interrupted-quota.recovered"));
     assert_eq!(
         le(&fixed(&win.raw_record(24), b"FILE").unwrap(), 8, 8),
         want
@@ -918,7 +1003,7 @@ fn a_quota_entry_update_in_an_index_block_leaves_the_block_lsn_where_windows_lef
             8,
         )
     };
-    let win = Image::read(&unpack("windows-interrupted-quota-spilled.recovered"));
+    let win = Image::read(&shared("windows-interrupted-quota-spilled.recovered"));
     for (lcn, want) in QUOTA_SPILLED_BLOCK_LSN {
         assert_eq!(lsn(&win, lcn), want, "Windows' block at LCN {lcn:#x}");
     }
@@ -952,7 +1037,7 @@ fn a_quota_entry_update_in_an_index_block_leaves_the_block_lsn_where_windows_lef
 /// The comparison above skips it, its LSN being past the log's end.
 #[test]
 fn a_deallocation_undone_keeps_the_record_windows_kept() {
-    let win = Image::read(&unpack("windows-interrupted-open-at-checkpoint.recovered"));
+    let win = Image::read(&shared("windows-interrupted-open-at-checkpoint.recovered"));
     let want = content(&win.raw_record(2559), b"FILE").expect("Windows' record 2559");
     let replay: [(&str, Mount); 2] = [
         ("fsck", |img| {
@@ -1014,7 +1099,7 @@ fn fsck_and_mount_rw_replay_to_what_windows_recovered(k: &str, log_end: u64) {
     assert!(state.needs_replay(), "{k}: {state:?}");
     drop(io);
     let pre = Image::read(&pre_img);
-    let win = Image::read(&unpack(&format!("windows-interrupted-{k}.recovered")));
+    let win = Image::read(&shared(&format!("windows-interrupted-{k}.recovered")));
     let want = manifest(k);
     // `fresh-log` was captured 5 s in: Windows listed 125 files;
     // `quota-spilled` after 343 workload operations: 339.
@@ -1204,7 +1289,7 @@ fn every_read_write_mount_asked_to_replay_reaches_what_windows_recovered() {
     for (k, log_end) in LOG_END {
         let pre_img = unpack(&format!("windows-interrupted-{k}"));
         let pre = Image::read(&pre_img);
-        let win = Image::read(&unpack(&format!("windows-interrupted-{k}.recovered")));
+        let win = Image::read(&shared(&format!("windows-interrupted-{k}.recovered")));
         let want = manifest(k);
         for (name, rw_mount) in RW_MOUNTS_REPLAYING {
             let img = unpack(&format!("windows-interrupted-{k}"));
