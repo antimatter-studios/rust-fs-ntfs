@@ -202,6 +202,9 @@ jobs:
         with:
           name: ntfs-windows-native-read-fixtures
           path: test-disks
+      # The images arrive dense, and most of each is zeros.
+      - name: Make the downloaded images sparse, their SHA-256 unchanged
+        run: bash scripts/sparse-fixtures.sh test-disks
 
       # FULL suite — every unit test AND every integration test (the fixtures
       # above make the read-path tests live). Deliberately NOT trimmed to
