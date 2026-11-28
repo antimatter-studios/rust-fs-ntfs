@@ -245,6 +245,10 @@ at least one other varying metadata field. It retains witnesses for every
 observed varying field; constant and zero fields remain valid observations,
 not claims of variation. `--compare-metadata` grades all seven exposed header
 fields on those same records, preserving every row even after lookup refusal.
+Witnesses come only from the live log, at or above the independent NTFS
+client's oldest LSN: an older record is a stale copy from an earlier pass of
+the circular log, which a strict lookup refuses (#1431). Identity ambiguity is
+still checked across every decoded record.
 Selector controls reject absent/type-only variation and ambiguous identities;
 field controls reject a wrong value in each of the seven columns and accept
 zero observations. Real-input wrong-digest controls must fail by name.
