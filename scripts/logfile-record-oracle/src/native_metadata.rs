@@ -30,7 +30,7 @@ fn metadata(r: &ntfslog::LogRecord) -> [u64; 7] {
 
 fn varied(
     records: &[ntfslog::LogRecord],
-    _oldest_lsn: u64,
+    oldest_lsn: u64,
 ) -> Result<Vec<&ntfslog::LogRecord>, &'static str> {
     if records.len() > 1_000_000 {
         return Err("native-metadata precondition: inventory budget exceeded");
@@ -45,8 +45,11 @@ fn varied(
             return Err("native-metadata precondition: ambiguous or zero independent identity");
         }
     }
-    let checkpoint = identities
-        .values()
+    // A record older than the client's oldest LSN survives only as a stale
+    // copy from an earlier pass of the circular log, so it is no longer part
+    // of the log and a strict lookup refuses it.
+    let live = || identities.range(oldest_lsn..).map(|(_, r)| *r);
+    let checkpoint = live()
         .find(|r| matches!(r.body, ntfslog::Body::Checkpoint(_)))
         .ok_or("native-metadata precondition: no independent checkpoint")?;
     let base = metadata(checkpoint);
@@ -54,7 +57,7 @@ fn varied(
     // One independently decoded witness per varying field; no production lookup
     // participates. Zero values are ordinary observations, never filtered out.
     for (field, value) in base.iter().enumerate() {
-        if let Some(r) = identities.values().find(|r| metadata(r)[field] != *value) {
+        if let Some(r) = live().find(|r| metadata(r)[field] != *value) {
             if !selected.iter().any(|s| s.lsn == r.lsn) {
                 selected.push(*r);
             }
