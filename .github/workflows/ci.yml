@@ -30,6 +30,12 @@ concurrency:
 permissions:
   contents: read
 
+# No incremental compilation state: every CI build starts from a clean or
+# cached target/, so the incremental directories are written and never read,
+# and they are the largest thing a build leaves on the runner's disk.
+env:
+  CARGO_INCREMENTAL: 0
+
 jobs:
   interrupted-bootstrap-gate:
     needs: changes
@@ -497,7 +503,7 @@ jobs:
       # as a clean pass. A small floor above zero catches that; a floor of
       # zero catches nothing. Raise it when the files grow.
       - name: fixture-free repair journal framing and torn-tail tests
-        run: bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features plan-file --test repair_journal
+        run: bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features cli,harness --test repair_journal
       - name: fixture-free integration tests with an executed-test floor
         run: |
           bash ../rust-fs-core/scripts/tier.sh --refuse-skips mkfs -- cargo test --profile test-opt --locked --features cli,harness --test mkfs_roundtrip --test mkfs_bin_smoke
@@ -538,7 +544,7 @@ jobs:
           read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
           bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
             op-sequence-reference-model op-sequence-reference-model "$lines" "$bytes" -- \
-            cargo test --profile test-opt --locked --test op_sequence_reference_model
+            cargo test --profile test-opt --locked --features cli,harness --test op_sequence_reference_model
           n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/op-sequence-reference-model.log | awk '{s+=$4} END{print s+0}')
           # Eight declared contracts in #680, #731's named streams and #732's
           # EAs; zero selected is never a pass.
@@ -549,7 +555,7 @@ jobs:
           read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
           bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
             op-sequence-generator op-sequence-generator "$lines" "$bytes" -- \
-            cargo test --profile test-opt --locked --test op_sequence_generator
+            cargo test --profile test-opt --locked --features cli,harness --test op_sequence_generator
           n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/op-sequence-generator.log | awk '{s+=$4} END{print s+0}')
           # Eight declared fixture-free contracts in #681, #684's pin format,
           # #731's stream opcodes and #732's EA opcodes, on every host leg,
@@ -561,7 +567,7 @@ jobs:
           read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
           bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
             op-sequence-readback op-sequence-readback "$lines" "$bytes" -- \
-            cargo test --profile test-opt --locked --test op_sequence_readback
+            cargo test --profile test-opt --locked --features cli,harness --test op_sequence_readback
           n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/op-sequence-readback.log | awk '{s+=$4} END{print s+0}')
           # Four original seeds, four declared #682 image-harness contracts,
           # #683's corpus replay, #684's three shrink and capture contracts,
@@ -730,7 +736,7 @@ jobs:
       # as a clean pass. A small floor above zero catches that; a floor of
       # zero catches nothing. Raise it when the files grow.
       - name: fixture-free repair journal framing and torn-tail tests
-        run: bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features plan-file --test repair_journal
+        run: bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features cli,harness --test repair_journal
       - name: fixture-free integration tests with an executed-test floor
         run: |
           bash ../rust-fs-core/scripts/tier.sh --refuse-skips mkfs -- cargo test --profile test-opt --locked --features cli,harness --test mkfs_roundtrip --test mkfs_bin_smoke
@@ -771,7 +777,7 @@ jobs:
           read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
           bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
             op-sequence-reference-model op-sequence-reference-model "$lines" "$bytes" -- \
-            cargo test --profile test-opt --locked --test op_sequence_reference_model
+            cargo test --profile test-opt --locked --features cli,harness --test op_sequence_reference_model
           n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/op-sequence-reference-model.log | awk '{s+=$4} END{print s+0}')
           # Eight declared contracts in #680, #731's named streams and #732's
           # EAs; zero selected is never a pass.
@@ -782,7 +788,7 @@ jobs:
           read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
           bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
             op-sequence-generator op-sequence-generator "$lines" "$bytes" -- \
-            cargo test --profile test-opt --locked --test op_sequence_generator
+            cargo test --profile test-opt --locked --features cli,harness --test op_sequence_generator
           n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/op-sequence-generator.log | awk '{s+=$4} END{print s+0}')
           # Eight declared fixture-free contracts in #681, #684's pin format,
           # #731's stream opcodes and #732's EA opcodes, on every host leg,
@@ -794,7 +800,7 @@ jobs:
           read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
           bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
             op-sequence-readback op-sequence-readback "$lines" "$bytes" -- \
-            cargo test --profile test-opt --locked --test op_sequence_readback
+            cargo test --profile test-opt --locked --features cli,harness --test op_sequence_readback
           n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/op-sequence-readback.log | awk '{s+=$4} END{print s+0}')
           # Four original seeds, four declared #682 image-harness contracts,
           # #683's corpus replay, #684's three shrink and capture contracts,
@@ -1937,6 +1943,11 @@ jobs:
             tmp/logfile-record-oracle/*.json
             tmp/logfile-record-oracle/identity-controls/
           if-no-files-found: error
+      # The oracle crate's build is not needed again, and the suite below
+      # needs the disk.
+      - name: Free the independent decoder's build
+        if: always()
+        run: rm -rf tmp/logfile-record-oracle/target scripts/logfile-record-oracle/target
       # FULL suite — every unit AND integration test, then clippy: a true
       # mirror of release.yml's crates-test, so the release gate never sees
       # a failure CI didn't — including a clippy lint that only a fixture-
@@ -1967,20 +1978,22 @@ jobs:
       # Measured 2026-09-17 from run 34985102618 (job 104435064811, the last
       # CI run on main at the time of writing): 1427 executed. Floor 1350,
       # ~5% of slack. It moves up with the suite and never down.
-      # THE KNOWN-DEFECT TESTS, REPORTED NOT GATED. Two tests sat
-      # `#[ignore]`d over a link-count defect that had already been fixed
-      # (#149) and nothing said so, because nothing ran `--ignored`
-      # (#277). A pass here is the signal: the defect is fixed and the
-      # test should lose the attribute. Advisory, because the ones left
-      # are known-bad by construction and a permanent red gates nothing
-      # and means nothing.
-      - name: known defects (the ignored tests)
-        continue-on-error: true
-        run: chore test:ignored
-
+      #
+      # ONE TEST PROGRAM ON DISK AT A TIME. A whole-package `cargo test` builds
+      # all ~270 test programs before it runs any, and together they filled the
+      # runner pod's ephemeral storage: the runner was lost about 13 minutes in.
+      # scripts/cargo-test-each.py runs the same targets, through cargo, with
+      # the same arguments, but builds, runs and deletes them one at a time;
+      # the dependencies, the library and the package's binaries are built once
+      # and kept. Its output is cargo's own, a `Running` line and the results
+      # per program, so the floor below counts what it counted before.
+      #
+      # The ignored tests run in the same loop (--ignored-log), while each
+      # program still exists, instead of in a second whole-package build; the
+      # step after this one reports them.
       - name: full suite with an executed-test floor
         run: |
-          bash ../rust-fs-core/scripts/tier.sh --refuse-skips suite -- cargo test --profile test-opt --locked --features cli,harness --no-fail-fast
+          bash ../rust-fs-core/scripts/tier.sh --refuse-skips suite -- python3 scripts/cargo-test-each.py --ignored-log tmp/logs/ignored.log -- cargo test --profile test-opt --locked --features cli,harness --no-fail-fast
           n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/suite.log | awk '{s+=$4} END{print s+0}')
           # Previous floor 1370 plus the #644 recursive-walk fault contract,
           # three declared #731 named-stream contracts and three #732 EA
@@ -2013,6 +2026,17 @@ jobs:
       - name: list every test's outcome
         if: ${{ !cancelled() }}
         run: python3 scripts/test-outcomes.py list tmp/logs/suite.log tmp/logs/suite-outcomes.tsv
+      # THE KNOWN-DEFECT TESTS, REPORTED NOT GATED. Two tests sat
+      # `#[ignore]`d over a link-count defect that had already been fixed
+      # (#149) and nothing said so, because nothing ran `--ignored`
+      # (#277). A pass here is the signal: the defect is fixed and the
+      # test should lose the attribute. Advisory, because the ones left
+      # are known-bad by construction and a permanent red gates nothing
+      # and means nothing.
+      - name: known defects (the ignored tests)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: bash scripts/ignored-report.sh tmp/logs/ignored.log
       - run: bash ../rust-fs-core/scripts/tier.sh --refuse-skips clippy -- cargo clippy --locked --all-targets --features cli,harness -- -D warnings
       - name: upload test logs
         if: always()
