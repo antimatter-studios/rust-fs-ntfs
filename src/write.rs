@@ -604,13 +604,17 @@ pub fn set_file_attributes_by_record_number_io<T: BlockIo + ?Sized>(
 // Content rewrite (non-resident $DATA, size-preserving)
 // ---------------------------------------------------------------------------
 
-/// Rewrite bytes inside the existing logical range of a non-resident
-/// `$DATA` attribute. Does not extend the file; does not touch
-/// compressed or sparse-range bytes (those require W2 machinery).
+/// Write `data` at `offset` in a file's unnamed `$DATA`, as `pwrite` does.
+/// The stream may be resident, non-resident or reached through an
+/// `$ATTRIBUTE_LIST`. A write past the end extends the file, and a gap reads
+/// as zeros. A resident value is promoted when it outgrows its record.
 ///
-/// `offset` is a byte offset within the file's logical data; `data` is
-/// written starting there. Returns the number of bytes written on
-/// success. A zero-length write to a file that exists is a no-op.
+/// Refuses a compressed or encrypted stream. A non-resident write into a
+/// sparse hole is an error.
+///
+/// `offset` is a byte offset within the file's logical data. Returns the
+/// number of bytes written on success. A zero-length write to a file that
+/// exists is a no-op.
 pub fn write_at(image: &Path, file_path: &str, offset: u64, data: &[u8]) -> Result<u64, Error> {
     // Still a read-only open for a write of nothing (#218), but the file
     // it names has to be there (#1168).
@@ -729,7 +733,9 @@ fn nonresident_data_size_io<T: BlockIo + ?Sized>(io: &mut T, rec: u64) -> Result
         .ok_or_else(|| Error::io("unnamed $DATA has no non-resident data size"))
 }
 
-/// See [`write_at`]. Takes a record number instead of a path.
+/// Like [`write_at`], by record number, but only inside the current length
+/// of a non-resident `$DATA`: it neither extends the file nor accepts a
+/// resident stream (a zero-length write is still a no-op).
 pub fn write_at_by_record_number(
     image: &Path,
     record_number: u64,
@@ -1334,13 +1340,17 @@ pub fn truncate_by_record_number_io<T: BlockIo + ?Sized>(
 /// `initialized_length` mechanism: we leave `initialized_length`
 /// where it was so readers zero-fill the tail.
 ///
-/// **Limits in this MVP:**
+/// By path, a resident value is resized as [`truncate`] resizes it, and
+/// promoted when it outgrows its record. A compressed, encrypted or sparse
+/// non-resident stream is refused.
+///
+/// **Limits:**
 /// * One contiguous allocation only. If the volume doesn't have a
 ///   contiguous free run large enough, returns an error — the caller
 ///   can retry with a smaller `new_size` or `fsck`.
-/// * The new mapping-pairs must fit within the existing attribute
-///   header's reserved space (we don't shift following attributes —
-///   that's W2.1 work). Most grows need 0 or 1 extra encoded bytes.
+/// * The new mapping-pairs must fit the MFT record. The attribute grows
+///   inside the record to hold them, and only a record with no room left
+///   refuses.
 pub fn grow_nonresident(image: &Path, file_path: &str, new_size: u64) -> Result<u64, Error> {
     let mut io = open_for_write(image)?;
     grow_nonresident_io(&mut io, file_path, new_size)
