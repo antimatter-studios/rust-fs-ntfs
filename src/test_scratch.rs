@@ -20,7 +20,39 @@ struct TempImages(RefCell<Vec<PathBuf>>);
 impl Drop for TempImages {
     fn drop(&mut self) {
         for path in self.0.get_mut().drain(..).rev() {
-            let _ = std::fs::remove_file(path);
+            remove_with_sidecars(&path);
+        }
+    }
+}
+
+/// Remove `path` and every file beside it named `path` followed by `.`:
+/// what a test writes next to its image, such as an export's `<image>.img`
+/// or an incomplete export's `<image>.missing.txt`. Generated names carry
+/// the process id and a serial, so no other test's file matches.
+fn remove_with_sidecars(path: &std::path::Path) {
+    let _ = std::fs::remove_file(path);
+    let (Some(directory), Some(name)) = (path.parent(), path.file_name()) else {
+        return;
+    };
+    let Some(name) = name.to_str() else {
+        return;
+    };
+    let prefix = format!("{name}.");
+    let directory = if directory.as_os_str().is_empty() {
+        std::path::Path::new(".")
+    } else {
+        directory
+    };
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|file| file.starts_with(&prefix))
+        {
+            let _ = std::fs::remove_file(entry.path());
         }
     }
 }
