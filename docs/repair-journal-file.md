@@ -143,8 +143,11 @@ complete record is named as a checksum mismatch, not a torn append.
 ## Writing a journal: an in-place repair
 
 `repair_journal::apply_in_place` applies a plan to the device it was made
-from through an empty journal outside that device. The header is written,
-flushed and read back first. Then, for each unit in order:
+from through an empty journal outside that device. A journal that already
+holds any byte is refused, because it may hold an earlier apply's only
+preimages. A device whose size or volume serial number is not the plan's
+is refused too. Neither refusal writes anything. The header is then
+written, flushed and read back first. Then, for each unit in order:
 
 1. The unit's ranges are checked on the device (`check_unit_on_device`);
    a mismatch stops the apply with nothing of the unit written.
@@ -189,6 +192,12 @@ back with `read_journal` and `progress`, drops a torn final record and
 appends the next record where the torn one starts. That next record is
 always the one that was torn, the same bytes, so nothing of the torn tail
 is left after it.
+
+Before anything is written, the device's size and volume serial number
+must be the plan's. Matching preimages in the plan's ranges are not
+enough, because another volume can hold them. A plan may rewrite the
+serial itself, so the device may hold what the applied units left there
+and, for each byte the open unit writes, that write's preimage or redo.
 
 Because the plan fixes that next record -- the header when no record is
 whole, the open unit's applied record, or else the next unit's intent --

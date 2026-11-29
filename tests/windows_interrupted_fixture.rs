@@ -4141,7 +4141,8 @@ fn an_in_place_repair_makes_each_unit_durable_in_the_journal_before_writing_it()
         apply_in_place(&loaded, plan_sha256, &mut device, &mut journal)
             .unwrap_or_else(|e| panic!("{k}: in-place repair: {e}"));
 
-        let mut want = vec![(J, Write), (J, Sync), (J, Read)];
+        // The device's identity is read before the journal is written.
+        let mut want = vec![(D, Read), (J, Write), (J, Sync), (J, Read)];
         for unit in &loaded.units {
             let n = unit.writes.len();
             want.extend(std::iter::repeat_n((D, Read), n));
