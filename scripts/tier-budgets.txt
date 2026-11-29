@@ -20,8 +20,8 @@
 #   unit-debug  866 / 58,333 (CI Linux, the same run)            1,330 / 85,500
 #   mkfs        115 / 3,858 cold (Mac), 24 / 1,022 warm           160 / 5,200
 #   suite       3,711 / 198,039 (CI Linux, run 45764045320, dff73ebc4) 3,900 / 264,000
-#   kernel      243 / 10,875 (CI Linux, cold, run 38233380518)    325 / 14,500
-#   asan        790 / 52,350 (CI, nightly)                        1,100 / 72,000
+#   kernel      259 / 15,083 (run 46194318511, job 141134471616)  325 / 17,200
+#   asan        1,079 / 74,049 (run 46194318511, job 141134415869) 1,100 / 84,500
 #   scripts     214 / 8,156 (CI Linux, run 43296761823)           285 / 10,900
 #   matrix      1,381 / 100,339 green (72 cases, 2026-10-10)       1,850 / 135,000
 #   cli         27 / 1,035 (estimate: CI's 5-file run + test-docs)  36 / 1,380
@@ -60,6 +60,13 @@
 # the tier (run 38233380518, job 114770169342, x86_64 with KVM) passed all
 # four tests and printed 243 lines / 10,875 bytes on a cold runner. Raised
 # to that plus a third, by the same rule as every other row.
+
+# THE KERNEL AND ASAN BYTE BUDGETS MOVED ON 2026-11-29. Run 46194318511
+# passed every test in both tiers, then exceeded the byte budgets: kernel
+# job 141134471616 printed 259 lines / 15,083 bytes; asan job 141134415869
+# printed 1,079 lines / 74,049 bytes. The crates mirror adds about 27 bytes
+# per Downloaded line. The new byte caps add about 14% headroom; line caps
+# remain unchanged. No test or output is removed.
 
 # THE SCRIPTS ROW MOVED ON 2026-09-26, from 80/1,800 to 110/2,500.
 # `chore test:scripts` on fix/diagnostics-verdict-shape at b815f12 printed
@@ -272,8 +279,8 @@ unit         1330   85500
 unit-debug   1330   85500
 mkfs          160    5200
 suite        3900  264000
-kernel        325    14500
-asan         1100   72000
+kernel        325    17200
+asan         1100   84500
 scripts       285   10900
 semver         40    4000
 matrix       1850  135000
