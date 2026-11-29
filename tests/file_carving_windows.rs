@@ -205,7 +205,11 @@ fn the_records_in_their_slots_claim_what_windows_bitmap_says_and_cross_link_noth
 #[test]
 fn damaged_candidates_and_disagreements_are_reported_not_chosen_between() {
     let fixture = fixture();
-    let (number, path) = windows_links()[0].clone();
+    // The link in the root directory, whose slot is about to be reused.
+    let (number, path) = windows_links()
+        .into_iter()
+        .find(|(_, path)| path.ends_with("/links.bin"))
+        .unwrap();
     let name = path.rsplit('/').next().unwrap().to_owned();
     let mut bytes = fixture.bytes.clone();
     // The mirror's copy of $MFT's record 1 now differs from $MFT's own.
