@@ -44,7 +44,7 @@ pub fn command() -> Cmd {
             Arg::new("sector-size")
                 .long("sector-size")
                 .value_name("BYTES")
-                .help("Retry failed reads in sectors of this size (512 to 4096); default: the boot sector's")
+                .help("Retry failed reads in sectors of this size (512 to 4096); default: the device's, else the boot sector's")
                 .value_parser(value_parser!(u32)),
         )
         .after_help(
@@ -68,6 +68,10 @@ struct Window<S> {
 impl<S: RescueSource> RescueSource for Window<S> {
     fn size(&self) -> u64 {
         self.inner.size() - self.offset
+    }
+
+    fn logical_sector_size(&self) -> Option<u32> {
+        self.inner.logical_sector_size()
     }
 
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), ReadFailure> {
@@ -94,6 +98,13 @@ pub fn run(target: &OsString, offset: u64, sub: &ArgMatches) -> Result<Outcome, 
             source.display(),
             inner.size()
         )));
+    }
+    if let Some(sector) = inner.logical_sector_size() {
+        if offset % u64::from(sector.max(1)) != 0 {
+            return Err(CliError::failed(format!(
+                "the offset {offset} is not a whole number of the device's {sector}-byte sectors"
+            )));
+        }
     }
     let mut input = Window { inner, offset };
 
