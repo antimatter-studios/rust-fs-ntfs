@@ -1,0 +1,3 @@
+## Checking and recovery
+
+| Physical carving of `FILE` records and `INDX` blocks (`PrimitiveAPI::carve_file_records`, `reconstruct_relationships`), for a volume whose `$MFT` map cannot be built | Supported, read-only and never complete: graded against the records, hard links and `$Bitmap` Windows reported; damaged headers and fixups, competing mirror and extension candidates, stale parents, cross-links, out-of-range runs and bitmap disagreements are reported, none resolved. A record whose signature is lost, or that carries no record number, is not used | Unreleased (#1435) | #1393 | `tests/file_carving_windows.rs` |

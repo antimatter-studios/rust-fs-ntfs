@@ -1,0 +1,3 @@
+### Added
+
+- **`FILE` records and `INDX` blocks can be carved from a volume with no `$MFT` map to trust.** `PrimitiveAPI::carve_file_records` looks for the signatures wherever a record or index block could start, in bounded calls that say where to go on, and reports unreadable byte ranges. Each candidate keeps its damage and says whether it lies in `$MFTMirr`'s slots. `reconstruct_relationships` reports competing slots, extension records and the state of their base, names and index entries with the state of the record and parent they refer to (stale sequence, not in use, missing, ambiguous), cross-linked clusters, runs past the volume, and disagreements with a given `$Bitmap`. The result is never marked complete (#1393).
