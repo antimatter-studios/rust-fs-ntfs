@@ -1,6 +1,6 @@
 //! Tests for non-resident promotion of named $DATA streams (§2.3).
 
-mod common;
+use crate::common;
 
 use fs_ntfs::write;
 use ntfs::indexes::NtfsFileNameIndex;

@@ -5,10 +5,9 @@
 //! none of this crate's code; Windows grades the same writes in the `cli`
 //! matrix scenarios.
 
-mod common;
+use crate::common;
 
-#[path = "common/counted_saves.rs"]
-mod counted_saves;
+use crate::counted_saves;
 
 use counted_saves::UnsyncedIo;
 use std::path::Path;

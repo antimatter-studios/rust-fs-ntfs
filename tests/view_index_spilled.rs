@@ -12,7 +12,7 @@
 //! `win-format-win-write-views-mac-write-views-win-chkdsk` also grade
 //! insertions into indexes Windows itself spilled, with chkdsk.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::fsck;

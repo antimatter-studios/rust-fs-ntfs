@@ -538,19 +538,22 @@ tasks:
     desc: Fixture-free repair journal framing and torn-tail tests
     deps: [siblings:gate]
     cmds:
-      - bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features plan-file --test repair_journal
+      - |-
+        bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features plan-file --test main -- repair_journal::
 
   test:repair-plan-copy:
     desc: Fixture-free copy-repair tests
     deps: [siblings:gate]
     cmds:
-      - bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features cli,harness --test repair_plan_copy
+      - |-
+        bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features cli,harness --test main -- repair_plan_copy::
 
   test:undo-index-compare:
     desc: Undo index observer sizing against a Windows-authored index block
     deps: [siblings:gate]
     cmds:
-      - bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --locked --test undo_index_compare
+      - |-
+        bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --locked --test main -- undo_index_compare::
 
   test:unit:debug:
     desc: 'Unit tests (src/), debug, overflow checks armed -- ci.yml "unit tests (debug, ...)"'
@@ -566,7 +569,8 @@ tasks:
     desc: 'The two fixture-free integration files -- ci.yml "fixture-free integration tests"'
     deps: [siblings:gate]
     cmds:
-      - bash ../rust-fs-core/scripts/tier.sh --refuse-skips mkfs -- cargo test --profile test-opt --locked --features cli,harness --test mkfs_roundtrip --test mkfs_bin_smoke
+      - |-
+        bash ../rust-fs-core/scripts/tier.sh --refuse-skips mkfs -- cargo test --profile test-opt --locked --features cli,harness --test main -- mkfs_roundtrip:: mkfs_bin_smoke::
 
   test:suite:
     desc: 'Every unit and integration test, test-opt -- ci.yml "full suite"'

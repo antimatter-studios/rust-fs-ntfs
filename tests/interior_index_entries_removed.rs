@@ -13,7 +13,7 @@
 //! the `ntfs` crate's listing -- and every name gone must not be, until
 //! `/d` is empty and `rmdir` takes it.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::mkfs::format_filesystem;

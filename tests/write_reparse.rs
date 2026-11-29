@@ -1,6 +1,6 @@
 //! Tests for W4.2 reparse points + symlinks.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::write;
 use ntfs::structured_values::{NtfsFileAttributeFlags, NtfsStandardInformation};

@@ -10,7 +10,7 @@
 
 #![allow(unused_unsafe)]
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::facade::Filesystem;

@@ -15,7 +15,7 @@
 //! slot was recycled at all -- a test that cannot observe the defect it
 //! is written for.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::mkfs::format_filesystem;

@@ -87,7 +87,7 @@
 //! reached, or refuse with nothing written a log they cannot replay in
 //! full (#137).
 
-mod common;
+use crate::common;
 
 use common::{ImageBytes, TestDigest};
 use fs_ntfs::facade::{FileType, Filesystem};

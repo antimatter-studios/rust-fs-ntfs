@@ -21,7 +21,7 @@
 
 #![allow(unused_unsafe)]
 
-mod common;
+use crate::common;
 
 use std::ffi::{c_char, c_void, CString};
 

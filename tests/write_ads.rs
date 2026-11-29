@@ -1,7 +1,7 @@
 //! Tests for `write::write_named_stream_resident` + `delete_named_stream`
 //! (W4.1 — Alternate Data Streams).
 
-mod common;
+use crate::common;
 
 use fs_ntfs::write;
 use ntfs::{Ntfs, NtfsAttributeType, NtfsReadSeek};

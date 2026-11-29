@@ -12,7 +12,7 @@
 //! The record's `$FILE_NAME` is read with this crate; the index entry's
 //! key with the `ntfs` crate, a parser that is not this one.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::mkfs::format_filesystem;

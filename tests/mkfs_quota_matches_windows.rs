@@ -20,7 +20,7 @@
 //! Both sides are read by a raw reader written for this test, not by this
 //! crate, and the expected bytes are Windows', not ours.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::mkfs::format_filesystem;

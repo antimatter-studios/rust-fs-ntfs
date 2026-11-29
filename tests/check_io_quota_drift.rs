@@ -16,7 +16,7 @@
 //! and its owner's usage moved with it, has to be reported naming that
 //! file's record, its charge and what its allocation costs, and no owner.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::PathIo;
 use fs_ntfs::fsck::{self, CheckFinding};

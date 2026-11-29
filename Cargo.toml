@@ -2,6 +2,7 @@
 name = "rust-fs-ntfs"
 version = "0.11.0"
 edition = "2021"
+autotests = false
 license = "MIT OR Apache-2.0"
 description = "Pure-Rust NTFS filesystem driver. Exposes a C ABI (fs_ntfs_*) suitable for FFI from C/C++/Go/etc."
 repository = "https://github.com/antimatter-studios/rust-fs-ntfs"
@@ -179,12 +180,24 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 criterion = { version = "0.5", default-features = false, features = ["plotters", "cargo_bench_support"] }
 
+[[test]]
+name = "main"
+
+# Owns the process-wide panic hook and exits the process on a worker timeout.
+[[test]]
+name = "fuzz_decoders"
+
+# Attaches this process to the child console and changes its Ctrl-C handler.
+[[test]]
+name = "cli_inventory_ctrl_c"
+
 # The kernel oracle: Linux's ntfs3 in the harness VM (#486). See the
 # `kernel` feature.
 [[test]]
 name = "kernel_ntfs3"
 required-features = ["kernel"]
 
+# The Windows capture job supplies the FILE_NAME images for this oracle.
 [[test]]
 name = "filename_fields_windows_oracle"
 required-features = ["fn-fields-oracle"]
@@ -211,6 +224,9 @@ lto = true
 codegen-units = 1
 opt-level = 3
 panic = "unwind"
+
+[profile.test]
+debug = "line-tables-only"
 
 [profile.dev]
 opt-level = 1

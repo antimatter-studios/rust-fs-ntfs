@@ -2,7 +2,7 @@
 
 #![allow(unused_unsafe)]
 
-mod common;
+use crate::common;
 
 use fs_ntfs::facade::Filesystem;
 use fs_ntfs::write::{

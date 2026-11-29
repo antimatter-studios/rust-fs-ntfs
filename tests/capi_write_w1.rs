@@ -2,7 +2,7 @@
 
 #![allow(unused_unsafe)]
 
-mod common;
+use crate::common;
 
 use fs_ntfs::{fs_ntfs_last_error, fs_ntfs_set_file_attributes, fs_ntfs_set_times};
 use ntfs::structured_values::NtfsStandardInformation;

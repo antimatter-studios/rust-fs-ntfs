@@ -14,7 +14,7 @@
 //!   (`read::resolve_path`, which has always been collation-aware) had
 //!   just found the file.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::facade::Filesystem;

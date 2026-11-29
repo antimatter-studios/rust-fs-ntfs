@@ -8,7 +8,7 @@
 //! path produces on-disk bytes that our own read path accepts (masking the
 //! bug) but the canonical ntfs parser does not.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::mkfs::format_filesystem;

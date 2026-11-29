@@ -9,7 +9,7 @@
 //! Windows refuses. A missing probe fails, naming that script.
 #![cfg(windows)]
 
-mod common;
+use crate::common;
 
 use fs_ntfs::usn_cursor::{admit_cursor, CursorAdmission, UsnCursor, UsnJournalData};
 use sha2::{Digest, Sha256};

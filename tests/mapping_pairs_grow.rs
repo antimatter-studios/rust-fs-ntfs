@@ -8,7 +8,7 @@
 //! clean. The Windows matrix scenario `cli-fragmented-data-win-verify-chkdsk`
 //! has `chkdsk` grade the same shape.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};

@@ -14,7 +14,7 @@
 //! attribute in place, which leaves the list as true as it was, still
 //! works.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::{self, attr_off, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};

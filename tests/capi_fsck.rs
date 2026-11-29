@@ -9,7 +9,7 @@
 // semantic annotation — the functions deref raw pointers internally.
 #![allow(unused_unsafe)]
 
-mod common;
+use crate::common;
 
 use std::ffi::{CStr, CString};
 use std::io::{Read, Seek, SeekFrom, Write};

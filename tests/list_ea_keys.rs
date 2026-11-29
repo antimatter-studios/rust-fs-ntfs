@@ -1,7 +1,7 @@
 //! Tests for `write::list_ea_keys` — cheap enumeration that returns
 //! only the EA name bytes (skipping the values).
 
-mod common;
+use crate::common;
 
 use fs_ntfs::write;
 use std::path::Path;

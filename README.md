@@ -514,7 +514,7 @@ it up automatically.
 chore test                     # every tier CI runs, quietly, then one total
 chore test:unit                # one tier: unit | unit:debug | mkfs | suite
 chore test -- --verbose        # the same run, streamed as it happens
-cargo test --test capi_fsck_callbacks   # one file, straight through cargo
+cargo test --test main -- capi_fsck_callbacks::   # one module, straight through cargo
 ```
 
 The full suite requires the Windows-authored `test-disks/ntfs-attrlist.img`,

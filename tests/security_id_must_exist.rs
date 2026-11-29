@@ -8,7 +8,7 @@
 //! id. Each such id is refused with `Kind::Invalid` before anything is
 //! written.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::error::Kind;

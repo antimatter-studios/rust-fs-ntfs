@@ -16,7 +16,7 @@ use ntfs::{KnownNtfsFileRecordNumber, Ntfs, NtfsAttributeType};
 
 const VOL_SIZE: u64 = 64 * 1024 * 1024; // 64 MiB
 
-mod common;
+use crate::common;
 
 use common::ScratchVolume;
 

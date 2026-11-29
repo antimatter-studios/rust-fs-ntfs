@@ -5,7 +5,7 @@
 //! of the source's own bytes, computed with the `sha2` crate, never
 //! against this crate's reading of its archive.
 
-mod common;
+use crate::common;
 use common::ScratchVolume;
 
 use fs_ntfs::block_io::BlockIo;

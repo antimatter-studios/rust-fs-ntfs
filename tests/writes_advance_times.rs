@@ -11,7 +11,7 @@
 //! Each case first sets the times to a value far in the past, so the check
 //! needs no sleep: the write must leave them later than that.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::mkfs::format_filesystem;

@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::process::Stdio;
 
-mod common;
+use crate::common;
 
 const IMAGE: &str = "test-disks/windows-interrupted-1.img.gz";
 const IMAGE_SHA256: &str = "c45659e95104eca5f793c3f21061f42705a01783e62d1c7a46c63e4089db0b9a";

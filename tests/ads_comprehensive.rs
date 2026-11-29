@@ -9,7 +9,7 @@
 //! resident→non-resident promotion threshold, delete (default + sibling
 //! streams survive), zero-length streams, and long stream names.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::mkfs::format_filesystem;

@@ -11,10 +11,9 @@
 //! the `ntfs` crate -- a parser that is not this one -- reads every new
 //! name through the list and none of the old, and that `check_io` is clean.
 
-mod common;
+use crate::common;
 
-#[path = "common/counted_saves.rs"]
-mod counted_saves;
+use crate::counted_saves;
 
 use counted_saves::UnsyncedIo;
 use fs_ntfs::attr_io::{self, AttrType};

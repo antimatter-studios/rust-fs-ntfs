@@ -12,7 +12,7 @@
 //! reports the volume clean, and the list is checked to name `$EA` and
 //! `$EA_INFORMATION` where they are.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};

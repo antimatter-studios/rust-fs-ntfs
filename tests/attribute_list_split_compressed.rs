@@ -13,9 +13,8 @@
 //! are built from the format by hand, not by this crate's codec, and
 //! whole and ranged reads must return every one of them.
 
-mod common;
-#[path = "common/fragment_free_space.rs"]
-mod fragment_free_space;
+use crate::common;
+use crate::fragment_free_space;
 
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};

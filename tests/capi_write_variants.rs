@@ -3,7 +3,7 @@
 
 #![allow(unused_unsafe)]
 
-mod common;
+use crate::common;
 
 use fs_ntfs::{
     fs_ntfs_grow, fs_ntfs_last_error, fs_ntfs_write_file_contents, fs_ntfs_write_resident_contents,

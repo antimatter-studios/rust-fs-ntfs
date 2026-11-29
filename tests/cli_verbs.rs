@@ -12,7 +12,7 @@
 //! comes back on each stream. It is deliberately not a filesystem test --
 //! the volume's contents are checked by the suites that own them.
 
-mod common;
+use crate::common;
 
 use std::path::Path;
 use std::process::{Command, Output};

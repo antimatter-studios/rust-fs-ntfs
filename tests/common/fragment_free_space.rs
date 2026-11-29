@@ -1,7 +1,6 @@
 //! Fragment a scratch fixture without forcing each setup write to disk.
 
-#[path = "counted_saves.rs"]
-mod counted_saves;
+use super::counted_saves;
 
 use counted_saves::UnsyncedIo;
 use fs_ntfs::{bitmap, write};

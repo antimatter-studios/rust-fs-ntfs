@@ -19,7 +19,7 @@
 //! wrong fails there rather than agreeing with us. Missing, the test FAILS
 //! naming the package.
 
-mod common;
+use crate::common;
 
 use std::ffi::CString;
 use std::path::Path;

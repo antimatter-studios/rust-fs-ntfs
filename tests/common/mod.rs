@@ -4,8 +4,7 @@
 //! crate the way fs_ntfs uses it internally). No NTFS driver / FUSE / kernel
 //! driver is involved on the test side.
 
-// Test binaries compile this module once each and only use a subset of
-// helpers, so per-binary dead-code warnings are expected and meaningless.
+// Standalone oracles and feature combinations use different subsets of the helpers.
 #![allow(dead_code)]
 
 use std::fs::File;

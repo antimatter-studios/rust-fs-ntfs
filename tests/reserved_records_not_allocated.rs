@@ -9,10 +9,9 @@
 //! file in a reserved record is one the metafile guard then refuses to
 //! write.
 
-mod common;
+use crate::common;
 
-#[path = "common/counted_saves.rs"]
-mod counted_saves;
+use crate::counted_saves;
 
 use counted_saves::UnsyncedIo;
 use fs_ntfs::mft_bitmap::{self, MftBitmap};

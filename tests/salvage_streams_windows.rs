@@ -27,7 +27,7 @@ const PROVIDER: &str = "test-disks/build-windows-salvage-stream-fixtures.ps1";
 /// What a salvage tool reads at a time.
 const CHUNK: usize = 64 * 1024;
 
-mod common;
+use crate::common;
 
 use common::PatchedImage as Image;
 

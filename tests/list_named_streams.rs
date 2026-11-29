@@ -2,7 +2,7 @@
 //! `$DATA` stream (ADS) on a file, excluding the unnamed primary
 //! `$DATA`.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::write;
 use std::path::Path;

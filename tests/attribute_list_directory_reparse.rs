@@ -17,7 +17,7 @@
 //! list entry is checked to name an attribute that is where the entry
 //! says.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};

@@ -1,6 +1,6 @@
 //! Tests for `write::rmdir`.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::write;
 use ntfs::Ntfs;

@@ -5,7 +5,7 @@
 
 #![allow(unused_unsafe)]
 
-mod common;
+use crate::common;
 
 use fs_ntfs::{fs_ntfs_create_file, fs_ntfs_last_error, fs_ntfs_mkdir};
 use ntfs::indexes::NtfsFileNameIndex;

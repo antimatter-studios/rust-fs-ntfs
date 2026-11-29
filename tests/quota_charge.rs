@@ -47,7 +47,7 @@
 //! lands, so it cannot report an error with the file already changed
 //! (#1081, part of #847).
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::AttrType;
 use fs_ntfs::block_io::PathIo;

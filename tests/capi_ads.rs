@@ -2,7 +2,7 @@
 
 #![allow(unused_unsafe)]
 
-mod common;
+use crate::common;
 
 use fs_ntfs::{fs_ntfs_delete_named_stream, fs_ntfs_last_error, fs_ntfs_write_named_stream};
 use std::ffi::{c_void, CStr, CString};

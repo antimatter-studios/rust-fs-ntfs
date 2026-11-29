@@ -13,7 +13,7 @@
 //! record. Volumes Windows wrote, and its chkdsk left, are checked too:
 //! the rules must not reject what Windows itself writes.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::{self, attr_off, AttrLocation, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};

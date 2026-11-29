@@ -1,6 +1,6 @@
 //! One field of one Windows-authored list entry is changed per copy (#821).
 //! CI mounts these exact copies and requires Windows chkdsk to find damage.
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};

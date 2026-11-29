@@ -5,7 +5,7 @@
 //! not corrupt record contents, (c) upstream `ntfs` still parses a volume
 //! we've touched with an identity RMW.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::mft_io::{
     apply_fixup_on_read, apply_fixup_on_write, read_boot_params, read_mft_record,

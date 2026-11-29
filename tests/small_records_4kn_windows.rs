@@ -29,7 +29,7 @@ const INDEX_DIRECTORY: &str = "/index-blocks";
 const RECORD: &str = "test-disks/ntfs-4kn-read.ntfsinfo.txt";
 const PROVIDER: &str = "test-disks/build-windows-4kn-fixture.ps1";
 
-mod common;
+use crate::common;
 
 /// The image file read a span at a time; writes go to memory, never to it.
 type Image = common::PatchedImage;

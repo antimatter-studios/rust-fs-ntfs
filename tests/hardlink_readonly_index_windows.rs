@@ -7,9 +7,9 @@
 //! writes what it observed to `observations.tsv` for review.
 #![cfg(windows)]
 
+use crate::common;
 use ntfs::structured_values::NtfsFileName;
 use ntfs::{Ntfs, NtfsAttributeType, NtfsFile};
-mod common;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::PathBuf;

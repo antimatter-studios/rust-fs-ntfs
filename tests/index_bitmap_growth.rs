@@ -1,9 +1,8 @@
 //! One directory grows past the 64 index blocks an eight-byte resident
 //! `$Bitmap:$I30` describes (#1398, source #1346).
 
-mod common;
-#[path = "common/counted_saves.rs"]
-mod counted_saves;
+use crate::common;
+use crate::counted_saves;
 
 use counted_saves::UnsyncedIo;
 use fs_ntfs::attr_io::{self, AttrType};

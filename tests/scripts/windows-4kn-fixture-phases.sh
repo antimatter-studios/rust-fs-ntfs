@@ -64,7 +64,7 @@ assert retain.get('uses', '').startswith('actions/upload-artifact@'), '4Kn diagn
 for path in (LIFECYCLE, 'tmp/4kn-fixture-process/', 'tmp/4kn-fixture/'):
     assert path in retain['with']['path'], f'4Kn diagnostics must retain {path}'
 assert retain['with'].get('if-no-files-found') == 'error', 'missing 4Kn diagnostics must fail'
-assert any('--test fixture_4kn_windows' in str(step.get('run', '')) for step in steps[last + 1:]), \
+assert any('--test main -- fixture_4kn_windows::' in str(step.get('run', '')) for step in steps[last + 1:]), \
     'the image is held to what Windows reported after it is built'
 
 # The volume this crate writes is graded by Windows in the same job (#1396),
@@ -96,7 +96,7 @@ for _, step in grade_steps + control_steps:
     assert f'--lifecycle test-disks/{name}.lifecycle.log' in run, f'{phase} must name its last retained phase on timeout'
     assert (step.get('if') == 'always()') == (phase == 'cleanup'), f'only cleanup runs after a failed phase, not {phase}'
 writes = [index for index, step in enumerate(steps)
-          if str(step.get('run', '')).strip() == 'cargo test --locked --test write_4kn_windows']
+          if str(step.get('run', '')).strip() == 'cargo test --locked --test main -- write_4kn_windows::']
 assert writes and writes[0] < grade_steps[0][0], 'the volume is written before Windows grades it'
 print('4Kn workflow: one bounded step per phase, in a job of its own, diagnostics retained')
 PY

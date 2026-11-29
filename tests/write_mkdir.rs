@@ -1,7 +1,7 @@
 //! Tests for `write::mkdir` (W3 MVP — parent must have resident-only
 //! `$INDEX_ROOT`).
 
-mod common;
+use crate::common;
 
 use fs_ntfs::write;
 use ntfs::Ntfs;

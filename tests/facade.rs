@@ -1,6 +1,6 @@
 //! Tests for the Rust-native facade (§4.2).
 
-mod common;
+use crate::common;
 
 use fs_ntfs::facade::{FileType, Filesystem};
 

@@ -6,7 +6,7 @@ use fs_ntfs::primitives::{inspect_file_record, AttributeValue, NtfsPrimitiveAPI}
 use fs_ntfs::volume::{NtfsVolumeAPI, RawVolume, Volume};
 use std::sync::Arc;
 
-mod common;
+use crate::common;
 
 use common::ScratchVolume;
 

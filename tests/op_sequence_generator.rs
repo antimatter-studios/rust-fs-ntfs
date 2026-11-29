@@ -1,8 +1,5 @@
 //! Fixture-free contracts shared by deterministic replay and future fuzz targets.
-#[path = "op_sequence_model/generator.rs"]
-mod generator;
-#[path = "op_sequence_model/model.rs"]
-mod model;
+use crate::op_sequence_readback::runner::{generator, model};
 use generator::{
     decode, decode_geometry, decode_regression, decode_replay, encode, encode_regression,
     Generator, Geometry, Op, Regression, GEOMETRY_HEADER, MAX_DATA, MAX_EA_VALUE, MAX_PATH,

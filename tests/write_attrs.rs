@@ -1,6 +1,6 @@
 //! Round-trip tests for `write::set_file_attributes`.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::write::{self, file_attr, FileAttributesChange};
 use ntfs::structured_values::NtfsStandardInformation;

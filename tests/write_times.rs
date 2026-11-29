@@ -2,7 +2,7 @@
 //! back via upstream `ntfs` (independent of our attr/mft_io parsers) and
 //! confirm the value matches.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::write::{self, FileTimes};
 use ntfs::structured_values::NtfsStandardInformation;

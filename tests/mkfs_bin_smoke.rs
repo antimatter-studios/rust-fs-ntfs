@@ -15,7 +15,7 @@
 //! windows-validation CI job — these crate-internal tests just confirm
 //! the binary is plumbed through to the formatter at all.
 
-mod common;
+use crate::common;
 
 use ntfs::Ntfs;
 use std::process::Command;

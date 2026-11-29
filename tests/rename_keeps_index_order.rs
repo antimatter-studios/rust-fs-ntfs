@@ -7,7 +7,7 @@
 //! kernel's -- missed it: `rename_io` returned `Ok` and the file could no
 //! longer be found by name.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::mkfs::format_filesystem;

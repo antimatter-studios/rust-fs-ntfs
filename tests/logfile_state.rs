@@ -19,7 +19,7 @@
 //!   is set, so it grades both what mkfs writes and what fsck leaves.
 //!   Missing, the test FAILS naming the package.
 
-mod common;
+use crate::common;
 
 use std::path::Path;
 use std::process::Command;

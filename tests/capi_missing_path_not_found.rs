@@ -5,7 +5,7 @@
 //! The control is a path that runs through a file: the same entry points
 //! answer ENOTDIR, so ENOENT is not a blanket errno for a failed lookup.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::PathIo;
 use fs_ntfs::mkfs::format_filesystem;

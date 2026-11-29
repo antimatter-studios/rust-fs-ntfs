@@ -8,7 +8,7 @@
 //! a Win32 caller can reach only one of. A stream keeps the spelling it
 //! was created with, as on Windows.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::AttrType;
 use fs_ntfs::block_io::{BlockIo, PathIo};

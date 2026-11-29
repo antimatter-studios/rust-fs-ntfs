@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use common::{
     first_image_difference, image_digest, snapshot_image, write_image_region, IMAGE_CHUNK_SIZE,

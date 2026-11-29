@@ -11,7 +11,7 @@
 //! must stay silent on volumes that are right: ours, and every volume
 //! Windows itself left in `test-disks/` after its own recovery.
 
-mod common;
+use crate::common;
 
 use std::path::Path;
 use std::process::Command;

@@ -14,7 +14,7 @@
 
 #![allow(unused_unsafe)]
 
-mod common;
+use crate::common;
 
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::io::{Read, Seek, SeekFrom, Write};

@@ -13,7 +13,7 @@
 //! this crate writes them itself (`write::write_sparse_file`). An
 //! encrypted one is a checkbox in the Windows file-properties dialog.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::{self, attr_off, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};

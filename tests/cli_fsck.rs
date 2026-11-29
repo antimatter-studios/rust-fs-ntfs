@@ -6,7 +6,7 @@
 //! empties a log -- so it is made here with the library's own
 //! `reset_logfile` and `set_dirty`.
 
-mod common;
+use crate::common;
 
 use std::process::Command;
 

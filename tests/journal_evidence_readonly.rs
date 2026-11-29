@@ -19,7 +19,7 @@
 //!   bytes as the replay `fsck` writes to a copy, which that file grades
 //!   against Windows' recovered metadata record for record.
 
-mod common;
+use crate::common;
 
 use fs_core::BlockRead;
 use fs_ntfs::evidence::{

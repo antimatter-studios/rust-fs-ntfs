@@ -12,9 +12,8 @@
 //! starting VCN, that the extents cover the stream end to end, that the
 //! `ntfs` crate -- a parser that is not this one -- reads the contents
 //! back, and that `check_io` is clean.
-mod common;
-#[path = "common/fragment_free_space.rs"]
-mod fragment_free_space;
+use crate::common;
+use crate::fragment_free_space;
 
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};

@@ -14,7 +14,7 @@ use fs_ntfs::repair_plan::{
 };
 use sha2::{Digest, Sha256};
 
-mod common;
+use crate::common;
 
 use common::ScratchVolume;
 

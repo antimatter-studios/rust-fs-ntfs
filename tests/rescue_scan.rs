@@ -12,9 +12,7 @@
 //! Each capture's archive is also exported (#994) and the image graded
 //! against the capture's recorded SHA-256.
 
-#![cfg(feature = "harness")]
-
-mod common;
+use crate::common;
 
 use fs_ntfs::rescue::recorded::{self, Step};
 use fs_ntfs::rescue::{

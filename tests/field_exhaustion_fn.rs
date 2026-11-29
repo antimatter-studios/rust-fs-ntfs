@@ -6,7 +6,7 @@
 //! write API, then read back via the upstream `ntfs` crate (independent of
 //! our own parsers) using raw attribute value bytes.
 
-mod common;
+use crate::common;
 
 use common::fn_fields_windows::{observed, Fields};
 use fs_ntfs::block_io::{BlockIo, PathIo};

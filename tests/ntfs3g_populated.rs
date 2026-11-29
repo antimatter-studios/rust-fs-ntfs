@@ -29,7 +29,7 @@
 //!
 //! A missing image or manifest fails, naming the builder: nothing skips.
 
-mod common;
+use crate::common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

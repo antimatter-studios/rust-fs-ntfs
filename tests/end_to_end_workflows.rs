@@ -11,7 +11,7 @@
 //! (formatted in-test via `format_filesystem`) and verifies the final
 //! state. No shared fixtures — every test owns its own image.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::facade::{FileType, Filesystem};

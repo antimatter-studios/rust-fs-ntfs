@@ -2,7 +2,7 @@
 //! file's MFT record. Complements `read_attributes` from the
 //! diagnostic-helper family.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::write::{create_file, read_file_names};
 

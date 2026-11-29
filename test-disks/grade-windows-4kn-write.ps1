@@ -81,7 +81,7 @@ if ($Phase -eq 'create') {
     $needed = if ($Control) { @($image) } else { @($image, $expected) }
     foreach ($path in $needed) {
         if (-not (Test-Path -LiteralPath $path)) {
-            throw "${path} is missing: run cargo test --test write_4kn_windows first"
+            throw "${path} is missing: run cargo test --test main -- write_4kn_windows:: first"
         }
     }
     New-Item -ItemType Directory -Force -Path $stateRoot | Out-Null
