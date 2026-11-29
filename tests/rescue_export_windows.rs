@@ -12,7 +12,7 @@
 //! `chkdsk` grades the volume. Nothing here grades the files itself.
 #![cfg(windows)]
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::AttrType;
 use fs_ntfs::block_io::PathIo;

@@ -14,7 +14,7 @@
 //! base record; the untouched copy has none. `NTFS_LIST_RECORD_CHECK_IMAGES`
 //! retains these exact copies and both checkers' findings for Windows CI (#826).
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::AttrType;
 use fs_ntfs::block_io::{BlockIo, PathIo};

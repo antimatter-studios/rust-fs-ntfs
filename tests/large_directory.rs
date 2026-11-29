@@ -13,7 +13,7 @@
 //!   * hitting a capacity limit fails gracefully (clear error, no panic) and
 //!     leaves the directory readable and consistent.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};

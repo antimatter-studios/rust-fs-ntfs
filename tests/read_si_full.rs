@@ -2,7 +2,7 @@
 //! `$STANDARD_INFORMATION` (both the common 48-byte header and the
 //! optional 24-byte NTFS 3.x trailer).
 
-mod common;
+use crate::common;
 
 use fs_ntfs::write::{create_file, read_si_full, set_security_id, set_times, FileTimes};
 use std::path::Path;

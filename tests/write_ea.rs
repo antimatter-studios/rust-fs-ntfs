@@ -1,6 +1,6 @@
 //! Tests for W4.3 Extended Attributes.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::{ea_io, write};
 use ntfs::{Ntfs, NtfsAttributeType, NtfsReadSeek};

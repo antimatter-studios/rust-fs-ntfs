@@ -14,7 +14,7 @@
 //! - #507: `$LogFile` replay multiplied a log record's `target_vcn` by
 //!   the cluster size to name a `FILE` block's record.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};

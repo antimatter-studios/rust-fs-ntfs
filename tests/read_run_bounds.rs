@@ -19,7 +19,7 @@
 //! Both the whole-value read (`read_attribute_value`) and the ranged read
 //! (`read_attribute_range`, which the file-read API uses) are covered.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::{self, attr_off, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};

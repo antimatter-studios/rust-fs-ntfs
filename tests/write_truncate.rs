@@ -1,6 +1,6 @@
 //! Integration tests for `write::truncate` (W2.5 shrink).
 
-mod common;
+use crate::common;
 
 use fs_ntfs::bitmap;
 use fs_ntfs::write;

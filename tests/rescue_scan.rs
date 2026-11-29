@@ -12,7 +12,7 @@
 //! Each capture's archive is also exported (#994) and the image graded
 //! against the capture's recorded SHA-256.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::rescue::{
     export_to_path, read_archive, resume, scan, scan_to_path, FileSource, RangeClass, ReadFailure,

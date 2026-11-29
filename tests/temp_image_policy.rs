@@ -1,6 +1,6 @@
 //! Generated integration-test images must be isolated and panic-safe.
 
-mod common;
+use crate::common;
 
 use std::fs;
 use std::path::Path;

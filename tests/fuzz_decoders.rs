@@ -48,7 +48,6 @@
 //! than each keeping an identical copy of it.
 
 use common::ImageBytes;
-use operation_sequence::common;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -71,6 +70,7 @@ mod structured {
     include!("../fuzz/shared/structured.rs");
 }
 
+mod common;
 #[path = "op_sequence_model/runner.rs"]
 mod operation_sequence;
 

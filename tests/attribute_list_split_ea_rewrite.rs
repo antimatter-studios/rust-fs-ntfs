@@ -17,7 +17,7 @@
 //! that the extents cover the `$EA` end to end, that the `ntfs` crate -- a
 //! parser that is not this one -- reads the EAs back, that the file's
 //! streams are untouched, and that `check_io` is clean.
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};

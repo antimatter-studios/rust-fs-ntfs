@@ -1,7 +1,7 @@
 //! Tests for W2.2 promotion (resident → non-resident) and the
 //! high-level `write_file_contents` dispatcher.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::write;
 use ntfs::{Ntfs, NtfsAttributeType, NtfsReadSeek};

@@ -1,6 +1,6 @@
 //! Tests for `write::unlink`.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::{bitmap, mft_bitmap, write};
 use ntfs::Ntfs;

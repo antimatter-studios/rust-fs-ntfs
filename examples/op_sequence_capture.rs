@@ -2,6 +2,8 @@
 //! Run from the repository root; tests/op_sequence_model/README.md explains
 //! the workflow. INPUT is a JSON replay or raw generator bytes, and is only
 //! read; NAME describes the finding in lowercase words and hyphens.
+#[path = "../tests/common/mod.rs"]
+mod common;
 #[allow(dead_code)]
 #[path = "../tests/op_sequence_model/runner.rs"]
 mod runner;

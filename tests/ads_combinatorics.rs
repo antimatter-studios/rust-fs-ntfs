@@ -11,7 +11,7 @@
 //! All tests own a fresh formatted volume so failures isolate
 //! cleanly.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::facade::Filesystem;

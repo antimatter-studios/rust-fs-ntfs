@@ -1,6 +1,6 @@
 //! Integration tests for the `$Bitmap` cluster allocator.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::bitmap::{self, BitmapLocation};
 use std::path::Path;

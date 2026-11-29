@@ -1,7 +1,7 @@
 //! sparse fixture: 4 MB file with marker bytes at 1 MB intervals; the rest
 //! is holes. Exercises reads that span unallocated clusters.
 
-mod common;
+use crate::common;
 
 use ntfs::NtfsReadSeek;
 

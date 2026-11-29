@@ -1,7 +1,7 @@
 //! Tests for `write::write_resident_contents` + round-trip with
 //! create_file so newly-created files are immediately useful.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::write;
 use ntfs::{Ntfs, NtfsAttributeType, NtfsReadSeek};

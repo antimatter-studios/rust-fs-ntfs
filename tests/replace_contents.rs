@@ -5,7 +5,7 @@
 //! none of this crate's code; Windows grades the same writes in the `cli`
 //! matrix scenarios.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::PathIo;
 use std::path::Path;

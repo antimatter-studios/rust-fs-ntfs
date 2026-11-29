@@ -12,7 +12,7 @@
 //! together, or where the in-memory write path produces output that
 //! the read path can't parse back.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::facade::{FileType, Filesystem};

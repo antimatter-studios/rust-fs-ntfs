@@ -10,7 +10,7 @@
 //! The same names and values are written here through `write_ea_io`, and
 //! each must be stored with the bytes Windows stored for it.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::ea_io::Ea;

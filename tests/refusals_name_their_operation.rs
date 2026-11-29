@@ -7,7 +7,7 @@
 //! from the error's kind, which these keep; the message is what a user
 //! or a host's log sees.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::error::{Error, Kind};

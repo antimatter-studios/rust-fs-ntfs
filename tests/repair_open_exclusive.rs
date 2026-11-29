@@ -8,7 +8,7 @@
 //! to the open file description, not the process, so a second open in this
 //! process conflicts exactly as another process's open does.
 
-mod common;
+use crate::common;
 
 use std::fs::File;
 use std::process::Command;

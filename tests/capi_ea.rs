@@ -2,7 +2,7 @@
 
 #![allow(unused_unsafe)]
 
-mod common;
+use crate::common;
 
 use fs_ntfs::{fs_ntfs_last_error, fs_ntfs_remove_ea, fs_ntfs_write_ea};
 use std::ffi::{c_void, CStr, CString};

@@ -22,7 +22,7 @@
 
 #![allow(unused_unsafe)]
 
-mod common;
+use crate::common;
 
 use std::ffi::{c_int, c_void, CStr, CString};
 use std::io::{Read, Seek, SeekFrom, Write};

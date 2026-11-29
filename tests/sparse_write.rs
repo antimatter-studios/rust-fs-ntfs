@@ -5,7 +5,7 @@
 //! (2) sparseness is real — a hole consumes NO clusters, measured directly
 //! against `$Bitmap` free-count before/after.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::mkfs::format_filesystem;

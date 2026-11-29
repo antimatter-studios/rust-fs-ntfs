@@ -1,7 +1,7 @@
 //! A real 512-byte-cluster NTFS directory whose first 4 KiB INDX block
 //! crosses a noncontiguous $INDEX_ALLOCATION run boundary.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::facade::Filesystem;
 use fs_ntfs::idx_block::load_for_directory;

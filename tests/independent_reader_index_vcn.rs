@@ -12,7 +12,7 @@
 //! grown by ntfs-3g rather than by this crate. Linux-only: ntfs-3g writes it.
 #![cfg(target_os = "linux")]
 
-mod common;
+use crate::common;
 
 use std::path::Path;
 use std::process::{Command, Output};

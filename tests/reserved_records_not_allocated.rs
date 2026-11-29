@@ -9,7 +9,7 @@
 //! file in a reserved record is one the metafile guard then refuses to
 //! write.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::mft_bitmap::{self, MftBitmap};

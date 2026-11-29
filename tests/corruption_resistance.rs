@@ -6,7 +6,7 @@
 //! and no corruption — however malformed — causes a panic, hang, or OOB.
 //! Self-generating (format a fresh volume, then corrupt it).
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::facade::Filesystem;

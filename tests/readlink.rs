@@ -3,7 +3,7 @@
 
 #![allow(unused_unsafe)]
 
-mod common;
+use crate::common;
 
 use fs_ntfs::{fs_ntfs_mount, fs_ntfs_readlink, fs_ntfs_stat, fs_ntfs_umount, write};
 use std::ffi::CString;

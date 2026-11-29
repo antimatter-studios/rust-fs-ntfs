@@ -50,6 +50,15 @@ if got=$(python3 -I "$TOOL" list "$work/a.log") && [ "$got" = "$want" ]; then ok
 python3 -I "$TOOL" list "$work/a.log" "$work/a.tsv"
 if python3 -I "$TOOL" compare "$work/a.tsv" "$work/a.tsv" >/dev/null; then ok; else bad "a list matches itself"; fi
 
+sed -e '/Running.*tests\/ads.rs/,/test result: FAILED/ {
+    s@tests/ads.rs@tests/main.rs@
+    s/^test /test ads::/
+}' "$work/a.log" > "$work/combined.log"
+if python3 -I "$TOOL" list "$work/combined.log" "$work/combined.tsv" &&
+   python3 -I "$TOOL" compare "$work/a.tsv" "$work/combined.tsv" >/dev/null; then
+    ok
+else bad "combined test names match the original target names"; fi
+
 sed 's/^test slow_one .*/test slow_one ... ok/' "$work/a.log" > "$work/changed.log"
 python3 -I "$TOOL" list "$work/changed.log" "$work/changed.tsv"
 if out=$(python3 -I "$TOOL" compare "$work/a.tsv" "$work/changed.tsv"); then

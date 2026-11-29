@@ -2,7 +2,7 @@
 //! attribute to mutate safely is `$VOLUME_NAME` on record 3 — changing
 //! its value renames the volume label, which upstream reads back.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::attr_resize::{resize_resident_value, set_resident_value};

@@ -1,5 +1,5 @@
 //! Executable Windows capture and independent owner/group/control comparison.
-//! Run on Windows: cargo test --test security_descriptor_windows_oracle.
+//! Run on Windows: cargo test --test main -- security_descriptor_windows_oracle::.
 //! NTFS_SD_CAPTURE names the retained TSV capture (descriptor/control/SID bytes).
 #![cfg(windows)]
 

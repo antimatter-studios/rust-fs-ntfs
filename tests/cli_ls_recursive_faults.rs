@@ -1,6 +1,6 @@
 //! Fault injection only; Windows grades the real enumeration in cli-oracle.
 #![cfg(feature = "cli")]
-mod common;
+use crate::common;
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::{mft_io, read};

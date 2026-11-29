@@ -3,7 +3,7 @@
 //! source that cannot be written. No fixture: the plans and sources are
 //! built here, so each failure lands on a chosen write or flush.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::BlockIo;
 use fs_ntfs::repair_plan::{apply_plan_units, copy_repair, PlanUnit, PlannedWrite, SavedPlan};

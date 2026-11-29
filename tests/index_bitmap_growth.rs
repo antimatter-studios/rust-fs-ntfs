@@ -1,7 +1,7 @@
 //! One directory grows past the 64 index blocks an eight-byte resident
 //! `$Bitmap:$I30` describes (#1398, source #1346).
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};

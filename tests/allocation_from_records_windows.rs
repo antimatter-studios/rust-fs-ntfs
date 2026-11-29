@@ -19,7 +19,7 @@ const PROVIDER: &str = "test-disks/build-windows-salvage-stream-fixtures.ps1";
 const BITMAP_RECORD: u64 = 6;
 const BADCLUS_RECORD: u64 = 8;
 
-mod common;
+use crate::common;
 
 /// The image file read a span at a time, damage laid over it in memory.
 type Image = common::PatchedImage;

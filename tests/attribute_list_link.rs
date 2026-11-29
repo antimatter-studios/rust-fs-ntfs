@@ -12,7 +12,7 @@
 //! the `ntfs` crate -- a parser that is not this one -- reads every name,
 //! through the list, and that `check_io` is clean.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};

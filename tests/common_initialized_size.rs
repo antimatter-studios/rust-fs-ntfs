@@ -13,7 +13,7 @@
 //! at the data size. Only `ntfscat`, run at arm's length, says what the
 //! logical bytes are.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::facade::Filesystem;

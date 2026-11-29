@@ -41,7 +41,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$(awk -F '\t' '$1 == "head" {print $2}' tmp/hardlink-oracle/manifest.tsv)"
-          cargo test --locked --test hardlink_readonly_index_windows -- --nocapture
+          cargo test --locked --test main -- hardlink_readonly_index_windows:: --nocapture
       - uses: actions/upload-artifact@v4
         if: always()
         with:

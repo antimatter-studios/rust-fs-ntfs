@@ -1,6 +1,6 @@
 //! Tests for `write::grow_nonresident` (W2.5 grow).
 
-mod common;
+use crate::common;
 
 use fs_ntfs::{bitmap, write};
 use ntfs::{Ntfs, NtfsAttributeType, NtfsReadSeek};

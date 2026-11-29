@@ -6,7 +6,7 @@
 //! read with `std::fs` rather than through the driver: the library's export
 //! reassembles the image, and it must be the source byte for byte.
 
-mod common;
+use crate::common;
 
 use std::io::{Seek, SeekFrom};
 use std::path::Path;

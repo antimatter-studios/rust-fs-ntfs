@@ -8,7 +8,7 @@
 //! volume this crate wrote them on in the Windows matrix
 //! (`mac-format-mac-symlink-win-chkdsk`, `mac-format-mac-objid-win-chkdsk`).
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::PathIo;
 use fs_ntfs::view_index::{self, OBJID_INDEX, OBJID_PATH, REPARSE_INDEX, REPARSE_PATH};

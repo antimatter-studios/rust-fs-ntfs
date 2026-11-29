@@ -17,7 +17,7 @@
 //!
 //! The log is located with the `ntfs` crate and decoded here, not through
 //! this crate's `$LogFile` reader.
-mod common;
+use crate::common;
 
 use fs_ntfs::fsck;
 use ntfs::{KnownNtfsFileRecordNumber, Ntfs, NtfsAttributeType};

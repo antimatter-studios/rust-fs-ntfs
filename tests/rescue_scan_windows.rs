@@ -15,7 +15,7 @@
 //!   as the tail (or the backup boot sector the scan keeps as metadata).
 #![cfg(windows)]
 
-mod common;
+use crate::common;
 
 use fs_ntfs::rescue::{scan_to_path, RangeClass, ScanOptions};
 use sha2::{Digest, Sha256};

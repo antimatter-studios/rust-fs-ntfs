@@ -3,7 +3,7 @@
 
 #![allow(unused_unsafe)]
 
-mod common;
+use crate::common;
 
 use fs_ntfs::facade::Filesystem;
 use fs_ntfs::{fs_ntfs_free_clusters, fs_ntfs_mft_free_records};

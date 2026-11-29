@@ -11,7 +11,7 @@
 //! wrote, and its chkdsk left, are checked too: the count must not be
 //! called wrong where Windows itself wrote it.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::fsck::{self, CheckFinding};

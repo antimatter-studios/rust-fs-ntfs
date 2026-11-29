@@ -1,6 +1,6 @@
 //! Hard-link creation tests (§3.1).
 
-mod common;
+use crate::common;
 
 use fs_ntfs::write;
 use ntfs::indexes::NtfsFileNameIndex;

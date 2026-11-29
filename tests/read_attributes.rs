@@ -1,7 +1,7 @@
 //! Tests for `read_attributes` — the debug-oriented attribute-listing
 //! helper added alongside the $Reparse byte-diff investigation.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::write::{create_file, read_attributes};
 

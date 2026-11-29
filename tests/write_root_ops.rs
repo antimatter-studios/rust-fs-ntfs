@@ -2,7 +2,7 @@
 //! overflowed to `$INDEX_ALLOCATION` — specifically the root
 //! directory, which NTFS formatter always lays out that way.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::write;
 use ntfs::Ntfs;

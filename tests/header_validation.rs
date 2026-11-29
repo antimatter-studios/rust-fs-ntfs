@@ -15,7 +15,7 @@
 //!   the block rather than by the header's `index_length`, and sliced
 //!   past the end: a panic on any create in that directory.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::AttrType;
 use fs_ntfs::block_io::{BlockIo, PathIo};

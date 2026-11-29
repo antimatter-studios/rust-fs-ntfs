@@ -3,7 +3,7 @@
 //! marker bytes at each MiB boundary) as the primary fixture since it's
 //! guaranteed non-resident.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::write;
 use ntfs::{Ntfs, NtfsAttributeType, NtfsReadSeek};

@@ -8,7 +8,7 @@
 //! the same runs each time. For unbounded fuzzing, see the §5.2
 //! `cargo-fuzz` targets.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::facade::Filesystem;
 use std::panic::{catch_unwind, AssertUnwindSafe};

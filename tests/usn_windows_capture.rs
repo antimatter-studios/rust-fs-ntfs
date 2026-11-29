@@ -5,7 +5,7 @@
 //! Windows CI job. A missing capture fails, naming that script.
 #![cfg(windows)]
 
-mod common;
+use crate::common;
 
 use fs_ntfs::usn::decode_usn_record_v2;
 

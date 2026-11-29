@@ -10,7 +10,7 @@
 //!   the reserved bits each promise an on-disk structure the call does not
 //!   create.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::mkfs::format_filesystem;

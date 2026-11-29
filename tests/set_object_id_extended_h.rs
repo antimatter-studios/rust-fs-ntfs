@@ -5,7 +5,7 @@
 
 #![allow(unused_unsafe)]
 
-mod common;
+use crate::common;
 
 use fs_ntfs::write::read_object_id_extended;
 use fs_ntfs::{

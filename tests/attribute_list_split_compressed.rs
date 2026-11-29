@@ -13,7 +13,7 @@
 //! are built from the format by hand, not by this crate's codec, and
 //! whole and ranged reads must return every one of them.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};

@@ -6,7 +6,7 @@
 //! dirty state itself, **using upstream `ntfs` crate APIs only**. That
 //! keeps test setup independent of the code under test.
 
-mod common;
+use crate::common;
 
 use std::io::{Read, Seek, SeekFrom, Write};
 
