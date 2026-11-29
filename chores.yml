@@ -83,7 +83,11 @@ vars:
   # grep check under pipefail no longer fails on its own match.
   # v0.10.0: a call waiting on a run's virtiofsd that has gone or stopped
   # answering fails within FLTH_WATCHDOG_TREE_SECS instead of hanging.
-  LINUX_HARNESS_REF: v0.10.0
+  # v0.11.0: guest test concurrency follows the resource profile, and each
+  # guest run gets a private disk-backed temporary directory.
+  # v0.11.1: ci-setup-linux.sh leaves an already read-write /dev/kvm alone,
+  # so a runner with no udev daemon passes setup.
+  LINUX_HARNESS_REF: v0.11.1
 
   # The in-house VHD writer (rust-img-vhd) the Windows jobs build to wrap
   # a raw image for Windows. Not a cargo dependency, so this is the only

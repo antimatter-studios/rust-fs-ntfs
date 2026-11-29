@@ -198,6 +198,15 @@
 # is suppressed and no test changes.
 # Evidence: https://github.com/antimatter-studios/rust-fs-ntfs/actions/runs/39852914842/job/120090406130
 #
+# THE CLI ROW MOVED for #1391, from 54/1784 to 62/2040. Run 46072482664,
+# job 141030945828 (321393e60, a self-hosted x86_64 Linux runner), passed
+# all 15 files and 1497 checks, then exited 65 at 54 lines / 1788 bytes.
+# The retained cli.log names the workspace path four times. That pool checks
+# out under /home/runner/_work and hosted runners under /home/runner/work,
+# one byte shorter each time. Both caps are about 14% above the measurement.
+# No output is suppressed and no test changes.
+# Evidence: https://github.com/antimatter-studios/rust-fs-ntfs/actions/runs/46072482664/job/141030945828
+#
 # THE CLI ROW MOVED for #658, from 51/1703 to 54/1784, with exact caps.
 # Merge-queue run 39883142419, job 120189356148, passed all 15 files and
 # 1405 checks. Its retained cli.log is 54 lines / 1784 bytes, SHA-256
@@ -268,6 +277,6 @@ asan         1100   72000
 scripts       285   10900
 semver         40    4000
 matrix       1850  135000
-cli            54    1784
+cli            62    2040
 cli-oracle     39    1640
 cli-host       52    3780

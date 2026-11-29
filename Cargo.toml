@@ -219,6 +219,13 @@ panic = "unwind"
 # Tests and oracle binaries do not need the shipping profile's fat LTO or
 # single codegen unit. Inherit dev's opt-level 1 and default codegen units;
 # retain overflow checks and debug assertions for the full integration suite.
+#
+# No debug info. It was about 97% of each test program, about 66 MB of each
+# of the suite's 240 programs, 15.2 GB in all (measured in a CI runner pod at
+# 9b3f554), and it made the full suite overrun the runner's 10 GiB work
+# volume. A panic still names its file and line: those come from the panic's
+# location, compiled into the program, not from debug info.
 [profile.test-opt]
 inherits = "dev"
 lto = false
+debug = false
