@@ -781,6 +781,8 @@ mod tests {
 
     // --- read_indx_block_io / update_indx_block_io -------------------------
 
+    // A toy device of at most 55 KiB holding one INDX block; it holds no
+    // volume image. Larger layouts use `ScratchVolume`, on disk.
     struct MemDev(Vec<u8>);
 
     impl BlockIo for MemDev {
@@ -903,22 +905,24 @@ mod tests {
         )
     }
 
-    fn fragmented_storage() -> Vec<u8> {
+    /// 510 clusters of 0x4E filler, on disk, with one INDX block split
+    /// across clusters 100..104 and 500..504.
+    fn fragmented_storage() -> crate::test_image::ScratchVolume {
         let cluster = 512usize;
-        let mut storage = vec![0x4Eu8; 510 * cluster];
+        let storage = crate::test_image::ScratchVolume::new("idx-block", (510 * cluster) as u64);
+        storage.write(0, &vec![0x4Eu8; 510 * cluster]);
         let block = valid_indx_block();
-        storage[100 * cluster..104 * cluster].copy_from_slice(&block[..4 * cluster]);
-        storage[500 * cluster..504 * cluster].copy_from_slice(&block[4 * cluster..]);
+        storage.write((100 * cluster) as u64, &block[..4 * cluster]);
+        storage.write((500 * cluster) as u64, &block[4 * cluster..]);
         storage
     }
 
     #[test]
     fn a_4k_block_split_across_two_512_byte_cluster_runs_round_trips() {
         let cluster = 512usize;
-        let storage = fragmented_storage();
-        let neighbour_after_first = storage[104 * cluster..108 * cluster].to_vec();
-        let neighbour_after_second = storage[504 * cluster..508 * cluster].to_vec();
-        let mut dev = MemDev(storage);
+        let mut dev = fragmented_storage();
+        let neighbour_after_first = dev.read((104 * cluster) as u64, 4 * cluster);
+        let neighbour_after_second = dev.read((504 * cluster) as u64, 4 * cluster);
         let ia = fragmented_ia();
 
         let read = read_indx_block_io(&mut dev, &ia, 0).unwrap();
@@ -932,15 +936,18 @@ mod tests {
         let readback = read_indx_block_io(&mut dev, &ia, 0).unwrap();
         assert_eq!(readback[0x40], 0xAB);
         assert_eq!(readback[3000], 0xCD);
-        assert_eq!(&dev.0[104 * cluster..108 * cluster], &neighbour_after_first);
         assert_eq!(
-            &dev.0[504 * cluster..508 * cluster],
-            &neighbour_after_second
+            dev.read((104 * cluster) as u64, 4 * cluster),
+            neighbour_after_first
+        );
+        assert_eq!(
+            dev.read((504 * cluster) as u64, 4 * cluster),
+            neighbour_after_second
         );
     }
 
     struct FailSecondWrite {
-        inner: MemDev,
+        inner: crate::test_image::ScratchVolume,
         writes: usize,
     }
 
@@ -970,9 +977,9 @@ mod tests {
     #[test]
     fn a_partial_piecewise_write_is_rolled_back_to_the_raw_preimage() {
         let storage = fragmented_storage();
-        let before = storage.clone();
+        let before = storage.snapshot();
         let mut dev = FailSecondWrite {
-            inner: MemDev(storage),
+            inner: storage,
             writes: 0,
         };
 
@@ -984,7 +991,7 @@ mod tests {
         .unwrap_err();
 
         assert!(err.contains("injected second-piece failure"), "{err}");
-        assert_eq!(dev.inner.0, before);
+        assert!(dev.inner.matches(&before));
     }
 
     #[test]

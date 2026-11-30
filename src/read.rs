@@ -2093,31 +2093,12 @@ mod tests {
     use ntfs::structured_values::{NtfsFileNamespace, NtfsStandardInformation};
     use ntfs::{Ntfs, NtfsReadSeek};
 
-    /// In-memory volume so the cross-check has no fixture dependency.
-    struct MemDev {
-        buf: Vec<u8>,
-    }
-    impl BlockIo for MemDev {
-        fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
-            let off = offset as usize;
-            buf.copy_from_slice(&self.buf[off..off + buf.len()]);
-            Ok(())
-        }
-        fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), String> {
-            let off = offset as usize;
-            self.buf[off..off + buf.len()].copy_from_slice(buf);
-            Ok(())
-        }
-        fn size(&self) -> u64 {
-            self.buf.len() as u64
-        }
-    }
+    // A volume on disk, so the cross-check has no fixture dependency.
+    use crate::test_image::ScratchVolume;
 
-    fn fresh_vol() -> MemDev {
+    fn fresh_vol() -> ScratchVolume {
         const SIZE: u64 = 32 * 1024 * 1024;
-        let mut dev = MemDev {
-            buf: vec![0u8; SIZE as usize],
-        };
+        let mut dev = ScratchVolume::new("read", SIZE);
         format_filesystem(
             &mut dev as &mut dyn BlockIo,
             SIZE,
@@ -2131,7 +2112,7 @@ mod tests {
     }
 
     /// The oracle: resolve the same path through the upstream `ntfs` crate.
-    fn upstream_resolve(dev: &mut MemDev, path: &str) -> u64 {
+    fn upstream_resolve(dev: &mut ScratchVolume, path: &str) -> u64 {
         let mut reader = IoReadSeek::new(dev);
         let mut ntfs = Ntfs::new(&mut reader).expect("Ntfs::new");
         ntfs.read_upcase_table(&mut reader).expect("upcase");
@@ -2231,7 +2212,7 @@ mod tests {
     }
 
     /// Oracle: read the unnamed `$DATA` of `path` through the upstream crate.
-    fn upstream_read_data(dev: &mut MemDev, path: &str) -> Vec<u8> {
+    fn upstream_read_data(dev: &mut ScratchVolume, path: &str) -> Vec<u8> {
         let mut reader = IoReadSeek::new(dev);
         let mut ntfs = Ntfs::new(&mut reader).expect("Ntfs::new");
         ntfs.read_upcase_table(&mut reader).expect("upcase");
@@ -2265,7 +2246,7 @@ mod tests {
 
     /// Native read of the unnamed `$DATA` of `path` via resolve_path +
     /// read_attribute_value (the code under test).
-    fn native_read_data(dev: &mut MemDev, path: &str) -> Vec<u8> {
+    fn native_read_data(dev: &mut ScratchVolume, path: &str) -> Vec<u8> {
         let rec = resolve_path(dev, path).expect("resolve");
         read_attribute_value(dev, rec, AttrType::Data, None).expect("read value")
     }
@@ -2361,7 +2342,7 @@ mod tests {
     }
 
     /// Oracle: read a record's SI timestamps/attributes + size via upstream.
-    fn upstream_stat(dev: &mut MemDev, path: &str) -> (u32, [u64; 4], u64, bool) {
+    fn upstream_stat(dev: &mut ScratchVolume, path: &str) -> (u32, [u64; 4], u64, bool) {
         let mut reader = IoReadSeek::new(dev);
         let mut ntfs = Ntfs::new(&mut reader).expect("Ntfs::new");
         ntfs.read_upcase_table(&mut reader).expect("upcase");
@@ -2423,7 +2404,7 @@ mod tests {
 
     /// Oracle: list a directory's entries through the upstream crate, as a
     /// sorted set of (name, record, is_dir).
-    fn upstream_list(dev: &mut MemDev, dir_path: &str) -> Vec<(String, u64, bool)> {
+    fn upstream_list(dev: &mut ScratchVolume, dir_path: &str) -> Vec<(String, u64, bool)> {
         let mut reader = IoReadSeek::new(dev);
         let mut ntfs = Ntfs::new(&mut reader).expect("Ntfs::new");
         ntfs.read_upcase_table(&mut reader).expect("upcase");
@@ -2457,7 +2438,7 @@ mod tests {
         out
     }
 
-    fn native_list(dev: &mut MemDev, dir_path: &str) -> Vec<(String, u64, bool)> {
+    fn native_list(dev: &mut ScratchVolume, dir_path: &str) -> Vec<(String, u64, bool)> {
         let rec = resolve_path(dev, dir_path).expect("resolve dir");
         let mut v: Vec<(String, u64, bool)> = read_dir_entries(dev, rec)
             .expect("read_dir_entries")
@@ -2635,9 +2616,7 @@ mod tests {
         let record = record_with_attribute(&attr);
         let loc = attr_io::find_attribute(&record, AttrType::AttributeList, None)
             .expect("the attribute is in the record");
-        let mut dev = MemDev {
-            buf: vec![0u8; 64 * 4096],
-        };
+        let mut dev = ScratchVolume::new("read-value", 64 * 4096);
 
         let err = read_value_from_record(&mut dev, &params, &record, &loc, Holes::AreAnError)
             .expect_err("a hole in a parsed value must be refused");
@@ -2683,9 +2662,7 @@ mod tests {
         let record = record_with_attribute(&attr);
         let loc = attr_io::find_attribute(&record, AttrType::AttributeList, None)
             .expect("the attribute is in the record");
-        let mut dev = MemDev {
-            buf: vec![0u8; 64 * 4096],
-        };
+        let mut dev = ScratchVolume::new("read-value", 64 * 4096);
 
         let err = read_value_from_record(&mut dev, &params, &record, &loc, Holes::AreAnError)
             .expect_err("a short initialized_size must be refused");
@@ -2769,9 +2746,7 @@ mod tests {
     fn volume_info_label_empty_when_no_volume_name() {
         // A volume with the $VOLUME_NAME omitted reads back an empty label
         // rather than erroring.
-        let mut dev = MemDev {
-            buf: vec![0u8; 32 * 1024 * 1024],
-        };
+        let mut dev = ScratchVolume::new("read", 32 * 1024 * 1024);
         format_filesystem(
             &mut dev as &mut dyn BlockIo,
             32 * 1024 * 1024,
@@ -2792,7 +2767,7 @@ mod tests {
         // is rejected up front — read_volume_info replaced Ntfs::new on the
         // mount path, which used to reject these at +0x03.
         let mut dev = fresh_vol();
-        dev.buf[3..11].copy_from_slice(b"MSDOS5.0");
+        dev.write(3, b"MSDOS5.0");
         let err = read_volume_info(&mut dev).expect_err("should reject non-NTFS OEM");
         assert!(err.contains("not an NTFS volume"), "err={err}");
     }

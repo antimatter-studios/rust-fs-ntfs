@@ -76,6 +76,7 @@ mod tests {
 
     /// Trivial in-memory `fs_core::BlockDevice` for testing the inbound
     /// adapter without dragging in a real qcow2 fixture.
+    // A toy device of at most 4 KiB modelling no volume; it holds no image.
     struct InMemoryFsCore(Mutex<Vec<u8>>);
 
     impl fs_core::BlockRead for InMemoryFsCore {

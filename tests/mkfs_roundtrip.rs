@@ -1,11 +1,10 @@
-//! Round-trip test: format an in-memory volume with `format_filesystem`,
+//! Round-trip test: format a volume kept in a sparse file with `format_filesystem`,
 //! then parse it back with the existing read path (upstream `Ntfs::new`)
 //! and confirm the basic structure (boot sector, $Volume label, root
 //! directory) is intact.
 
 use std::ffi::c_void;
 use std::os::raw::c_int;
-use std::sync::Mutex;
 
 use fs_ntfs::block_io::BlockIo;
 use fs_ntfs::data_runs::decode_runs;
@@ -18,58 +17,31 @@ use ntfs::{KnownNtfsFileRecordNumber, Ntfs, NtfsAttributeType};
 
 const VOL_SIZE: u64 = 64 * 1024 * 1024; // 64 MiB
 
-/// Vec-backed in-memory blockdev. The Rust path passes `&mut dyn BlockIo`
-/// directly; the C ABI test plumbs through via callbacks.
-struct MemDev {
-    buf: Vec<u8>,
+mod common;
+
+use common::ScratchVolume;
+
+/// A volume of `size` zero bytes, kept in a sparse file on disk. The Rust
+/// path passes it as `&mut dyn BlockIo` directly; the C ABI test plumbs it
+/// through callbacks.
+fn new_volume(size: u64) -> ScratchVolume {
+    ScratchVolume::new("mkfs-roundtrip", size)
 }
 
-impl MemDev {
-    fn new(size: u64) -> Self {
-        Self {
-            buf: vec![0u8; size as usize],
-        }
-    }
+/// The independent `ntfs` crate's reader over the volume's file.
+fn reader(dev: &ScratchVolume) -> std::io::BufReader<std::fs::File> {
+    std::io::BufReader::new(std::fs::File::open(dev.path()).expect("open the volume file"))
 }
 
-impl BlockIo for MemDev {
-    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
-        let off = offset as usize;
-        if off + buf.len() > self.buf.len() {
-            return Err(format!(
-                "read past end: offset={off} len={} size={}",
-                buf.len(),
-                self.buf.len()
-            ));
-        }
-        buf.copy_from_slice(&self.buf[off..off + buf.len()]);
-        Ok(())
-    }
-    fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), String> {
-        let off = offset as usize;
-        if off + buf.len() > self.buf.len() {
-            return Err(format!(
-                "write past end: offset={off} len={} size={}",
-                buf.len(),
-                self.buf.len()
-            ));
-        }
-        self.buf[off..off + buf.len()].copy_from_slice(buf);
-        Ok(())
-    }
-    fn size(&self) -> u64 {
-        self.buf.len() as u64
-    }
-}
-
-fn raw_attribute(dev: &MemDev, record_number: u64, attr_type: u32, name: &str) -> Vec<u8> {
-    let bytes_per_sector = u16::from_le_bytes(dev.buf[0x0B..0x0D].try_into().unwrap()) as u64;
-    let sectors_per_cluster = dev.buf[0x0D] as u64;
+fn raw_attribute(dev: &ScratchVolume, record_number: u64, attr_type: u32, name: &str) -> Vec<u8> {
+    let boot = dev.read(0, 512);
+    let bytes_per_sector = u16::from_le_bytes(boot[0x0B..0x0D].try_into().unwrap()) as u64;
+    let sectors_per_cluster = boot[0x0D] as u64;
     let cluster_size = bytes_per_sector * sectors_per_cluster;
-    let mft_lcn = u64::from_le_bytes(dev.buf[0x30..0x38].try_into().unwrap());
+    let mft_lcn = u64::from_le_bytes(boot[0x30..0x38].try_into().unwrap());
     let record_size = 4096usize;
     let record_at = (mft_lcn * cluster_size) as usize + record_number as usize * record_size;
-    let mut record = dev.buf[record_at..record_at + record_size].to_vec();
+    let mut record = dev.read(record_at as u64, record_size);
     // Undo the update sequence array, as a reader does before parsing: the
     // last two bytes of every 512-byte stride hold the sequence number on
     // disk, and the bytes they replaced are saved in the array.
@@ -118,7 +90,7 @@ fn raw_attribute(dev: &MemDev, record_number: u64, attr_type: u32, name: &str) -
 fn created_records_reference_the_parent_security_descriptor() {
     use ntfs::structured_values::NtfsStandardInformation;
 
-    let mut dev = MemDev::new(VOL_SIZE);
+    let mut dev = new_volume(VOL_SIZE);
     format_filesystem(&mut dev, VOL_SIZE, 4096, 4096, None, None).unwrap();
     let directory = fs_ntfs::write::mkdir_io(&mut dev, "/", "directory").unwrap();
     let file = fs_ntfs::write::create_file_io(&mut dev, "/", "file").unwrap();
@@ -126,7 +98,7 @@ fn created_records_reference_the_parent_security_descriptor() {
 
     // The independent reader must see mkfs's existing catalog ID in
     // every new record, including creation beneath a new directory.
-    let mut cursor = std::io::Cursor::new(&dev.buf);
+    let mut cursor = reader(&dev);
     let ntfs = Ntfs::new(&mut cursor).unwrap();
     for number in [5, directory, file, nested] {
         let record = ntfs.file(&mut cursor, number).unwrap();
@@ -152,19 +124,19 @@ fn a_small_volume_places_its_mirror_after_metadata_and_reads_back_independently(
     assert!(plan.root_index_lcn + plan.root_index_clusters < plan.mftmirr_lcn);
     assert!(plan.mftmirr_lcn + plan.mftmirr_clusters < plan.backup_boot_lcn);
 
-    let mut dev = MemDev::new(size);
+    let mut dev = new_volume(size);
     fs_ntfs::mkfs::format_with_plan(&mut dev, &plan).expect("format an 8 MiB volume");
-    let boot_mirror = u64::from_le_bytes(dev.buf[0x38..0x40].try_into().unwrap());
+    let boot_mirror = u64::from_le_bytes(dev.read(0x38, 8).try_into().unwrap());
     assert_eq!(boot_mirror, plan.mftmirr_lcn);
     let primary_offset = (plan.mft_lcn * u64::from(plan.cluster_size)) as usize;
     let mirror_offset = (boot_mirror * u64::from(plan.cluster_size)) as usize;
     let mirrored_bytes = (plan.mftmirr_records * u64::from(plan.mft_record_size)) as usize;
     assert_eq!(
-        &dev.buf[primary_offset..primary_offset + mirrored_bytes],
-        &dev.buf[mirror_offset..mirror_offset + mirrored_bytes]
+        dev.read(primary_offset as u64, mirrored_bytes),
+        dev.read(mirror_offset as u64, mirrored_bytes)
     );
 
-    let mut cursor = std::io::Cursor::new(&dev.buf);
+    let mut cursor = reader(&dev);
     let mut ntfs = Ntfs::new(&mut cursor).expect("independent reader opens the small volume");
     ntfs.read_upcase_table(&mut cursor)
         .expect("independent reader reads $UpCase");
@@ -193,7 +165,7 @@ fn the_small_volume_layout_still_refuses_a_mirror_at_the_backup_boot_boundary() 
 
 #[test]
 fn format_and_parse_back() {
-    let mut dev = MemDev::new(VOL_SIZE);
+    let mut dev = new_volume(VOL_SIZE);
     format_filesystem(
         &mut dev,
         VOL_SIZE,
@@ -205,7 +177,7 @@ fn format_and_parse_back() {
     .expect("format_filesystem");
 
     // Parse back via upstream Ntfs.
-    let mut cursor = std::io::Cursor::new(&dev.buf);
+    let mut cursor = reader(&dev);
     let mut ntfs = Ntfs::new(&mut cursor).expect("Ntfs::new on freshly formatted volume");
     ntfs.read_upcase_table(&mut cursor)
         .expect("read $UpCase from freshly formatted volume");
@@ -335,7 +307,7 @@ fn format_and_parse_back() {
 fn secure_record_has_sds_sdh_sii_named_streams() {
     use fs_ntfs::sds::{sdh_hash, SDS_HEADER_LEN, SDS_MIRROR_GAP};
 
-    let mut dev = MemDev::new(VOL_SIZE);
+    let mut dev = new_volume(VOL_SIZE);
     format_filesystem(&mut dev, VOL_SIZE, 4096, 4096, Some("TESTVOL"), None)
         .expect("format_filesystem");
 
@@ -353,7 +325,7 @@ fn secure_record_has_sds_sdh_sii_named_streams() {
     let expected_hash = sdh_hash(SD_SYSFILE_RW);
     let expected_sds_size: u32 = SDS_HEADER_LEN + SD_SYSFILE_RW.len() as u32;
 
-    let mut cursor = std::io::Cursor::new(&dev.buf);
+    let mut cursor = reader(&dev);
     let mut ntfs = Ntfs::new(&mut cursor).expect("Ntfs::new");
     ntfs.read_upcase_table(&mut cursor).expect("upcase");
 
@@ -583,7 +555,7 @@ fn sparse_system_streams_have_extended_headers_and_real_allocation_totals() {
     use fs_ntfs::sds::SDS_MIRROR_GAP;
 
     const CLUSTER_SIZE: u64 = 4096;
-    let mut dev = MemDev::new(VOL_SIZE);
+    let mut dev = new_volume(VOL_SIZE);
     format_filesystem(
         &mut dev,
         VOL_SIZE,
@@ -619,7 +591,7 @@ fn sparse_system_streams_have_extended_headers_and_real_allocation_totals() {
 
 #[test]
 fn sparse_system_records_mark_file_metadata_sparse() {
-    let mut dev = MemDev::new(VOL_SIZE);
+    let mut dev = new_volume(VOL_SIZE);
     format_filesystem(&mut dev, VOL_SIZE, 4096, 4096, Some("TESTVOL"), None)
         .expect("format_filesystem");
 
@@ -667,7 +639,7 @@ fn sparse_system_records_mark_file_metadata_sparse() {
 /// "corruption discovered".
 #[test]
 fn extend_record_is_empty_directory() {
-    let mut dev = MemDev::new(VOL_SIZE);
+    let mut dev = new_volume(VOL_SIZE);
     format_filesystem(
         &mut dev,
         VOL_SIZE,
@@ -678,7 +650,7 @@ fn extend_record_is_empty_directory() {
     )
     .expect("format_filesystem");
 
-    let mut cursor = std::io::Cursor::new(&dev.buf);
+    let mut cursor = reader(&dev);
     let ntfs = Ntfs::new(&mut cursor).expect("Ntfs::new on freshly formatted volume");
 
     // Open rec 11 via the upstream crate.
@@ -746,7 +718,7 @@ fn extend_record_is_empty_directory() {
 #[test]
 fn extend_child_names_use_posix_namespace_across_geometries() {
     for (cluster_size, record_size) in [(512, 4096), (4096, 4096), (8192, 4096)] {
-        let mut dev = MemDev::new(VOL_SIZE);
+        let mut dev = new_volume(VOL_SIZE);
         format_filesystem(
             &mut dev,
             VOL_SIZE,
@@ -757,7 +729,7 @@ fn extend_child_names_use_posix_namespace_across_geometries() {
         )
         .expect("format_filesystem");
 
-        let mut cursor = std::io::Cursor::new(&dev.buf);
+        let mut cursor = reader(&dev);
         let ntfs = Ntfs::new(&mut cursor).expect("open freshly formatted volume");
 
         for record_number in [rec::OBJID, rec::REPARSE, rec::QUOTA] {
@@ -832,7 +804,7 @@ fn mft_layout_from_bpb(buf: &[u8]) -> (usize, usize) {
 /// without $ObjId under $Extend; with it, /scan exits 0.
 #[test]
 fn objid_slot_is_populated() {
-    let mut dev = MemDev::new(VOL_SIZE);
+    let mut dev = new_volume(VOL_SIZE);
     format_filesystem(
         &mut dev,
         VOL_SIZE,
@@ -843,9 +815,9 @@ fn objid_slot_is_populated() {
     )
     .expect("format_filesystem");
 
-    let (mft_offset, record_size) = mft_layout_from_bpb(&dev.buf);
+    let (mft_offset, record_size) = mft_layout_from_bpb(&dev.read(0, 512));
     let rec16 = mft_offset + 16 * record_size;
-    let slot = &dev.buf[rec16..rec16 + record_size];
+    let slot = &dev.read(rec16 as u64, record_size);
     assert_eq!(&slot[0..4], b"FILE", "rec 16 must have FILE magic");
     let flags = u16::from_le_bytes([slot[22], slot[23]]);
     assert_eq!(
@@ -857,7 +829,7 @@ fn objid_slot_is_populated() {
 /// Slots 17 ($Reparse) and 18 ($Quota) must be populated; slot 19+ must be zeroed.
 #[test]
 fn extend_child_slots_17_18_populated_19_is_zeroed() {
-    let mut dev = MemDev::new(VOL_SIZE);
+    let mut dev = new_volume(VOL_SIZE);
     format_filesystem(
         &mut dev,
         VOL_SIZE,
@@ -868,11 +840,11 @@ fn extend_child_slots_17_18_populated_19_is_zeroed() {
     )
     .expect("format_filesystem");
 
-    let (mft_offset, record_size) = mft_layout_from_bpb(&dev.buf);
+    let (mft_offset, record_size) = mft_layout_from_bpb(&dev.read(0, 512));
 
     // rec 17 = $Reparse: FILE magic + IN_USE|0x0004|VIEW_INDEX = 0x000D
     let rec17_off = mft_offset + 17 * record_size;
-    let s17 = &dev.buf[rec17_off..rec17_off + record_size];
+    let s17 = &dev.read(rec17_off as u64, record_size);
     assert_eq!(&s17[0..4], b"FILE", "rec 17 must have FILE magic");
     let flags17 = u16::from_le_bytes([s17[22], s17[23]]);
     assert_eq!(
@@ -882,7 +854,7 @@ fn extend_child_slots_17_18_populated_19_is_zeroed() {
 
     // rec 18 = $Quota: FILE magic + IN_USE|0x0004|VIEW_INDEX = 0x000D
     let rec18_off = mft_offset + 18 * record_size;
-    let s18 = &dev.buf[rec18_off..rec18_off + record_size];
+    let s18 = &dev.read(rec18_off as u64, record_size);
     assert_eq!(&s18[0..4], b"FILE", "rec 18 must have FILE magic");
     let flags18 = u16::from_le_bytes([s18[22], s18[23]]);
     assert_eq!(
@@ -893,7 +865,7 @@ fn extend_child_slots_17_18_populated_19_is_zeroed() {
     // rec 19 must be zeroed (no further $Extend children)
     let rec19_off = mft_offset + 19 * record_size;
     assert!(
-        dev.buf[rec19_off..rec19_off + record_size]
+        dev.read(rec19_off as u64, record_size)
             .iter()
             .all(|&b| b == 0),
         "rec 19 must be a zeroed MFT slot"
@@ -901,12 +873,12 @@ fn extend_child_slots_17_18_populated_19_is_zeroed() {
 }
 
 // --------------------------------------------------------------------------
-// C ABI smoke: drive `fs_ntfs_mkfs` with callbacks against a Vec-backed
-// context, then re-parse the resulting buffer.
+// C ABI smoke: drive `fs_ntfs_mkfs` with callbacks against a file-backed
+// context, then re-parse the resulting volume.
 // --------------------------------------------------------------------------
 
 struct Ctx {
-    buf: Mutex<Vec<u8>>,
+    volume: ScratchVolume,
 }
 
 unsafe extern "C" fn read_cb(
@@ -916,14 +888,11 @@ unsafe extern "C" fn read_cb(
     length: u64,
 ) -> c_int {
     let ctx = &*(ctx as *const Ctx);
-    let v = ctx.buf.lock().expect("lock");
-    let off = offset as usize;
     let len = length as usize;
-    if off + len > v.len() {
+    let slice = std::slice::from_raw_parts_mut(buf as *mut u8, len);
+    if fs_core::BlockRead::read_at(&ctx.volume, offset, slice).is_err() {
         return 1;
     }
-    let slice = std::slice::from_raw_parts_mut(buf as *mut u8, len);
-    slice.copy_from_slice(&v[off..off + len]);
     0
 }
 
@@ -934,21 +903,18 @@ unsafe extern "C" fn write_cb(
     length: u64,
 ) -> c_int {
     let ctx = &*(ctx as *const Ctx);
-    let mut v = ctx.buf.lock().expect("lock");
-    let off = offset as usize;
     let len = length as usize;
-    if off + len > v.len() {
+    let slice = std::slice::from_raw_parts(buf as *const u8, len);
+    if fs_core::BlockDevice::write_at(&ctx.volume, offset, slice).is_err() {
         return 1;
     }
-    let slice = std::slice::from_raw_parts(buf as *const u8, len);
-    v[off..off + len].copy_from_slice(slice);
     0
 }
 
 #[test]
 fn capi_mkfs_then_parse() {
     let ctx = Ctx {
-        buf: Mutex::new(vec![0u8; VOL_SIZE as usize]),
+        volume: new_volume(VOL_SIZE),
     };
     let cfg = FsNtfsBlockdevCfg {
         read: read_cb,
@@ -959,8 +925,7 @@ fn capi_mkfs_then_parse() {
     let rc = fs_ntfs_mkfs(&cfg);
     assert_eq!(rc, 0, "fs_ntfs_mkfs failed");
 
-    let buf = ctx.buf.lock().expect("lock").clone();
-    let mut cursor = std::io::Cursor::new(&buf);
+    let mut cursor = reader(&ctx.volume);
     let mut ntfs = Ntfs::new(&mut cursor).expect("Ntfs::new");
     ntfs.read_upcase_table(&mut cursor).expect("upcase");
     assert_eq!(ntfs.cluster_size(), 4096);
@@ -979,7 +944,7 @@ fn secure_sds_is_one_contiguous_unflagged_run() {
     use fs_ntfs::sds::SDS_MIRROR_GAP;
 
     for cluster_size in [4096u32, 65536] {
-        let mut dev = MemDev::new(VOL_SIZE);
+        let mut dev = new_volume(VOL_SIZE);
         format_filesystem(&mut dev, VOL_SIZE, cluster_size, 4096, Some("SDS"), None)
             .expect("format");
         let attr = raw_attribute(&dev, rec::SECURE as u64, 0x80, stream::SDS);
@@ -1006,13 +971,14 @@ fn secure_sds_is_one_contiguous_unflagged_run() {
 
 /// One MFT record with its update-sequence fixups applied, so a structure
 /// that crosses a sector's last two bytes reads as written.
-fn fixed_up_record(dev: &MemDev, record_number: u64) -> Vec<u8> {
-    let bytes_per_sector = u16::from_le_bytes(dev.buf[0x0B..0x0D].try_into().unwrap()) as usize;
-    let cluster_size = bytes_per_sector * dev.buf[0x0D] as usize;
-    let mft_lcn = u64::from_le_bytes(dev.buf[0x30..0x38].try_into().unwrap()) as usize;
+fn fixed_up_record(dev: &ScratchVolume, record_number: u64) -> Vec<u8> {
+    let boot = dev.read(0, 512);
+    let bytes_per_sector = u16::from_le_bytes(boot[0x0B..0x0D].try_into().unwrap()) as usize;
+    let cluster_size = bytes_per_sector * boot[0x0D] as usize;
+    let mft_lcn = u64::from_le_bytes(boot[0x30..0x38].try_into().unwrap()) as usize;
     let record_size = 4096usize;
     let at = mft_lcn * cluster_size + record_number as usize * record_size;
-    let mut record = dev.buf[at..at + record_size].to_vec();
+    let mut record = dev.read(at as u64, record_size);
     let usa_at = u16::from_le_bytes(record[4..6].try_into().unwrap()) as usize;
     let usa_count = u16::from_le_bytes(record[6..8].try_into().unwrap()) as usize;
     for i in 1..usa_count {
@@ -1051,7 +1017,7 @@ fn resident_value(record: &[u8], attr_type: u32) -> Vec<u8> {
 #[test]
 fn quota_default_policy_is_present_for_every_supported_cluster_size() {
     for cluster_size in [4096u32, 65536] {
-        let mut dev = MemDev::new(VOL_SIZE);
+        let mut dev = new_volume(VOL_SIZE);
         format_filesystem(&mut dev, VOL_SIZE, cluster_size, 4096, Some("QUOTA"), None)
             .expect("format");
 
@@ -1116,7 +1082,7 @@ fn quota_default_policy_is_present_for_every_supported_cluster_size() {
 #[test]
 fn extend_index_keys_duplicate_child_file_names() {
     for cluster_size in [4096u32, 65536] {
-        let mut dev = MemDev::new(VOL_SIZE);
+        let mut dev = new_volume(VOL_SIZE);
         format_filesystem(&mut dev, VOL_SIZE, cluster_size, 4096, Some("EXT"), None)
             .expect("format");
         let root = resident_value(&fixed_up_record(&dev, rec::EXTEND as u64), 0x90);

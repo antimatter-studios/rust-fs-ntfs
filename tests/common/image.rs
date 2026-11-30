@@ -231,7 +231,7 @@ fn copy_zero_sparse(
 }
 
 #[cfg(windows)]
-fn mark_sparse(file: &File) -> io::Result<()> {
+pub fn mark_sparse(file: &File) -> io::Result<()> {
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
     #[link(name = "kernel32")]
