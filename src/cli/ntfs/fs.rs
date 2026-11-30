@@ -258,31 +258,37 @@ fn command() -> Cmd {
         )
         .subcommand(
             Cmd::new("export")
-                .about("Export a regular file in bounded chunks, publishing it only when complete")
-                .args(transfer::export_args())
+                .about("Export a regular file or, with --recursive, a directory tree, in bounded chunks, publishing each file only when complete")
+                .args(transfer::export_args_with_tree())
                 .arg(preserve_arg(
                     "Not yet kept by export: each value given is refused with exit 3, \
                      and nothing is published",
                 ))
                 .after_help(
                     "Examples:\n  fs.ntfs disk.img export /notes.txt notes.txt\n  \
-                     fs.ntfs disk.img export /notes.txt notes.txt --replace\n  \
-                     fs.ntfs disk.img export /notes.txt - > notes.txt\n\n\
+                     fs.ntfs disk.img export /notes.txt notes.txt --replace --verify\n  \
+                     fs.ntfs disk.img export /notes.txt - > notes.txt\n  \
+                     fs.ntfs disk.img export --recursive /Users/me ./me\n\n\
                      Copies the unnamed data stream in fixed-size chunks. A local file is \
                      published only when complete; an existing name needs --replace. \
                      Directories and reparse points are refused. A compressed stream is \
                      decompressed one compression unit at a time; encrypted streams are \
-                     refused. Only single files are supported. --preserve is refused: \
-                     export keeps no metadata yet.",
+                     refused. --recursive copies a directory tree, each file published \
+                     only when complete and each item reported; reparse points in it are \
+                     reported unsupported and never followed, and an encrypted file is \
+                     refused by name while its siblings continue. --verify reads each \
+                     staged file back before publishing it. --preserve is refused: export \
+                     keeps no metadata yet.",
                 ),
         )
         .subcommand(
             Cmd::new("import")
-                .about("Import one regular file or stdin through bounded staged writes")
+                .about("Import a regular file, stdin or, with --recursive, a local tree, through bounded staged writes")
                 .arg(Arg::new("source").value_name("SRC").required(true).value_parser(value_parser!(OsString)))
                 .arg(Arg::new("path").value_name("PATH").required(true).value_parser(value_parser!(OsString)))
                 .arg(Arg::new("replace").long("replace").action(ArgAction::SetTrue))
                 .arg(Arg::new("verify").long("verify").action(ArgAction::SetTrue))
+                .args(import_tree_args())
                 .arg(preserve_arg(
                     "Keep the source's times (modification and access); links, sparse \
                      and xattrs are refused with exit 3 before the image is written",
@@ -298,7 +304,12 @@ fn command() -> Cmd {
                      one step. A kill may leave the .partial file, visible through ls. Only \
                      single files are supported. --preserve=times sets the staged file's \
                      times before it is renamed, so PATH appears with them; SRC - has no \
-                     times to keep. SRC may not be the image itself.",
+                     times to keep. SRC may not be the image itself. --recursive imports \
+                     a local tree: directories merge, each file is staged and renamed \
+                     like a single import, and each item is reported, so a refused or \
+                     failed item leaves its siblings and no partial file. Names Windows \
+                     cannot hold, or that match an existing name in another spelling, \
+                     are refused.",
                 ),
         )
         .subcommand(
@@ -649,8 +660,23 @@ fn run(matches: &ArgMatches) -> Result<Outcome, CliError> {
                     "export --preserve={what}: export keeps no metadata yet"
                 )));
             }
+            let tree = transfer::TreeOptions::from_matches(sub)?;
+            let image = std::path::Path::new(target);
             let (mut dev, _) = device::mount(target, offset, false)?;
-            export(&mut dev, std::path::Path::new(target), &request)
+            if tree.recursive {
+                transfer::export_tree(
+                    &request,
+                    &mut super::tree::TreeExport::new(&mut dev, image),
+                    tree,
+                )
+            } else {
+                export(
+                    &mut dev,
+                    image,
+                    &request,
+                    transfer::ExportOptions::from_matches(sub)?,
+                )
+            }
         }
         "import" => super::import::run(
             target,
@@ -658,9 +684,14 @@ fn run(matches: &ArgMatches) -> Result<Outcome, CliError> {
             path_arg(sub)?,
             sub.get_one::<OsString>("source")
                 .expect("clap requires source"),
-            sub.get_flag("replace"),
-            sub.get_flag("verify"),
-            &preserved(sub),
+            super::import::Options {
+                replace: sub.get_flag("replace"),
+                verify: sub.get_flag("verify"),
+                preserve: preserved(sub),
+                recursive: sub
+                    .get_flag("recursive")
+                    .then(|| *sub.get_one::<usize>("max-depth").expect("clap default")),
+            },
         ),
         "read" => {
             let (mut dev, _) = device::mount(target, offset, false)?;
@@ -757,7 +788,7 @@ pub(super) fn ntfs_error(path: &str, e: Error) -> CliError {
 /// matches whatever the message says; every other error is
 /// [`ntfs_error`]'s. Only path resolution maps this way, so metadata that
 /// turns out missing part-way through a read is not taken for a missing path.
-fn read_error(path: &str, e: Error) -> CliError {
+pub(super) fn read_error(path: &str, e: Error) -> CliError {
     match e.kind() {
         Kind::NotFound => CliError::not_found(format!("{path}: {e}")),
         _ => ntfs_error(path, e),
@@ -933,6 +964,13 @@ fn preserve_arg(help: &'static str) -> Arg {
         .value_delimiter(',')
         .action(ArgAction::Append)
         .help(help)
+}
+
+/// Core's `--recursive` and `--max-depth` for a tree import; `--preserve`
+/// is NTFS's own ([`preserve_arg`]).
+fn import_tree_args() -> [Arg; 2] {
+    let [_, _, _, recursive, max_depth, _] = transfer::import_args_with_tree();
+    [recursive, max_depth]
 }
 
 fn preserved(sub: &ArgMatches) -> Vec<String> {
@@ -1126,7 +1164,11 @@ fn times(created: u64, modified: u64, changed: u64, accessed: u64) -> Vec<(&'sta
 
 /// The records holding a file's attributes of `kind`: its base record,
 /// and every extension record its `$ATTRIBUTE_LIST` names for that kind.
-fn records_holding(dev: &mut Device, record: u64, kind: AttrType) -> Result<Vec<u64>, Error> {
+pub(super) fn records_holding(
+    dev: &mut Device,
+    record: u64,
+    kind: AttrType,
+) -> Result<Vec<u64>, Error> {
     let mut records = vec![record];
     if let Some(list) =
         read::read_attribute_value_if_present(dev, record, AttrType::AttributeList, None)?
@@ -1562,6 +1604,7 @@ fn export(
     dev: &mut Device,
     image: &std::path::Path,
     request: &ExportRequest,
+    options: transfer::ExportOptions,
 ) -> Result<Outcome, CliError> {
     let path = request
         .path
@@ -1580,9 +1623,25 @@ fn export(
             "{path}: is a reparse point; export does not follow links or transformed data"
         )));
     }
-    // The native encrypted range reader would materialise the whole stream.
-    // Check the actual attribute flags in every extent, not just SI's flags,
-    // so this adapter never silently falls back to a whole-file buffer.
+    refuse_encrypted(dev, record, path)?;
+    transfer::export_with_options(
+        request,
+        &mut ExportFile {
+            dev,
+            image,
+            record,
+            size: st.size,
+            path,
+        },
+        options,
+    )
+}
+
+/// Refuse a file whose unnamed `$DATA` is encrypted, by name (exit 3). The
+/// native encrypted range reader would materialise the whole stream, so the
+/// actual attribute flags in every extent are checked, not just
+/// `$STANDARD_INFORMATION`'s, and no export falls back to a whole-file buffer.
+pub(super) fn refuse_encrypted(dev: &mut Device, record: u64, path: &str) -> Result<(), CliError> {
     for holder in records_holding(dev, record, AttrType::Data).map_err(|e| ntfs_error(path, e))? {
         let (_, bytes) =
             fs_ntfs::mft_io::read_mft_record_io(dev, holder).map_err(|e| ntfs_error(path, e))?;
@@ -1599,16 +1658,7 @@ fn export(
             }
         }
     }
-    transfer::export(
-        request,
-        &mut ExportFile {
-            dev,
-            image,
-            record,
-            size: st.size,
-            path,
-        },
-    )
+    Ok(())
 }
 
 /// Stream a regular file's selected `$DATA`. Each chunk is read before it is
