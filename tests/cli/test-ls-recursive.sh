@@ -109,6 +109,12 @@ check "ls -R with --offset lists the same tree" cmp -s "$SANDBOX/tree.json" "$SA
 
 check "ls -R left the image as it was" cmp -s "$img" "$SANDBOX/before.img"
 
+# The defaults are rust-fs-core's, the same for every driver.
+fs.ntfs ls --help >"$SANDBOX/help.txt" 2>&1
+check "ls --help states the default depth" grep -q 'default: 64' "$SANDBOX/help.txt"
+check "ls --help states the default entry count" grep -q 'default: 100000' "$SANDBOX/help.txt"
+check "ls --help says a reparse point is never followed" grep -q 'never follow a reparse point' "$SANDBOX/help.txt"
+
 # The generated documentation must carry each option too.
 rust-fs-ntfs generate man "$SANDBOX/share" >/dev/null
 rust-fs-ntfs generate completions "$SANDBOX/share" >/dev/null
