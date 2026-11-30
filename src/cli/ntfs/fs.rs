@@ -260,6 +260,10 @@ fn command() -> Cmd {
             Cmd::new("export")
                 .about("Export a regular file in bounded chunks, publishing it only when complete")
                 .args(transfer::export_args())
+                .arg(preserve_arg(
+                    "Not yet kept by export: each value given is refused with exit 3, \
+                     and nothing is published",
+                ))
                 .after_help(
                     "Examples:\n  fs.ntfs disk.img export /notes.txt notes.txt\n  \
                      fs.ntfs disk.img export /notes.txt notes.txt --replace\n  \
@@ -268,7 +272,8 @@ fn command() -> Cmd {
                      published only when complete; an existing name needs --replace. \
                      Directories and reparse points are refused. A compressed stream is \
                      decompressed one compression unit at a time; encrypted streams are \
-                     refused. Only single files are supported.",
+                     refused. Only single files are supported. --preserve is refused: \
+                     export keeps no metadata yet.",
                 ),
         )
         .subcommand(
@@ -278,6 +283,10 @@ fn command() -> Cmd {
                 .arg(Arg::new("path").value_name("PATH").required(true).value_parser(value_parser!(OsString)))
                 .arg(Arg::new("replace").long("replace").action(ArgAction::SetTrue))
                 .arg(Arg::new("verify").long("verify").action(ArgAction::SetTrue))
+                .arg(preserve_arg(
+                    "Keep the source's times (modification and access); links, sparse \
+                     and xattrs are refused with exit 3 before the image is written",
+                ))
                 .after_help(
                     "Examples:\n  fs.ntfs disk.img import --verify backup.tar /backup.tar\n  \
                      cat backup.tar | fs.ntfs disk.img import - /backup.tar\n\n\
@@ -287,7 +296,9 @@ fn command() -> Cmd {
                      staged SHA-256 before publication. An existing PATH is refused; \
                      --replace exits 3, since this driver's rename cannot replace a name in \
                      one step. A kill may leave the .partial file, visible through ls. Only \
-                     single files are supported.",
+                     single files are supported. --preserve=times sets the staged file's \
+                     times before it is renamed, so PATH appears with them; SRC - has no \
+                     times to keep. SRC may not be the image itself.",
                 ),
         )
         .subcommand(
@@ -633,8 +644,13 @@ fn run(matches: &ArgMatches) -> Result<Outcome, CliError> {
         }
         "export" => {
             let request = ExportRequest::from_matches(sub)?;
+            if let Some(what) = preserved(sub).first() {
+                return Err(CliError::not_implemented(format!(
+                    "export --preserve={what}: export keeps no metadata yet"
+                )));
+            }
             let (mut dev, _) = device::mount(target, offset, false)?;
-            export(&mut dev, &request)
+            export(&mut dev, std::path::Path::new(target), &request)
         }
         "import" => super::import::run(
             target,
@@ -644,6 +660,7 @@ fn run(matches: &ArgMatches) -> Result<Outcome, CliError> {
                 .expect("clap requires source"),
             sub.get_flag("replace"),
             sub.get_flag("verify"),
+            &preserved(sub),
         ),
         "read" => {
             let (mut dev, _) = device::mount(target, offset, false)?;
@@ -902,6 +919,26 @@ fn recursive_entry(item: Json, path: String, depth: u64, revisited: bool) -> Jso
         fields.push(("revisited".into(), Json::from(true)));
     }
     Json::Obj(fields)
+}
+
+/// What a transfer may be asked to keep: the family's `links`, `times` and
+/// `sparse`, and NTFS's `xattrs` (extended attributes and named streams).
+/// Each verb keeps what it can and refuses the rest by name, never dropping
+/// a requested piece silently.
+fn preserve_arg(help: &'static str) -> Arg {
+    Arg::new("preserve")
+        .long("preserve")
+        .value_name("WHAT")
+        .value_parser(["links", "times", "sparse", "xattrs"])
+        .value_delimiter(',')
+        .action(ArgAction::Append)
+        .help(help)
+}
+
+fn preserved(sub: &ArgMatches) -> Vec<String> {
+    sub.get_many::<String>("preserve")
+        .map(|values| values.cloned().collect())
+        .unwrap_or_default()
 }
 
 /// An iterative depth-first walk: one directory's remaining entries per
@@ -1489,12 +1526,19 @@ fn xattr(
 /// compression unit when the stream is compressed.
 struct ExportFile<'a> {
     dev: &'a mut Device,
+    image: &'a std::path::Path,
     record: u64,
     size: u64,
     path: &'a str,
 }
 
 impl FileSource for ExportFile<'_> {
+    /// The backing image, so the shared export refuses a destination that
+    /// is the image itself, by any name, before staging anything.
+    fn image_path(&self) -> Option<&std::path::Path> {
+        Some(self.image)
+    }
+
     fn size(&self) -> u64 {
         self.size
     }
@@ -1514,7 +1558,11 @@ impl FileSource for ExportFile<'_> {
     }
 }
 
-fn export(dev: &mut Device, request: &ExportRequest) -> Result<Outcome, CliError> {
+fn export(
+    dev: &mut Device,
+    image: &std::path::Path,
+    request: &ExportRequest,
+) -> Result<Outcome, CliError> {
     let path = request
         .path
         .to_str()
@@ -1555,6 +1603,7 @@ fn export(dev: &mut Device, request: &ExportRequest) -> Result<Outcome, CliError
         request,
         &mut ExportFile {
             dev,
+            image,
             record,
             size: st.size,
             path,
