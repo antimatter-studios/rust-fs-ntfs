@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# The licence and provenance preflight for what ships (#1469, #1402
+# PLATFORM-10). cargo-deny (ci.yml) already holds every dependency's licence
+# to the permissive allow-list; this holds the rest:
+#
+# 1. The published crate carries no binary file that NOTICE does not
+#    account for, no disk image, and nothing from vendor/.
+# 2. The shipped tools link neither the vendored ntfs reader nor an oracle:
+#    those are test-only, run in disposable environments, and are not
+#    production linkage.
+# 3. The release tarball ships NOTICE (the Windows data the binary embeds)
+#    and THIRD-PARTY-LICENSES.md (every linked crate's notices) beside
+#    LICENSE-*.
+# 4. THIRD-PARTY-LICENSES.md is current and lists no copyleft licence.
+#
+# Each check is also run on a bad input, which it must refuse.
+set -uo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+scratch="$(mktemp -d)"
+trap 'rm -rf "$scratch"' EXIT
+fails=0
+ok() { echo "ok $1"; }
+fail() { echo "FAIL package-preflight: $1" >&2; fails=$((fails + 1)); }
+
+# files_ok ROOT LIST: every listed file under ROOT is text, or a binary
+# ROOT/NOTICE names; none is a disk image or under vendor/.
+files_ok() {
+    python3 - "$1" "$2" <<'EOF'
+import os, re, sys
+root, listing = sys.argv[1], sys.argv[2]
+notice = open(os.path.join(root, "NOTICE"), encoding="utf-8").read()
+image = re.compile(r"\.(img|vhdx?|vmdk|qcow2|raw|iso|dmg|e01|aff4?)(\.(gz|xz|zst))?$", re.I)
+bad = []
+for rel in open(listing).read().split():
+    path = os.path.join(root, rel)
+    if rel.startswith("vendor/"):
+        bad.append(f"{rel}: vendor/ is test-only and must not be published")
+    elif image.search(rel):
+        bad.append(f"{rel}: a disk image in the published crate")
+    elif os.path.isfile(path) and os.path.getsize(path) > 0:
+        with open(path, "rb") as f:
+            binary = b"\0" in f.read(8192)
+        if binary and rel not in notice:
+            bad.append(f"{rel}: a binary file NOTICE does not account for")
+for b in bad:
+    print(b, file=sys.stderr)
+sys.exit(1 if bad else 0)
+EOF
+}
+
+# 1. The published crate's files.
+if (cd "$ROOT" && cargo package --list --allow-dirty --quiet) >"$scratch/package" 2>"$scratch/err"; then
+    if files_ok "$ROOT" "$scratch/package" 2>"$scratch/why"; then
+        ok "the published crate holds no unaccounted binary, image or vendored file ($(wc -l <"$scratch/package") files)"
+    else
+        fail "the published crate: $(cat "$scratch/why")"
+    fi
+    grep -qx NOTICE "$scratch/package" || fail "the published crate does not carry NOTICE"
+    # The controls, in a scratch root holding this NOTICE: an unaccounted
+    # binary, an image and a vendored file are refused; a binary NOTICE
+    # names is accepted.
+    mkdir -p "$scratch/root/src"
+    cp "$ROOT/NOTICE" "$scratch/root/NOTICE"
+    printf 'stray\0binary' >"$scratch/root/stray.bin"
+    printf 'named\0binary' >"$scratch/root/src/upcase-canonical.bin"
+    for extra in stray.bin test-disks/volume.img vendor/ntfs/src/lib.rs; do
+        echo "$extra" >"$scratch/control"
+        if files_ok "$scratch/root" "$scratch/control" 2>/dev/null; then
+            fail "the file check accepted $extra"
+        else
+            ok "the file check refuses $extra"
+        fi
+    done
+    echo src/upcase-canonical.bin >"$scratch/control"
+    files_ok "$scratch/root" "$scratch/control" \
+        && ok "the file check accepts a binary NOTICE names" \
+        || fail "the file check refused a binary NOTICE names"
+else
+    fail "cargo package --list failed: $(cat "$scratch/err")"
+fi
+
+# 2. What the shipped tools link.
+if python3 "$ROOT/scripts/third-party-licenses.py" names >"$scratch/linked" 2>"$scratch/err"; then
+    for test_only in ntfs logfile-record-oracle fs-ntfs-fuzz; do
+        if grep -qx "$test_only" "$scratch/linked"; then
+            fail "the shipped tools link $test_only, which is test-only"
+        else
+            ok "the shipped tools do not link $test_only"
+        fi
+    done
+    # The control: the walk does see what is linked.
+    grep -qx rust-fs-core "$scratch/linked" \
+        && ok "the linkage walk sees rust-fs-core, which the tools link" \
+        || fail "the linkage walk misses rust-fs-core: it cannot be trusted to miss ntfs"
+else
+    fail "listing the linked crates failed: $(cat "$scratch/err")"
+fi
+
+# 3. What the release tarball carries beside the binary.
+python3 - "$ROOT/Cargo.toml" >"$scratch/shipped" 2>"$scratch/err" <<'EOF' || fail "reading [package.metadata.package-cli]: $(cat "$scratch/err")"
+import sys, tomllib
+print("\n".join(tomllib.load(open(sys.argv[1], "rb"))["package"]["metadata"]["package-cli"]["licenses"]))
+EOF
+for f in LICENSE-APACHE LICENSE-MIT NOTICE THIRD-PARTY-LICENSES.md; do
+    if grep -qx "$f" "$scratch/shipped"; then
+        ok "the release tarball ships $f"
+    else
+        fail "the release tarball does not ship $f ([package.metadata.package-cli] licenses)"
+    fi
+done
+
+# 4. The third-party notices: current, and no copyleft.
+if python3 "$ROOT/scripts/third-party-licenses.py" check >"$scratch/out" 2>&1; then
+    ok "$(tail -n 1 "$scratch/out")"
+else
+    fail "$(cat "$scratch/out")"
+fi
+
+if [ "$fails" -ne 0 ]; then
+    echo "FAIL package-preflight: $fails problem(s)" >&2
+    exit 1
+fi
+echo "package-preflight: all checks passed"
