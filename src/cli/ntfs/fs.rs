@@ -16,6 +16,7 @@ use std::io::Write;
 use clap::{value_parser, Arg, ArgAction, ArgMatches, Command as Cmd};
 
 use super::device::{self, Device};
+use fs_core::cli::listing::{bound_reached, recursive_args, ListBounds};
 use fs_core::cli::transfer::{self, ExportRequest, FileSource};
 use fs_core::cli::{CliError, Format, Json, Outcome, Tool};
 use fs_ntfs::attr_io::{self, AttrType};
@@ -142,21 +143,7 @@ fn command() -> Cmd {
         .subcommand(
             Cmd::new("ls")
                 .about("List a directory: name, type, size, mode, mtime (and a link's target)")
-                .arg(
-                    Arg::new("recursive").long("recursive").short('R')
-                        .action(ArgAction::SetTrue)
-                        .help("Walk depth first, names sorted as bytes; never follow a reparse point"),
-                )
-                .arg(
-                    Arg::new("max-depth").long("max-depth").value_name("N")
-                        .value_parser(value_parser!(u64)).requires("recursive")
-                        .help("How deep --recursive may go (default: 64); a directory's entries are depth 1"),
-                )
-                .arg(
-                    Arg::new("limit").long("limit").value_name("N")
-                        .value_parser(value_parser!(u64)).requires("recursive")
-                        .help("How many entries --recursive may list (default: 100000)"),
-                )
+                .args(listing_args())
                 .arg(
                     Arg::new("path")
                         .value_name("PATH")
@@ -908,6 +895,18 @@ fn recursive_entry(item: Json, path: String, depth: u64, revisited: bool) -> Jso
     Json::Obj(fields)
 }
 
+/// `--recursive`, `--max-depth` and `--limit` from rust-fs-core, so the
+/// defaults are the family's. Only `--recursive`'s help is NTFS's own: the
+/// walk follows no reparse point, junctions included, not only symlinks.
+fn listing_args() -> [Arg; 3] {
+    let [recursive, max_depth, limit] = recursive_args();
+    [
+        recursive.help("Walk depth first, names sorted as bytes; never follow a reparse point"),
+        max_depth,
+        limit,
+    ]
+}
+
 /// An iterative depth-first walk: one directory's remaining entries per
 /// level on the heap, with directory records visited globally. Bounds
 /// refuse the next entry, so exact fits (including empty trees) succeed.
@@ -927,17 +926,13 @@ fn ls_recursive(
     );
     let (first, descend) = entry_info(dev, start.rsplit('/').next().unwrap_or(""), record)
         .map_err(|e| ntfs_error(path, e))?;
-    let max_depth = sub.get_one::<u64>("max-depth").copied().unwrap_or(64);
-    let limit = sub.get_one::<u64>("limit").copied().unwrap_or(100_000);
+    let ListBounds { max_depth, limit } = ListBounds::from_matches(sub);
     let all = sub.get_flag("all");
-    let reached = |bound: &str, value: u64, at: &str| {
-        CliError::failed(format!("{bound} {value} reached at {at}"))
-    };
     let mut entries = Vec::new();
     let walked = (|| {
         if !descend {
             if limit == 0 {
-                return Err(reached("--limit", limit, &start));
+                return Err(bound_reached("--limit", limit, &start));
             }
             entries.push(recursive_entry(first, start, 0, false));
             return Ok(());
@@ -956,10 +951,10 @@ fn ls_recursive(
             let path = format!("{}/{}", parent.trim_end_matches('/'), child.name);
             let depth = *parent_depth + 1;
             if entries.len() as u64 >= limit {
-                return Err(reached("--limit", limit, &path));
+                return Err(bound_reached("--limit", limit, &path));
             }
             if depth > max_depth {
-                return Err(reached("--max-depth", max_depth, &path));
+                return Err(bound_reached("--max-depth", max_depth, &path));
             }
             let (item, descend) = entry_info(dev, &child.name, child.record_number)
                 .map_err(|e| ntfs_error(&path, e))?;
