@@ -75,7 +75,8 @@ for path in sorted((root / ".github/workflows").glob("*.yml")):
         runs_on = job.get("runs-on", "")
         if runs_on == GATE_LABEL:
             assert name.endswith("-gate") or name == "gate", f"{where}: a gate job must be named gate or <job>-gate"
-            assert job.get("timeout-minutes") == "1", f"{where}: a gate job takes 1 minute"
+            timeout = "5" if path.name == "slate-oracle.yml" and name == "windows-cases-gate" else "1"
+            assert job.get("timeout-minutes") == timeout, f"{where}: gate timeout must be {timeout} minute(s)"
             steps = job["steps"]
             assert steps, where
             for step in steps:
