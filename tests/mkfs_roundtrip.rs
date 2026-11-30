@@ -6,7 +6,6 @@
 use std::ffi::c_void;
 use std::os::raw::c_int;
 
-use fs_ntfs::block_io::BlockIo;
 use fs_ntfs::data_runs::decode_runs;
 use fs_ntfs::mkfs::{format_filesystem, rec, stream};
 use fs_ntfs::{fs_ntfs_mkfs, FsNtfsBlockdevCfg};
