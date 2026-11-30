@@ -16,7 +16,7 @@ for name in windows_authored_descriptors_match_security_apis_and_are_captured \
   windows_accepts_zero_flag_object_ace_through_add_ace \
   windows_built_acl_presence_states_match_both_roles \
   windows_authored_callback_and_audit_aces_match_windows_layout; do
-  grep -Eq "^test $name \.\.\. ok$" tmp/logs/unit.log || { echo "not observed: $name"; exit 1; }
+  grep -Eq "^test security_descriptor_windows_oracle::$name \.\.\. ok$" tmp/logs/unit.log || { echo "not observed: $name"; exit 1; }
 done
 
 # Independently bind Windows' native hash, bytes, provenance and rights verdicts.
