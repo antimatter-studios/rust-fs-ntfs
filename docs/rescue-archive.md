@@ -24,11 +24,19 @@ Nothing here is an NTFS structure, and an archive is never a repair plan.
   with a media error (`EIO`; on Windows `ERROR_CRC`, `ERROR_SECTOR_NOT_FOUND`,
   `ERROR_READ_FAULT` or `ERROR_IO_DEVICE`), the chunk is read again one
   sector at a time. One bad sector costs that sector, not the chunk.
-- The sector is the source's own: the bytes per sector an NTFS boot sector
-  names (512, 1024, 2048 or 4096), or 512 when the source has no readable
-  NTFS boot sector. A sector size the caller gives must match the boot
-  sector's, or the scan is refused before the archive is written. A resume
-  works in the same sector size, and refuses an archive scanned in another.
+- The sector is the source's own. On Linux and Android a block device, and on
+  macOS a disk or raw disk device, reports its logical sector size, and the
+  scan works in it, even when the boot sector is zero or does not read. A
+  boot sector or a given size that names another is refused, naming both. A
+  device that cannot report its size is refused.
+- An image file, and every source on other systems (Windows included), reports
+  no size. The sector is then the bytes per sector an NTFS boot sector names
+  (512, 1024, 2048 or 4096), else the size the caller gives, else 512. A size
+  the caller gives must match the boot sector's.
+- A refusal comes before the archive is written. A resume works in the same
+  sector size, and refuses an archive scanned in another.
+- On a device, a read that is not whole sectors is made as the sectors around
+  it. With `--offset`, the offset must be a whole number of device sectors.
 - Records are written in class order on an NTFS source whose layout reads,
   and in source order otherwise (see the record classes below). Adjacent
   unreadable sectors of one class become one unreadable record, across chunk
@@ -137,6 +145,11 @@ together with the unreadable records of the last pass still tile the
 source; an earlier pass's unreadable record may overlap a later data record.
 
 ## Tests
+
+`tests/rescue_device_sector.rs` grades the choice of sector size against a test
+double that reports 4096-byte sectors and refuses unaligned reads. It does not
+grade the operating system's report: no test yet runs the scan on a real
+4096-byte device (#1400).
 
 `tests/rescue_scan.rs` scans the Windows interrupted captures and the copies
 Windows recovered, parses the archives by this page rather than through the
