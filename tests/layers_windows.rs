@@ -93,6 +93,26 @@ fn windows_files() -> BTreeMap<String, (u64, String)> {
         .collect()
 }
 
+/// Windows' named streams: (path, record, stream name, length, SHA-256).
+fn windows_named_streams() -> Vec<(String, u64, String, u64, String)> {
+    std::fs::read_to_string(REPORT)
+        .unwrap()
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split('\t').collect();
+            (fields[0] == "stream" && !fields[3].is_empty()).then(|| {
+                (
+                    fields[1].to_owned(),
+                    fields[2].parse().unwrap(),
+                    fields[3].to_owned(),
+                    fields[4].parse().unwrap(),
+                    fields[5].to_owned(),
+                )
+            })
+        })
+        .collect()
+}
+
 fn sha256(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
@@ -149,7 +169,12 @@ fn every_file_rebuilt_from_its_salvage_walk_is_what_windows_read() {
         let record = volume.lookup(&path).unwrap().record;
         let candidate = candidates
             .iter()
-            .find(|c| c.detail.record == record && c.state == CandidateState::Live)
+            .find(|c| {
+                c.detail.record == record
+                    && c.detail.stream.is_empty()
+                    && !c.detail.carved
+                    && c.state == CandidateState::Live
+            })
             .unwrap_or_else(|| panic!("{path} has no live candidate"));
         assert_eq!(candidate.kind, CandidateKind::File);
         assert_eq!(candidate.size, Some(length), "{path}");
@@ -212,5 +237,88 @@ fn a_torn_record_is_a_failed_candidate_and_a_damage_finding() {
     let mut damage = Vec::new();
     salvage.report_damage(&mut damage).unwrap();
     assert!(damage.iter().any(|d| d.location == target.location));
+    conformance::check_damaged(&volume, &limits()).assert_passed();
+}
+
+#[test]
+fn every_named_stream_rebuilt_from_its_salvage_walk_is_what_windows_read() {
+    let volume = NtfsVolume::open(Image::open()).unwrap();
+    let record_bytes = volume.volume().boot().file_record_size;
+    let salvage = volume.salvage().unwrap();
+    let candidates = salvage.all_candidates().unwrap();
+    let streams = windows_named_streams();
+    assert!(
+        streams.len() >= 80,
+        "Windows reported {} named streams",
+        streams.len()
+    );
+    let mut in_extension = 0;
+    for (path, record, name, length, digest) in streams {
+        let candidate = candidates
+            .iter()
+            .find(|c| c.detail.record == record && c.detail.stream == name && !c.detail.carved)
+            .unwrap_or_else(|| panic!("{path}:{name} has no candidate"));
+        assert_eq!(candidate.kind, CandidateKind::File, "{path}:{name}");
+        assert_eq!(candidate.size, Some(length), "{path}:{name}");
+        let base = candidate.detail.record_offset;
+        if candidate.location.offset >= base + record_bytes || candidate.location.offset < base {
+            in_extension += 1;
+        }
+        let walk = salvage.walk_extents(candidate).unwrap();
+        assert_eq!(walk.end, WalkEnd::Complete, "{path}:{name}");
+        let mut bytes = Vec::new();
+        salvage.materialize(&walk.plan(), &mut bytes).unwrap();
+        assert_eq!(
+            sha256(&bytes),
+            digest,
+            "{path}:{name} rebuilt from its walk differs from Windows"
+        );
+    }
+    assert!(
+        in_extension > 0,
+        "no named stream was located in an extension record"
+    );
+}
+
+#[test]
+fn every_named_stream_reads_through_the_file_layer_as_windows_read_it() {
+    let volume = NtfsVolume::open(Image::open()).unwrap();
+    for (path, _, name, length, digest) in windows_named_streams() {
+        let node = volume.lookup(&path).unwrap();
+        let listed = volume.streams(&node).unwrap();
+        assert!(
+            listed.iter().any(|s| s.name == name && s.size == length),
+            "{path} does not list {name} of {length} bytes: {listed:?}"
+        );
+        let mut bytes = vec![0; length as usize];
+        let count = volume.read_stream_at(&node, &name, 0, &mut bytes).unwrap();
+        assert_eq!(count as u64, length, "{path}:{name}");
+        assert_eq!(sha256(&bytes), digest, "{path}:{name} differs from Windows");
+    }
+}
+
+#[test]
+fn a_torn_extension_record_breaks_the_named_streams_it_holds() {
+    let clean = NtfsVolume::open(Image::open()).unwrap();
+    let candidates = clean.salvage().unwrap().all_candidates().unwrap();
+    let boot = *clean.volume().boot();
+    let record_bytes = boot.file_record_size;
+    let held = candidates
+        .iter()
+        .find(|c| {
+            !c.detail.stream.is_empty()
+                && !c.detail.carved
+                && (c.location.offset < c.detail.record_offset
+                    || c.location.offset >= c.detail.record_offset + record_bytes)
+        })
+        .expect("a named stream held in an extension record");
+    let extension = held.location.offset / record_bytes * record_bytes;
+    let mut torn = vec![0; 2];
+    clean.read_volume_bytes(extension + 510, &mut torn).unwrap();
+    let image = Image::open().patched(extension + 510, vec![!torn[0], !torn[1]]);
+    let volume = NtfsVolume::open_for_salvage(image).unwrap();
+    let salvage = volume.salvage().unwrap();
+    let walk = salvage.walk_extents(held).unwrap();
+    assert_eq!(walk.end, WalkEnd::Broken, "{}", held.detail.stream);
     conformance::check_damaged(&volume, &limits()).assert_passed();
 }
