@@ -71,7 +71,7 @@ def validate(jobs):
                 continue
             require(kind == "actions/cache/restore",
                     f"{name}: only cargo-cache may save a Cargo cache, not {kind}")
-            require(step["with"].get("restore-keys", "").split() == [PREFIX],
+            require(step["with"].get("restore-keys", "").strip() == PREFIX,
                     f"{name}: a lockfile change must still restore the nearest cache")
             readers.add(name)
     require(readers == set(READERS), f"Cargo cache readers differ: {sorted(readers)}")
