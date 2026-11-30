@@ -48,12 +48,12 @@ fn varied(
     // A record older than the client's oldest LSN survives only as a stale
     // copy from an earlier pass of the circular log, so it is no longer part
     // of the log and a strict lookup refuses it.
-    let live = || identities.range(oldest_lsn..).map(|(_, r)| *r);
+    let live = || identities.range(oldest_lsn..).map(|(_, r)| r);
     let checkpoint = live()
         .find(|r| matches!(r.body, ntfslog::Body::Checkpoint(_)))
         .ok_or("native-metadata precondition: no independent checkpoint")?;
     let base = metadata(checkpoint);
-    let mut selected = vec![checkpoint];
+    let mut selected = vec![*checkpoint];
     // One independently decoded witness per varying field; no production lookup
     // participates. Zero values are ordinary observations, never filtered out.
     for (field, value) in base.iter().enumerate() {
