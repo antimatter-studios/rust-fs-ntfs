@@ -95,7 +95,7 @@ jobs:
   windows-cases-gate:
     needs: writer-cases
     runs-on: antimatter-vps-gate
-    timeout-minutes: 1
+    timeout-minutes: 5
     outputs:
       runner: ${{ steps.pick.outputs.runner }}
     steps:
