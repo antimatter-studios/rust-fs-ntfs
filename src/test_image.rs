@@ -19,4 +19,5 @@ use crate::block_io::BlockIo;
 
 #[path = "../tests/common/scratch_volume.rs"]
 mod scratch_volume;
+#[allow(unused_imports)]
 pub use scratch_volume::ScratchVolume;
