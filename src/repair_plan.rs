@@ -298,7 +298,7 @@ const SHA256_LEN: usize = 32;
 
 /// Where the NTFS boot sector holds the volume serial number.
 #[cfg(feature = "plan-file")]
-const VOLUME_SERIAL_OFFSET: u64 = 0x48;
+pub(crate) const VOLUME_SERIAL_OFFSET: u64 = 0x48;
 
 /// Save `plan`, made from `source`, as the bytes of a plan file bound to
 /// `source`'s size and volume serial number. The file goes wherever the
