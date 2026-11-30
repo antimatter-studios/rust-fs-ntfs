@@ -122,6 +122,8 @@ pub fn command() -> Cmd {
 pub fn run<T: BlockIo + ?Sized>(io: &mut T, sub: &ArgMatches) -> Result<Outcome, CliError> {
     let max_slots = *sub.get_one::<u64>("max-slots").expect("clap requires it");
     let cursor = *sub.get_one::<u64>("cursor").expect("clap defaults it");
+    #[cfg(all(windows, feature = "harness"))]
+    console_test::enable_ctrl_c()?;
     install_cancel_handler();
     #[cfg(all(windows, feature = "harness"))]
     console_test::wait_for_cancel(&CANCELLED)?;
