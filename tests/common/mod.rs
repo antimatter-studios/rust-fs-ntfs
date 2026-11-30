@@ -24,6 +24,13 @@ pub use image_bytes::{ImageBytes, TestDigest};
 mod patched_image;
 #[allow(unused_imports)]
 pub use patched_image::PatchedImage;
+#[cfg(test)]
+mod scratch_volume;
+#[cfg(test)]
+use fs_ntfs::block_io::BlockIo;
+#[cfg(test)]
+#[allow(unused_imports)]
+pub use scratch_volume::{ScratchVolume, MAX_VOLUME_READ};
 mod small_file;
 #[allow(unused_imports)]
 pub use small_file::{read_repair_file, read_small_file, IMAGE_CHUNK_SIZE, MAX_REPAIR_FILE_BYTES};

@@ -14,6 +14,10 @@ use fs_ntfs::repair_plan::{
 };
 use sha2::{Digest, Sha256};
 
+mod common;
+
+use common::ScratchVolume;
+
 const VOLUME_SIZE: u64 = 64 * 1024 * 1024;
 const SERIAL: u64 = 0x1122_3344_5566_7788;
 
@@ -24,6 +28,8 @@ const CLEAR_DIRTY_FROM_AT: usize = 40;
 const FIRST_UNIT_AT: usize = 44;
 const HEADER_AND_TRAILER: usize = 44 + 32;
 
+/// A 79-byte toy device, too short to hold a boot sector's serial number:
+/// small enough to stay in memory, and its refusal names the short read.
 struct MemDev(Vec<u8>);
 
 impl BlockIo for MemDev {
@@ -125,8 +131,8 @@ fn body_of_version_1(units: &[PlanUnit]) -> Vec<u8> {
 
 /// A freshly formatted volume and a plan made from it, whose units a test
 /// replaces: a plan holds a report only a repair can make.
-fn volume_and_plan() -> (MemDev, RepairPlan) {
-    let mut dev = MemDev(vec![0u8; VOLUME_SIZE as usize]);
+fn volume_and_plan() -> (ScratchVolume, RepairPlan) {
+    let mut dev = ScratchVolume::new("repair-plan-file", VOLUME_SIZE);
     format_filesystem(&mut dev, VOLUME_SIZE, 4096, 4096, None, Some(SERIAL)).expect("format");
     let plan = plan_fsck_io(&mut dev, FsckOptions::default()).expect("plan");
     (dev, plan)
@@ -145,7 +151,7 @@ fn refused_naming(what: &str, bytes: &[u8], names: &str) {
 #[test]
 fn save_plan_writes_the_documented_layout_and_load_plan_reads_it_back() {
     let (mut dev, mut plan) = volume_and_plan();
-    let before = dev.0.clone();
+    let before = dev.snapshot();
     for units in [Vec::new(), two_units()] {
         plan.units = units.clone();
         let saved = save_plan(&plan, &mut dev).expect("save");
@@ -169,7 +175,7 @@ fn save_plan_writes_the_documented_layout_and_load_plan_reads_it_back() {
         HEADER_AND_TRAILER,
         "a plan of no units"
     );
-    assert!(dev.0 == before, "saving a plan wrote to its source");
+    assert!(dev.matches(&before), "saving a plan wrote to its source");
 }
 
 #[test]
