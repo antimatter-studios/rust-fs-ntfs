@@ -1231,7 +1231,10 @@ fn a_resumed_scan_reads_again_only_ranges_with_no_data_record() {
     let mut held: Vec<(u64, u64)> = Vec::new();
     let parsed = parse(&archive, |offset, bytes| {
         assert!(
-            bytes == &head[offset as usize..offset as usize + bytes.len()],
+            bytes
+                == common::read_image_region(&prefix, offset, bytes.len())
+                    .expect("read the capture's bytes")
+                    .as_slice(),
             "the data record at {offset}+{} differs from the capture",
             bytes.len()
         );
