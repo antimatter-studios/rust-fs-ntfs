@@ -20,7 +20,7 @@ struct TempImages(RefCell<Vec<PathBuf>>);
 impl Drop for TempImages {
     fn drop(&mut self) {
         for path in self.0.get_mut().drain(..).rev() {
-            let _ = std::fs::remove_file(path);
+            remove_image_and_sidecars(&path);
         }
     }
 }
@@ -62,7 +62,7 @@ pub fn shared_temp_image_path(stem: impl AsRef<str>) -> String {
             Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
         };
         for path in paths.into_iter().rev() {
-            let _ = std::fs::remove_file(path);
+            remove_image_and_sidecars(&path);
         }
     }
 
@@ -80,6 +80,27 @@ pub fn shared_temp_image_path(stem: impl AsRef<str>) -> String {
     path.into_os_string()
         .into_string()
         .expect("temporary image path is UTF-8")
+}
+
+/// Remove the allocated image and files named after it with a dot suffix.
+fn remove_image_and_sidecars(path: &std::path::Path) {
+    let _ = std::fs::remove_file(path);
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    else {
+        return;
+    };
+    let prefix = format!("{name}.");
+    if let Ok(entries) = std::fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(&prefix))
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
 }
 
 fn allocate(stem: &str) -> PathBuf {
