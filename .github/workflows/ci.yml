@@ -31,6 +31,59 @@ permissions:
   contents: read
 
 jobs:
+  cargo-cache-gate:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: antimatter-vps-gate
+    timeout-minutes: 1
+    outputs:
+      linux-x64: ${{ steps.pick-x64.outputs.runner }}
+      linux-arm64: ${{ steps.pick-arm64.outputs.runner }}
+      windows-x64: ${{ steps.pick-windows.outputs.runner }}
+    steps:
+      - id: pick-x64
+        run: runner-gate pick linux-x64
+      - id: pick-arm64
+        run: runner-gate pick linux-arm64
+      - id: pick-windows
+        run: runner-gate pick windows-x64
+
+  cargo-cache:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: cargo-cache-gate
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [linux-x64, linux-arm64, windows-x64]
+    runs-on: ${{ needs.cargo-cache-gate.outputs[matrix.os] }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95.0"
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: cargo-deps-${{ runner.os }}-${{ runner.arch }}-
+      - name: Build dependencies and discard project artifacts
+        shell: bash
+        run: |
+          cargo test --locked --features cli,harness --lib --no-run
+          cargo test --locked --profile test-opt --features cli,harness --lib --no-run
+          cargo clean -p rust-fs-ntfs
+          cargo clean -p rust-fs-ntfs --profile test-opt
+      - uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+
   interrupted-bootstrap-gate:
     needs: changes
     runs-on: antimatter-vps-gate
@@ -221,13 +274,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: cargo-deps-${{ runner.os }}-${{ runner.arch }}-
       - name: Run the unchanged readonly test through the existing suite tier
         run: |
           bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- \
@@ -297,15 +351,14 @@ jobs:
           toolchain: "1.95.0"
           components: rustfmt, clippy
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          # runner.arch: both Linux legs report runner.os == Linux, and a
-          # shared key would restore one architecture's target/ on the other.
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: cargo-deps-${{ runner.os }}-${{ runner.arch }}-
       - run: cargo fmt --check
 
       - name: Retain independent physical positions in the immutable Windows log
@@ -694,15 +747,14 @@ jobs:
           toolchain: "1.95.0"
           components: rustfmt, clippy
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          # runner.arch: both Linux legs report runner.os == Linux, and a
-          # shared key would restore one architecture's target/ on the other.
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: cargo-deps-${{ runner.os }}-${{ runner.arch }}-
       - run: cargo fmt --check
 
       - name: cargo clippy
@@ -980,13 +1032,14 @@ jobs:
       # Full manual, merge-group and tag runs share the dedicated oracle's
       # descriptor/rights/hash contract. ci-ok directly needs this job.
       - name: Cache the Windows fixture Rust builds
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-${{ runner.arch }}-fixtures-cargo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: cargo-deps-${{ runner.os }}-${{ runner.arch }}-
       - name: Check out rust-fs-core at the sibling pin
         shell: bash
         run: |
@@ -1476,13 +1529,14 @@ jobs:
         with:
           toolchain: "1.95.0"
       - name: Cache the Windows fixture Rust builds
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-${{ runner.arch }}-fixtures-cargo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: cargo-deps-${{ runner.os }}-${{ runner.arch }}-
       # ntfs-cli-read.sha256.tsv names the files the 4Kn volume holds.
       - name: Download Windows-authored native read fixtures
         uses: actions/download-artifact@v4
@@ -1886,7 +1940,7 @@ jobs:
         with:
           toolchain: "1.95.0"
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
@@ -2176,13 +2230,14 @@ jobs:
           echo "::notice::${ASAN_TOOLCHAIN} could not be installed, so nothing was sanitized in this run. This job is advisory and stays green; bump ASAN_TOOLCHAIN in ci.yml."
       - name: Cache cargo registry
         if: steps.nightly.outcome == 'success'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: asan-${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: cargo-deps-${{ runner.os }}-${{ runner.arch }}-
       - name: Run unit tests under ASan
         # No continue-on-error: a finding here is the job's whole output.
         if: steps.nightly.outcome == 'success'
@@ -3022,7 +3077,7 @@ jobs:
         with:
           toolchain: "1.95.0"
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
@@ -3199,7 +3254,7 @@ jobs:
         id: vm-host
         run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
       - name: Cache the Vagrant box
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ~/.vagrant.d/boxes
           key: ${{ steps.vm-host.outputs.box-cache-key }}
@@ -3208,7 +3263,7 @@ jobs:
         with:
           toolchain: "1.95.0"
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
@@ -3278,13 +3333,14 @@ jobs:
         with:
           tool: cargo-semver-checks@${{ env.CARGO_SEMVER_CHECKS_VERSION }}
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-semver-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: cargo-deps-${{ runner.os }}-${{ runner.arch }}-
       - name: chore check:semver
         run: chore check:semver
 
