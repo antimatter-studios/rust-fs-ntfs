@@ -1,0 +1,386 @@
+# The parity ledger's source (#1468, #1402 PLATFORM-09). One [[row]] per line
+# of docs/parity-inventory.txt, in that order. scripts/parity-ledger.py write
+# renders docs/parity.md; `check` holds every claim to its evidence.
+#
+#   capability  the inventory's text, verbatim
+#   state       Supported | Partial | Upcoming | Refused
+#   owner       the open issue that owns what is left (#N); required unless Supported
+#   evidence    substrings, each matching one feature row's Feature text
+#   writes      true when the capability changes a volume
+#   crash       for a writing row: the crash/recovery tests, or "none yet: ..."
+#   note        one line a reader needs that the evidence rows do not say
+
+[[row]]
+capability = "Boot, validated parsing, resident/nonresident/fragmented data, ADS, EAs, reparse, Unicode and volume information"
+state = "Partial"
+owner = "#1401"
+note = "Works, but the boot-sector, EA and Unicode reading rows name only this crate's own tests: no native oracle is cited for them yet."
+evidence = [
+  "Boot sector, `$MFT`, `$Volume`; both `sectors_per_cluster` encodings",
+  "`stat`, resident and non-resident attributes",
+  "File content: resident, non-resident, fragmented",
+  "Reparse points: symlinks, junctions, generic",
+  "Extended attributes (`$EA`, `$EA_INFORMATION`)",
+  "Unicode names, `$UpCase` collation",
+  "`fs.ntfs streams PATH`",
+]
+
+[[row]]
+capability = "LZNT1 compressed reading and our broader portable Rust/C deployment"
+state = "Supported"
+evidence = [
+  "LZNT1-compressed `$DATA`",
+  "`PrimitiveAPI` salvage reads of streams with an `$ATTRIBUTE_LIST`, a non-zero first VCN or LZNT1 compression",
+  "C ABI `fs_ntfs_sd_parse`",
+]
+
+[[row]]
+capability = "Native journal writer, fragmented LogFile, commits/checkpoints and flush contracts"
+state = "Partial"
+owner = "#1397"
+writes = true
+evidence = ["`$LogFile` writing: a change to a resident value"]
+crash = "none yet: no torn-write test of a logged change; replay of Windows' own log is proven by windows_interrupted_fixture.rs"
+note = "Only UpdateResidentValue is logged; every other metadata write is unlogged."
+
+[[row]]
+capability = "All metadata edits, grouping, dirty/clean lifecycle and cluster quarantine"
+state = "Partial"
+owner = "#1397"
+writes = true
+evidence = [
+  "Clear the dirty flag; reset the log",
+  "A read-write mount of, or a path-based write to, a dirty volume",
+]
+crash = "none yet: metadata edits are not grouped into transactions, so a cut mid-edit is not proven recoverable"
+
+[[row]]
+capability = "Lost/reordered/torn writes, checkpoint/wrap/reuse and real Windows recovery"
+state = "Partial"
+owner = "#1397"
+writes = true
+evidence = [
+  "A replay stopped after any write (a power cut), run again",
+  "`$LogFile` replay of a record that wraps onto the first page",
+  "`$LogFile` replay held in memory over a read-only device",
+]
+crash = "windows_interrupted_fixture.rs (26 Windows interrupted partitions); lost and reordered writes of this crate's own: none yet"
+
+[[row]]
+capability = "Supplementary pinned Slate compatibility and disagreement fixtures"
+state = "Partial"
+owner = "#1401"
+evidence = [
+  "Slate oracle case-table input isolation (test support)",
+  "Slate disagreement ledger (test support)",
+  "Windows grades of Slate-written copies (test support)",
+]
+
+[[row]]
+capability = "LFS 1.x/2.x, tail/group/compensation, mapping retirement, HotFix and relative-index replay"
+state = "Partial"
+owner = "#1397"
+writes = true
+evidence = [
+  "`$LogFile` replay on `fsck` and on a read-write mount that asks for it",
+  "`UpdateRecordDataRoot` redo; a checkpoint that names no start",
+  "a checkpoint dirty-page entry that describes no page",
+]
+crash = "windows_interrupted_fixture.rs"
+note = "Operations no Windows capture has shown are refused, not replayed."
+
+[[row]]
+capability = "Writable admission, volume work requests, hibernation/Fast Startup and remount/parking"
+state = "Upcoming"
+owner = "#1397"
+writes = true
+evidence = [
+  "A read-write mount, a path-based write or `fs.ntfs` over a log holding work, unasked",
+  "A read-write mount of, or `fsck` on, a volume Windows is hibernated on",
+]
+crash = "windows_interrupted_fixture.rs, hibernated_volume.rs"
+note = "Hibernated and Fast Startup volumes are refused safely, with nothing written; admitting them, volume work requests and remount/parking are not handled."
+
+[[row]]
+capability = "Attribute lists, split DATA/EA/name families and extension creation/mutation"
+state = "Partial"
+owner = "#1398"
+writes = true
+evidence = [
+  "`$ATTRIBUTE_LIST`: attributes spread across several MFT records",
+  "`unlink` of one of several names of a file with an `$ATTRIBUTE_LIST`",
+  "`link` of a file whose base record is full or has an `$ATTRIBUTE_LIST`",
+  "A write through a file's `$ATTRIBUTE_LIST` whose run list outgrows one MFT record",
+  "A named stream the file's base record cannot hold",
+]
+crash = "none yet: list edits are not journaled"
+
+[[row]]
+capability = "Self-growing split MFT DATA/BITMAP, initialized slots, sequence reuse and mirrors"
+state = "Upcoming"
+owner = "#1398"
+writes = true
+evidence = ["`$MFTMirr` location (`BootParams::mft_mirror_lcn`)"]
+crash = "none yet"
+note = "`$MFT` self-growth once a resident `$MFT:$Bitmap` is full is Not supported on the features page."
+
+[[row]]
+capability = "Large directory indexes, nonresident I30 bitmap, push-down/collapse and fragmented blocks"
+state = "Partial"
+owner = "#1398"
+writes = true
+evidence = [
+  "Directories: `$INDEX_ROOT` and `$INDEX_ALLOCATION`, looked up by B+tree descent",
+  "Directories past `$INDEX_ROOT`: entries added and removed, index blocks split",
+  "A directory index leaf that a removal or a rename empties is refilled",
+  "A directory whose index bitmap outgrows its MFT record",
+]
+crash = "none yet: index splits are not journaled"
+note = "A non-resident $Bitmap:$I30 is refused when an insert needs a new block."
+
+[[row]]
+capability = "Derived ObjId/Reparse index edits and their spilled-index cases"
+state = "Partial"
+owner = "#1398"
+writes = true
+evidence = ["Reparse points and object ids entered in `$Extend\\$Reparse:$R` and `$Extend\\$ObjId:$O`"]
+crash = "none yet"
+note = "#571 closed in 0.10.2 for removal; insertion into spilled indexes is the row's remaining part (#577)."
+
+[[row]]
+capability = "Sparse storage encoding and Windows allocation units"
+state = "Partial"
+owner = "#1398"
+writes = true
+evidence = [
+  "Sparse files: holes read as zeros",
+  "Sparse writes (`write_sparse_file`)",
+]
+crash = "none yet"
+note = "#512 closed, but its write is checked only by this crate's own sparse_write.rs: no native oracle grades the encoding, so this is not parity yet."
+
+[[row]]
+capability = "Resident/split/sparse mutation, allocation/punch/zero/collapse/insert/unshare and extent reporting"
+state = "Partial"
+owner = "#1398"
+writes = true
+evidence = [
+  "`write_at` of a file with an `$ATTRIBUTE_LIST`",
+  "`truncate` of a file with an `$ATTRIBUTE_LIST`",
+  "A rewrite, a write at an offset or a truncate of an unnamed `$DATA` split into extents",
+]
+crash = "none yet"
+note = "Punch, zero, collapse, insert, unshare and extent reporting are not implemented."
+
+[[row]]
+capability = "Open-unlink/replacement handles, nameless temporary files and durable orphan reclaim"
+state = "Upcoming"
+owner = "#1398"
+writes = true
+crash = "none yet"
+
+[[row]]
+capability = "Cross-directory/exchange/whiteout rename, long symlinks, hard links and DOS aliases"
+state = "Partial"
+owner = "#1398"
+writes = true
+evidence = [
+  "`rename` of a name of a file with an `$ATTRIBUTE_LIST`",
+  "`fs.ntfs ln`: a hard link",
+  "Reparse points and symlinks: write and remove",
+]
+crash = "none yet"
+note = "Exchange and whiteout renames are not implemented."
+
+[[row]]
+capability = "Modern cluster/record/sector geometry, independently generated formatter and dry-run plans"
+state = "Partial"
+owner = "#1398"
+writes = true
+evidence = [
+  "`mkfs.ntfs --dry-run` / `plan_format`",
+  "Volumes on 4096-byte sectors with 1024-byte file records",
+  "A 4Kn volume with 1 KiB FILE records is mounted writable",
+  "Writing a volume whose file records are smaller than its sectors",
+]
+crash = "n/a for the formatter (it writes a fresh image); writes to 4Kn volumes: none yet"
+
+[[row]]
+capability = "Runtime Secure/SDS/SII/SDH descriptor allocation, dedupe and updates"
+state = "Partial"
+owner = "#1399"
+writes = true
+evidence = [
+  "`$Secure:$SDS` catalog walk",
+  "Security references on file and directory creation",
+]
+crash = "none yet"
+note = "Descriptors are read and existing ids reused; new descriptors are not allocated or deduplicated in $Secure."
+
+[[row]]
+capability = "Native tokens, ordered ACL checks, inheritance, owner/integrity and explicit privileges"
+state = "Upcoming"
+owner = "#1399"
+evidence = ["`fs.ntfs TARGET acl show PATH`"]
+note = "Descriptors are shown as Windows stores them; no access check is evaluated."
+
+[[row]]
+capability = "UID/GID-to-SID mapping, POSIX ACL/mode, WSL device metadata, Linux flags and LSM/capability EAs"
+state = "Partial"
+owner = "#1399"
+writes = true
+evidence = ["Linux owner, group and mode in WSL's `$LXUID`"]
+crash = "none yet"
+
+[[row]]
+capability = "Complete USN change policy and independent Windows journal-consumer behavior"
+state = "Partial"
+owner = "#1397"
+writes = true
+evidence = [
+  "A write to a volume with an active change journal (`$Extend\\$UsnJrnl`)",
+  "Change journal records from a read-only `fs_core::BlockRead` device",
+]
+crash = "none yet"
+note = "#479 closed by retiring the journal before the first write; no record is appended, so consumers see a new journal id, not the change."
+
+[[row]]
+capability = "Quota admission/accounting and Windows owner/charge behavior"
+state = "Partial"
+owner = "#1399"
+writes = true
+evidence = [
+  "Quota entries in `$Extend\\$Quota:$Q`",
+  "Quota charges in `$Extend\\$Quota:$Q` on a volume tracking quotas",
+]
+crash = "none yet"
+
+[[row]]
+capability = "Directory/parent/link/security/system-metadata checking and bounded large-volume audits"
+state = "Partial"
+owner = "#1397"
+evidence = [
+  "`fsck.ntfs` / `fsck::check_io`: dirty flag, `$LogFile`, `$MFTMirr`",
+  "`fsck.ntfs` / `fsck::check_io`: each base record's hard-link count",
+  "`fsck.ntfs` / `fsck::check_io`: indexes",
+]
+note = "Indexes are not checked yet (Not supported on the features page)."
+
+[[row]]
+capability = "Dry-run/copy/in-place repair plans, external journal, resume/cancel and final audit"
+state = "Partial"
+owner = "#1397"
+writes = true
+evidence = [
+  "`fsck.ntfs --dry-run --plan FILE`",
+  "`fsck.ntfs --apply PLAN --in-place --resume --journal FILE`",
+  "`fsck.ntfs --apply PLAN --in-place`: the audit of the repaired volume",
+]
+crash = "windows_interrupted_fixture.rs (resume after a stopped in-place apply)"
+note = "Plans cover only the repairs the checker can make; see the next row."
+
+[[row]]
+capability = "Boot/MFT/mirror/family/directory/allocation/cross-link/security/reserved-file structural repair"
+state = "Upcoming"
+owner = "#1397"
+writes = true
+evidence = ["Repair beyond log replay and the dirty flag"]
+crash = "none yet"
+
+[[row]]
+capability = "BadClus maintenance, physical surface errors and resumable sector rescue/export"
+state = "Partial"
+owner = "#1400"
+writes = true
+evidence = [
+  "Rescue scan (`fs_ntfs::rescue::scan`)",
+  "Rescue export (`fs_ntfs::rescue::export_to_path`)",
+]
+crash = "rescue_export.rs (an interrupted export leaves the volume dirty); BadClus maintenance: none yet"
+note = "Rescue is Experimental; $BadClus is not maintained."
+
+[[row]]
+capability = "BitLocker metadata, password/recovery/BEK/clear unlock, cipher/mapping states and validated writes"
+state = "Upcoming"
+owner = "#1400"
+writes = true
+crash = "none yet"
+
+[[row]]
+capability = "Read/scanning/allocation/statfs caching, batch drains and measured real workload performance"
+state = "Upcoming"
+owner = "#1467"
+note = "Needs a dedicated quiet machine for cold-cache measurement (#1467)."
+
+[[row]]
+capability = "Kernel-safe allocation/I/O/scratch ABI with existing portable interfaces preserved"
+state = "Upcoming"
+owner = "#1464"
+evidence = ["C ABI `fs_ntfs_read_security_descriptor`"]
+note = "The portable C ABI exists; the kernel-safe allocation and I/O contract does not."
+
+[[row]]
+capability = "Linux module without CONFIG_RUST, older/newer kernels and x86_64/ARM64 runtime coverage"
+state = "Upcoming"
+owner = "#1465"
+note = "Waits on the owner: the adapter's form and a module-loading guest lab (#1465)."
+
+[[row]]
+capability = "Page cache/mmap/writeback, direct/NOWAIT, copy/splice, locks/leases, notifications and NFS export"
+state = "Upcoming"
+owner = "#1465"
+
+[[row]]
+capability = "Mount/remount/sync/freeze/shutdown, initramfs/root boot and suspend/resume/hibernation"
+state = "Upcoming"
+owner = "#1466"
+note = "Waits on the owner: a boot and power-state lab on both architectures (#1466)."
+
+[[row]]
+capability = "Unified CLI, inspection/repair/rescue commands, C/Python administration and volume discovery"
+state = "Partial"
+owner = "#1462"
+evidence = [
+  "`fs.ntfs` `rm`, `rmdir`",
+  "Rescue from the command line",
+  "Read-only Python directory iterator over the C ABI",
+]
+note = "Discovery is #1463."
+
+[[row]]
+capability = "Opt-in mount/automount, native/Unix application views and hidden/system/metafile visibility"
+state = "Upcoming"
+owner = "#1463"
+
+[[row]]
+capability = "Identity-checked Linux flag snapshot/restore/prune across Windows visits"
+state = "Upcoming"
+owner = "#1399"
+writes = true
+crash = "none yet"
+
+[[row]]
+capability = "Optional permissive permissions editor with real descriptor/authorization feedback"
+state = "Upcoming"
+owner = "#1399"
+writes = true
+crash = "none yet"
+
+[[row]]
+capability = "Model-based operation sequences, trace minimization and independent readback"
+state = "Partial"
+owner = "#1401"
+evidence = [
+  "Seeded operation sequences against an independent byte model and reader",
+  "Operation-sequence corpus replay and bounded explorer (test support)",
+]
+
+[[row]]
+capability = "Read-only deleted-file candidate scanning and export, separately requested by the user"
+state = "Partial"
+owner = "#1400"
+evidence = [
+  "`PrimitiveAPI` record evidence",
+  "`PrimitiveAPI` salvage reads of encrypted streams",
+]
+note = "Record evidence and salvage reads exist in the library; there is no deleted-file scan or CLI export yet."
