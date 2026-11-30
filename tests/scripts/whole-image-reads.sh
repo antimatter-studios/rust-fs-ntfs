@@ -38,6 +38,59 @@ if python3 "$ROOT/scripts/check-whole-image-reads.py" --root "$scratch" > "$scra
     exit 1
 fi
 grep -q 'src/mft_inventory.rs:1:' "$scratch/result"
+rm -f "$scratch/src/mft_inventory.rs"
+printf '# No exceptions\n' > "$scratch/tests/scripts/whole-read-allowlist.txt"
+# In-memory image devices and volume-sized buffers are refused wherever
+# test code lives: tests/, the fuzz harness, and src/'s #[cfg(test)] code.
+refused() {
+    local file="$1" source="$2" line="${3:-1}"
+    mkdir -p "$(dirname "$scratch/$file")"
+    printf '%s\n' "$source" > "$scratch/$file"
+    if python3 "$ROOT/scripts/check-whole-image-reads.py" --root "$scratch" > "$scratch/result" 2>&1; then
+        echo "whole-image guard missed an in-memory image in $file: $source" >&2
+        exit 1
+    fi
+    grep -q "$file:$line:" "$scratch/result"
+    rm -f "$scratch/$file"
+}
+accepted() {
+    local file="$1" source="$2"
+    mkdir -p "$(dirname "$scratch/$file")"
+    printf '%s\n' "$source" > "$scratch/$file"
+    if ! python3 "$ROOT/scripts/check-whole-image-reads.py" --root "$scratch" > "$scratch/result" 2>&1; then
+        echo "whole-image guard refused what it should accept in $file: $source" >&2
+        cat "$scratch/result" >&2
+        exit 1
+    fi
+    rm -f "$scratch/$file"
+}
+refused tests/example.rs 'struct Mem(Vec<u8>); impl BlockIo for Mem {}'
+refused tests/example.rs 'struct MemDev { buf: Vec<u8> } impl fs_ntfs::block_io::BlockIo for MemDev {}'
+refused tests/example.rs 'struct Memory(Arc<Mutex<Vec<u8>>>); impl BlockRead for Memory {}'
+refused tests/example.rs 'struct Sparse { blocks: std::collections::BTreeMap<u64, Vec<u8>> } impl fs_core::BlockDevice for Sparse {}'
+refused tests/example.rs 'enum Volume { Bytes(Vec<u8>) } impl BlockIo for Volume {}'
+refused tests/example.rs $'const SIZE: u64 = 64 * 1024 * 1024;\nfn f() { let v = vec![0u8; SIZE as usize]; }' 2
+refused tests/example.rs 'fn f() { let v = vec![0; 8 << 20]; }'
+refused tests/example.rs 'fn f() { let v = vec![0u8; 16 * 1024 * 1024]; }'
+refused fuzz/shared/example.rs 'pub struct Disk(pub Vec<u8>); impl BlockIo for Disk {}'
+refused src/example.rs $'fn live() {}\n#[cfg(test)]\nmod tests {\n    struct Dev(Vec<u8>);\n    impl BlockIo for Dev {}\n}' 4
+accepted src/example.rs 'struct Cache(Vec<u8>); impl BlockIo for Cache {}'
+accepted tests/example.rs 'struct Overlay { file: File, changed: BTreeMap<u64, Vec<u8>> } impl BlockIo for Overlay {}'
+accepted tests/example.rs 'struct Counting<T> { inner: T, reads: usize } impl<T: BlockIo> BlockIo for Counting<T> {}'
+accepted tests/example.rs 'fn f() { let chunk = vec![0u8; 1 << 20]; let n = vec![0; len]; }'
+accepted tests/example.rs 'fn f() { let text = "struct Mem(Vec<u8>); impl BlockIo for Mem {}"; }'
+printf 'tests/example.rs:1:structToy # A 4 KiB toy device modelling one record.\n' \
+    > "$scratch/tests/scripts/whole-read-allowlist.txt"
+accepted tests/example.rs 'struct Toy(Vec<u8>); impl BlockIo for Toy {}'
+printf 'struct Toy(Vec<u8>); impl BlockIo for Toy {}\n' > "$scratch/tests/example.rs"
+printf 'tests/example.rs:1:structToy # A 4 KiB toy device modelling one record.\ntests/example.rs:1:structGone # Removed.\n' \
+    > "$scratch/tests/scripts/whole-read-allowlist.txt"
+if python3 "$ROOT/scripts/check-whole-image-reads.py" --root "$scratch" > "$scratch/result" 2>&1; then
+    echo "whole-image guard kept a stale device exception" >&2
+    exit 1
+fi
+grep -q 'stale exception tests/example.rs:1:structGone' "$scratch/result"
+rm -f "$scratch/tests/example.rs"
 python3 - "$ROOT" <<'PY'
 import runpy
 import sys

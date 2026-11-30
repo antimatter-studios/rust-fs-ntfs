@@ -311,26 +311,12 @@ mod tests {
     use crate::mft_io::read_mft_record_io;
     use crate::repair_plan::plan_retire_clusters_io;
 
-    struct Dev(Vec<u8>);
-    impl BlockIo for Dev {
-        fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
-            let off = offset as usize;
-            buf.copy_from_slice(&self.0[off..off + buf.len()]);
-            Ok(())
-        }
-        fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), String> {
-            let off = offset as usize;
-            self.0[off..off + buf.len()].copy_from_slice(buf);
-            Ok(())
-        }
-        fn size(&self) -> u64 {
-            self.0.len() as u64
-        }
-    }
+    /// The volume a test formats, kept in a sparse file on disk.
+    type Dev = crate::test_image::ScratchVolume;
 
     fn formatted() -> Dev {
         const SIZE: u64 = 64 * 1024 * 1024;
-        let mut dev = Dev(vec![0u8; SIZE as usize]);
+        let mut dev = Dev::new("bad-clusters", SIZE);
         crate::mkfs::format_filesystem(
             &mut dev as &mut dyn BlockIo,
             SIZE,
@@ -356,9 +342,9 @@ mod tests {
     /// Plan retiring `clusters` on `dev`, check planning wrote nothing, and
     /// apply the plan to `dev`, returning the clusters retired.
     fn plan_and_apply(dev: &mut Dev, clusters: &[u64]) -> Vec<u64> {
-        let before = dev.0.clone();
+        let before = dev.snapshot();
         let plan = plan_retire_clusters_io(dev, clusters).expect("plan");
-        assert!(dev.0 == before, "planning wrote to the source");
+        assert!(dev.matches(&before), "planning wrote to the source");
         for write in plan.units.iter().flat_map(|unit| &unit.writes) {
             dev.write_all_at(write.offset, &write.after).unwrap();
         }
@@ -488,7 +474,7 @@ mod tests {
         let mapping = u16::from_le_bytes([attr[0x20], attr[0x21]]) as usize;
         let run = decode_runs(&attr[mapping..]).unwrap()[0];
         let victim = run.lcn.expect("mapped data") + run.length / 2;
-        let before = dev.0.clone();
+        let before = dev.snapshot();
 
         let plan = plan_retire_clusters_io(&mut dev, &[victim]).expect("plan");
 
@@ -504,7 +490,7 @@ mod tests {
                 }),
             }]
         );
-        assert!(dev.0 == before, "planning wrote to the source");
+        assert!(dev.matches(&before), "planning wrote to the source");
         assert!(bad_runs(&mut dev).iter().all(|r| r.lcn.is_none()));
         let bm = locate_bitmap_io(&mut dev).unwrap();
         assert!(is_allocated_io(&mut dev, &bm, victim).unwrap());

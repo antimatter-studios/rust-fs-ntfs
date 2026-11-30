@@ -4,53 +4,36 @@ use fs_ntfs::block_io::BlockIo;
 use fs_ntfs::file::NtfsFileAPI;
 use fs_ntfs::primitives::{inspect_file_record, AttributeValue, NtfsPrimitiveAPI};
 use fs_ntfs::volume::{NtfsVolumeAPI, RawVolume, Volume};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
+mod common;
+
+use common::ScratchVolume;
+
+/// One volume on disk, shared by every clone: what the driver mounts and
+/// what the test inspects behind its back.
 #[derive(Clone)]
-struct Memory(Arc<Mutex<Vec<u8>>>);
+struct Disk(Arc<ScratchVolume>);
 
-impl BlockRead for Memory {
+impl BlockRead for Disk {
     fn read_at(&self, offset: u64, output: &mut [u8]) -> fs_core::Result<()> {
-        let data = self.0.lock().unwrap();
-        let range = usize::try_from(offset)
-            .ok()
-            .and_then(|start| start.checked_add(output.len()).map(|end| (start, end)))
-            .and_then(|(start, end)| data.get(start..end));
-        output.copy_from_slice(range.ok_or(fs_core::Error::OutOfBounds {
-            offset,
-            len: output.len() as u64,
-            size: data.len() as u64,
-        })?);
-        Ok(())
+        self.0.read_at(offset, output)
     }
     fn size_bytes(&self) -> u64 {
-        self.0.lock().unwrap().len() as u64
+        self.0.size_bytes()
     }
 }
 
-impl BlockDevice for Memory {
+impl BlockDevice for Disk {
     fn write_at(&self, offset: u64, input: &[u8]) -> fs_core::Result<()> {
-        let mut data = self.0.lock().unwrap();
-        let size = data.len() as u64;
-        let range = usize::try_from(offset)
-            .ok()
-            .and_then(|start| start.checked_add(input.len()).map(|end| (start, end)))
-            .and_then(|(start, end)| data.get_mut(start..end));
-        range
-            .ok_or(fs_core::Error::OutOfBounds {
-                offset,
-                len: input.len() as u64,
-                size,
-            })?
-            .copy_from_slice(input);
-        Ok(())
+        self.0.write_at(offset, input)
     }
     fn is_writable(&self) -> bool {
         true
     }
 }
 
-impl BlockIo for Memory {
+impl BlockIo for Disk {
     fn read_exact_at(&mut self, offset: u64, output: &mut [u8]) -> Result<(), String> {
         self.read_at(offset, output)
             .map_err(|error| error.to_string())
@@ -64,12 +47,17 @@ impl BlockIo for Memory {
     }
 }
 
-fn formatted() -> Memory {
+/// The independent `ntfs` crate's reader over the volume's file.
+fn independent_reader(device: &Disk) -> std::io::BufReader<std::fs::File> {
+    std::io::BufReader::new(std::fs::File::open(device.0.path()).unwrap())
+}
+
+fn formatted() -> Disk {
     let size = 8 * 1024 * 1024;
-    let mut memory = Memory(Arc::new(Mutex::new(vec![0; size])));
+    let mut memory = Disk(Arc::new(ScratchVolume::new("three-api", size)));
     fs_ntfs::mkfs::format_filesystem(
         &mut memory,
-        size as u64,
+        size,
         4096,
         1024,
         Some("THREE API"),
@@ -79,7 +67,7 @@ fn formatted() -> Memory {
     memory
 }
 
-fn populated(payload: &[u8]) -> (Memory, u64) {
+fn populated(payload: &[u8]) -> (Disk, u64) {
     let device = formatted();
     let volume = Volume::open_writable(device.clone()).unwrap();
     let number = volume.create_file("/", "treasure.txt").unwrap();
@@ -137,8 +125,7 @@ fn file_api_reads_what_the_independent_ntfs_reader_sees() {
             .unwrap(),
         payload[4090..4120]
     );
-    let bytes = device.0.lock().unwrap().clone();
-    let mut cursor = std::io::Cursor::new(bytes);
+    let mut cursor = independent_reader(&device);
     let independent = ntfs::Ntfs::new(&mut cursor).unwrap();
     let record = independent.file(&mut cursor, number).unwrap();
     let item = record.data(&mut cursor, "").unwrap().unwrap();
@@ -178,7 +165,7 @@ fn writable_file_api_reuses_the_existing_mutators() {
 #[test]
 fn read_only_mount_never_forwards_any_mutation() {
     let (device, _) = populated(b"kept");
-    let before = device.0.lock().unwrap().clone();
+    let before = device.0.snapshot();
     let volume = Volume::open(device.clone()).unwrap();
     assert!(!volume.is_writable());
     assert_eq!(volume.geometry().unwrap().serial_number, 0x123456789abcdef0);
@@ -191,7 +178,7 @@ fn read_only_mount_never_forwards_any_mutation() {
     assert!(volume.remove_directory("/").is_err());
     assert!(volume.write_volume_bytes(0, b"no").is_err());
     volume.flush().unwrap();
-    assert_eq!(*device.0.lock().unwrap(), before);
+    device.0.assert_unchanged(&before, "the volume was written");
 }
 
 #[test]
@@ -215,7 +202,7 @@ fn primitive_api_recovers_a_deleted_resident_file_without_the_namespace() {
     fixed[22..24].copy_from_slice(&0u16.to_le_bytes());
     fs_ntfs::mft_io::apply_fixup_on_write(&mut fixed, 512).unwrap();
     device.write_at(original.offset, &fixed).unwrap();
-    let before = device.0.lock().unwrap().clone();
+    let before = device.0.snapshot();
     let record = volume.inspect_mft_record(number).unwrap();
     assert!(!record.in_use);
     assert!(record.issues.is_empty());
@@ -225,7 +212,7 @@ fn primitive_api_recovers_a_deleted_resident_file_without_the_namespace() {
         .read_salvage_stream_at(&record, data_attribute(&record), 4096, 0, &mut output)
         .unwrap();
     assert_eq!(&output[..count], b"buried treasure");
-    assert_eq!(*device.0.lock().unwrap(), before);
+    device.0.assert_unchanged(&before, "the volume was written");
 }
 
 #[test]
@@ -239,7 +226,7 @@ fn primitives_survive_missing_boot_and_mft_metadata() {
     device.write_at(mft_offset, &[0; 1024]).unwrap();
     assert!(Volume::open(device.clone()).is_err());
     let raw = RawVolume::open(device.clone());
-    let before = device.0.lock().unwrap().clone();
+    let before = device.0.snapshot();
     let recovered = raw.read_file_record_at(record.offset, 1024, 512).unwrap();
     let mut output = vec![0; payload.len()];
     assert_eq!(
@@ -248,7 +235,7 @@ fn primitives_survive_missing_boot_and_mft_metadata() {
         payload.len()
     );
     assert_eq!(output, payload);
-    assert_eq!(*device.0.lock().unwrap(), before);
+    device.0.assert_unchanged(&before, "the volume was written");
 }
 
 #[test]
@@ -272,7 +259,9 @@ fn torn_records_are_preserved_but_not_silently_repaired() {
 
 #[test]
 fn raw_volume_is_bounded_and_does_not_require_a_filesystem() {
-    let device = Memory(Arc::new(Mutex::new(vec![7; 1024])));
+    // A 1 KiB toy device: the test is about bounds, not a filesystem.
+    let device = Disk(Arc::new(ScratchVolume::new("three-api-raw", 1024)));
+    device.0.write(0, &[7; 1024]);
     let raw = RawVolume::open(device.clone());
     let mut output = [0; 4];
     assert!(raw.geometry().is_err());
@@ -444,10 +433,10 @@ fn attribute_damage_retains_earlier_valid_attributes_and_raw_bytes() {
 fn writable_mount_refuses_dirty_metadata_without_replaying_or_writing() {
     let mut device = formatted();
     fs_ntfs::fsck::set_dirty_io(&mut device).unwrap();
-    let before = device.0.lock().unwrap().clone();
+    let before = device.0.snapshot();
     assert!(Volume::open(device.clone()).is_ok());
     assert!(Volume::open_writable(device.clone()).is_err());
-    assert_eq!(*device.0.lock().unwrap(), before);
+    device.0.assert_unchanged(&before, "the volume was written");
 }
 
 #[test]
@@ -505,8 +494,7 @@ fn record_evidence_decodes_names_times_and_number_like_the_independent_reader() 
     assert_eq!(record.record_number, Some(number));
     assert!(!record.has_attribute_list());
 
-    let bytes = device.0.lock().unwrap().clone();
-    let mut cursor = std::io::Cursor::new(bytes);
+    let mut cursor = independent_reader(&device);
     let independent = ntfs::Ntfs::new(&mut cursor).unwrap();
     let file = independent.file(&mut cursor, number).unwrap();
     assert_eq!(file.file_record_number(), number);

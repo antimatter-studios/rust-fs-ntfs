@@ -10021,36 +10021,20 @@ mod tests {
     use crate::data_runs::DataRun;
     use crate::mkfs::format_filesystem;
 
-    // --- in-memory BlockIo harness for I/O tests ----------------------------
-
-    #[derive(Clone)]
-    struct MemDev {
-        buf: Vec<u8>,
-    }
-
-    impl BlockIo for MemDev {
-        fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
-            let off = offset as usize;
-            buf.copy_from_slice(&self.buf[off..off + buf.len()]);
-            Ok(())
-        }
-        fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), String> {
-            let off = offset as usize;
-            self.buf[off..off + buf.len()].copy_from_slice(buf);
-            Ok(())
-        }
-        fn size(&self) -> u64 {
-            self.buf.len() as u64
-        }
-    }
+    // --- BlockIo harness for I/O tests ---------------------------------------
+    //
+    // Each test's volume lives in a sparse file on disk (`ScratchVolume`),
+    // never in memory: a test reads back only the records and regions it
+    // checks.
+    use crate::test_image::ScratchVolume;
 
     struct RejectsWritesWithPromotionWords {
-        inner: MemDev,
+        inner: ScratchVolume,
         writes_attempted: usize,
     }
 
     impl RejectsWritesWithPromotionWords {
-        fn new(inner: MemDev) -> Self {
+        fn new(inner: ScratchVolume) -> Self {
             Self {
                 inner,
                 writes_attempted: 0,
@@ -10073,7 +10057,7 @@ mod tests {
         }
     }
 
-    fn fresh_vol() -> MemDev {
+    fn fresh_vol() -> ScratchVolume {
         // 16 MiB: mkfs places $MFTMirr at cluster_count/2 and requires the
         // primary metadata region (boot + 64-cluster $MFT + ~3.78 MiB
         // $LogFile + $UpCase + …) to end before that midpoint. With
@@ -10082,11 +10066,9 @@ mod tests {
         // mkfs returns "volume too small for chosen layout"; 16 MiB
         // (midpoint 2048) clears it with margin. Kept as small as
         // correctness allows so parallel runs under llvm-cov don't
-        // exhaust memory.
+        // exhaust the disk.
         const SIZE: u64 = 16 * 1024 * 1024;
-        let mut dev = MemDev {
-            buf: vec![0u8; SIZE as usize],
-        };
+        let mut dev = ScratchVolume::new("write-test", SIZE);
         format_filesystem(
             &mut dev as &mut dyn BlockIo,
             SIZE,
@@ -10110,13 +10092,13 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let before = dev.buf.clone();
+        let before = dev.snapshot();
         let err = create_file_io(&mut dev, "/", "file").unwrap_err();
         assert!(err.contains("parent security id 0x200"), "{err}");
-        assert_eq!(dev.buf, before);
+        dev.assert_unchanged(&before, "refused create changed the volume");
         let err = mkdir_io(&mut dev, "/", "directory").unwrap_err();
         assert!(err.contains("parent security id 0x200"), "{err}");
-        assert_eq!(dev.buf, before);
+        dev.assert_unchanged(&before, "refused mkdir changed the volume");
     }
 
     // ---------------------------------------------------------------
@@ -10125,11 +10107,15 @@ mod tests {
 
     /// `(HighestVcn, AllocatedLength, clusters the run list covers)` for
     /// the unnamed `$DATA` of `rec`, read back off the volume.
-    fn nonresident_data_header(dev: &mut MemDev, rec: u64) -> (i64, u64, u64) {
+    fn nonresident_data_header(dev: &mut ScratchVolume, rec: u64) -> (i64, u64, u64) {
         nonresident_header(dev, rec, None)
     }
 
-    fn nonresident_header(dev: &mut MemDev, rec: u64, name: Option<&str>) -> (i64, u64, u64) {
+    fn nonresident_header(
+        dev: &mut ScratchVolume,
+        rec: u64,
+        name: Option<&str>,
+    ) -> (i64, u64, u64) {
         let (_params, record) = crate::mft_io::read_mft_record_io(dev, rec).expect("read record");
         let loc = attr_io::find_attribute(&record, AttrType::Data, name).expect("$DATA");
         assert!(!loc.is_resident, "the attribute must have been promoted");
@@ -10234,7 +10220,7 @@ mod tests {
     /// `$DATA`, whose `AllocatedLength` is the full VCN span including
     /// holes — which is why it is the field the run list has to agree
     /// with, and `total_allocated` (0x40) is not.
-    fn sparse_data_header(dev: &mut MemDev, rec: u64) -> (i64, u64, u64) {
+    fn sparse_data_header(dev: &mut ScratchVolume, rec: u64) -> (i64, u64, u64) {
         nonresident_data_header(dev, rec)
     }
 
@@ -10557,15 +10543,15 @@ mod tests {
         // A longer key sorts into the same constrained leaf but cannot fit
         // even after a split. Preflight must refuse it without writing.
         let oversized_name = format!("0{}", "x".repeat(100));
-        let before = dev.buf.clone();
+        let before = dev.snapshot();
         let error = create_file_io(&mut dev, "/routed", &oversized_name)
             .expect_err("preflight must reject an impossible split");
         assert!(error.contains("split leaf does not fit"), "{error}");
-        assert_eq!(dev.buf, before, "failed create changed the volume");
+        dev.assert_unchanged(&before, "failed create changed the volume");
         let error = mkdir_io(&mut dev, "/routed", &oversized_name)
             .expect_err("preflight must reject an impossible split");
         assert!(error.contains("split leaf does not fit"), "{error}");
-        assert_eq!(dev.buf, before, "failed mkdir changed the volume");
+        dev.assert_unchanged(&before, "failed mkdir changed the volume");
     }
 
     /// A resident attribute of any type with a stream name.
@@ -10776,7 +10762,7 @@ mod tests {
             write_at_io(&mut dev, "/d/a.bin", 0, &[7; 5000]).unwrap();
             let d = crate::read::resolve_path(&mut dev, "/d").unwrap();
             let upcase = crate::upcase::UpcaseTable::load_io(&mut dev).unwrap();
-            let sizes = |name: &str, dev: &mut MemDev| {
+            let sizes = |name: &str, dev: &mut ScratchVolume| {
                 let (_, record) = crate::mft_io::read_mft_record_io(dev, d).unwrap();
                 let flags = crate::index_io::index_root_flags(&record).unwrap();
                 let (node, entry) = index_entry_io(dev, d, None, flags, name, &upcase)
@@ -10946,7 +10932,7 @@ mod tests {
         // original 4096 bytes survive and [4096, 12288) reads as zeros.
         {
             use ntfs::NtfsReadSeek;
-            let mut cur = std::io::Cursor::new(&dev.buf);
+            let mut cur = std::io::BufReader::new(std::fs::File::open(dev.path()).unwrap());
             let mut ntfs = ntfs::Ntfs::new(&mut cur).expect("parse ntfs");
             ntfs.read_upcase_table(&mut cur).expect("upcase");
             let root = ntfs.root_directory(&mut cur).expect("root");
@@ -11211,7 +11197,7 @@ mod tests {
         // Observe the bitmap during writes as well as afterwards: a
         // refusal before any allocation must not satisfy this test.
         struct SparseAllocationProbe<'a> {
-            inner: MemDev,
+            inner: ScratchVolume,
             bitmap: &'a crate::bitmap::BitmapLocation,
             minimum_free: u64,
         }
@@ -11261,7 +11247,7 @@ mod tests {
     /// `$FILE_NAME`. There is no way to make the second fail from the
     /// outside without failing the I/O, so the test fails it here.
     struct FailsWritesToRecord {
-        inner: MemDev,
+        inner: ScratchVolume,
         /// Byte range of the record whose writes are refused.
         deny: std::ops::Range<u64>,
     }
@@ -11269,7 +11255,7 @@ mod tests {
     impl FailsWritesToRecord {
         /// Deny writes to `record_number`, taking the geometry from the
         /// formatted volume rather than assuming it.
-        fn new(mut inner: MemDev, record_number: u64) -> Self {
+        fn new(mut inner: ScratchVolume, record_number: u64) -> Self {
             let params = crate::mft_io::read_boot_params_io(&mut inner).expect("boot params");
             let at = crate::mft_io::mft_record_offset(&params, record_number);
             let size = params.file_record_size;
@@ -11283,7 +11269,7 @@ mod tests {
     impl FailsWritesToRecord {
         /// The volume underneath, once the injected failure has done
         /// its job. Everything the failing run wrote is in it.
-        fn into_inner(self) -> MemDev {
+        fn into_inner(self) -> ScratchVolume {
             self.inner
         }
     }
@@ -12037,7 +12023,7 @@ mod tests {
 
     // --- path-based public wrappers ------------------------------------------
     //
-    // The `*_io` variants above run against an in-memory `MemDev`. The
+    // The `*_io` variants above run against a sparse-file `ScratchVolume`. The
     // path-based public wrappers (`create_file`, `mkdir`, `write_at`, …) are
     // thin delegations that open a `PathIo` over a real file and forward to
     // the `_io` form. These tests exercise that delegation + `PathIo::open_rw`
@@ -12242,9 +12228,9 @@ mod tests {
         use ntfs::NtfsReadSeek;
         use std::collections::BTreeMap;
 
-        let size = 16 * 1024 * 1024;
-        let mut dev = MemDev { buf: vec![0; size] };
-        format_filesystem(&mut dev, size as u64, 4096, 1024, None, Some(1)).unwrap();
+        let size: u64 = 16 * 1024 * 1024;
+        let mut dev = ScratchVolume::new("write-test", size);
+        format_filesystem(&mut dev, size, 4096, 1024, None, Some(1)).unwrap();
         let rec = mkdir_io(&mut dev, "/", "d").unwrap();
         for name in ["a", "b"] {
             create_file_io(&mut dev, "/d", name).unwrap();
@@ -12309,7 +12295,7 @@ mod tests {
 
         // Read every stream and directory entry through the independent
         // MIT/Apache-licensed ntfs crate, over a fresh view of the bytes.
-        let mut reader = std::io::Cursor::new(&dev.buf);
+        let mut reader = std::io::BufReader::new(std::fs::File::open(dev.path()).unwrap());
         let mut ntfs = ntfs::Ntfs::new(&mut reader).unwrap();
         ntfs.read_upcase_table(&mut reader).unwrap();
         let dir = ntfs.file(&mut reader, rec).unwrap();
@@ -12351,9 +12337,9 @@ mod tests {
             ("d".repeat(180), 0),
         ] {
             let directory_path = format!("/{directory}");
-            let size = 16 * 1024 * 1024;
-            let mut dev = MemDev { buf: vec![0; size] };
-            format_filesystem(&mut dev, size as u64, 4096, 1024, None, Some(1)).unwrap();
+            let size: u64 = 16 * 1024 * 1024;
+            let mut dev = ScratchVolume::new("write-test", size);
+            format_filesystem(&mut dev, size, 4096, 1024, None, Some(1)).unwrap();
             let rec = mkdir_io(&mut dev, "/", &directory).unwrap();
             write_ea_io(&mut dev, &directory_path, b"USER.BIG", &[7; 800], 0).unwrap();
             for i in 0..stream_count {
@@ -12413,7 +12399,7 @@ mod tests {
                     "list entry names a missing attribute: {entry:?}"
                 );
             }
-            let mut reader = std::io::Cursor::new(&dev.buf);
+            let mut reader = std::io::BufReader::new(std::fs::File::open(dev.path()).unwrap());
             let mut ntfs = ntfs::Ntfs::new(&mut reader).unwrap();
             ntfs.read_upcase_table(&mut reader).unwrap();
             let dir = ntfs.file(&mut reader, rec).unwrap();
@@ -12455,9 +12441,9 @@ mod tests {
             ("d".to_string(), 130),
             ("d".repeat(180), 0),
         ] {
-            let size = 16 * 1024 * 1024;
-            let mut dev = MemDev { buf: vec![0; size] };
-            format_filesystem(&mut dev, size as u64, 4096, 1024, None, Some(1)).unwrap();
+            let size: u64 = 16 * 1024 * 1024;
+            let mut dev = ScratchVolume::new("write-test", size);
+            format_filesystem(&mut dev, size, 4096, 1024, None, Some(1)).unwrap();
             let rec = mkdir_io(&mut dev, "/", &directory).unwrap();
             let directory_path = format!("/{directory}");
             write_ea_io(&mut dev, &directory_path, b"USER.BIG", &[7; 800], 0).unwrap();
@@ -12564,7 +12550,7 @@ mod tests {
                 saw_resident_with_names |= !has_allocation && !expected.is_empty();
 
                 // The independent MIT/Apache ntfs reader grades each state.
-                let mut reader = std::io::Cursor::new(&dev.buf);
+                let mut reader = std::io::BufReader::new(std::fs::File::open(dev.path()).unwrap());
                 let mut ntfs = ntfs::Ntfs::new(&mut reader).unwrap();
                 ntfs.read_upcase_table(&mut reader).unwrap();
                 let dir = ntfs.file(&mut reader, rec).unwrap();
@@ -12625,9 +12611,9 @@ mod tests {
     #[test]
     fn listed_directory_root_growth_moves_streams_before_spilling() {
         for stream in [true, false] {
-            let size = 16 * 1024 * 1024;
-            let mut dev = MemDev { buf: vec![0; size] };
-            format_filesystem(&mut dev, size as u64, 4096, 1024, None, Some(1)).unwrap();
+            let size: u64 = 16 * 1024 * 1024;
+            let mut dev = ScratchVolume::new("write-test", size);
+            format_filesystem(&mut dev, size, 4096, 1024, None, Some(1)).unwrap();
             let rec = mkdir_io(&mut dev, "/", "d").unwrap();
             write_ea_io(&mut dev, "/d", b"USER.BIG", &[7; 800], 0).unwrap();
             let (ty, attribute_name) = if stream {
@@ -12794,12 +12780,13 @@ mod tests {
         use super::*;
         use ntfs::structured_values::NtfsFileName;
         use ntfs::{Ntfs, NtfsAttributeType, NtfsReadSeek};
-        use std::io::Cursor;
+        use std::fs::File;
+        use std::io::BufReader;
 
         /// The names directory `dir` indexes, read by the independent `ntfs`
         /// crate over a fresh view of the bytes.
-        fn indexed_names(dev: &MemDev, dir: u64) -> Vec<String> {
-            let mut reader = Cursor::new(&dev.buf);
+        fn indexed_names(dev: &ScratchVolume, dir: u64) -> Vec<String> {
+            let mut reader = BufReader::new(File::open(dev.path()).unwrap());
             let mut fs = Ntfs::new(&mut reader).unwrap();
             fs.read_upcase_table(&mut reader).unwrap();
             let file = fs.file(&mut reader, dir).unwrap();
@@ -12815,8 +12802,8 @@ mod tests {
 
         /// Every `$FILE_NAME` record `rec` holds, as (parent record, name,
         /// namespace), read by the `ntfs` crate.
-        fn own_names(dev: &MemDev, rec: u64) -> Vec<(u64, String, u8)> {
-            let mut reader = Cursor::new(&dev.buf);
+        fn own_names(dev: &ScratchVolume, rec: u64) -> Vec<(u64, String, u8)> {
+            let mut reader = BufReader::new(File::open(dev.path()).unwrap());
             let mut fs = Ntfs::new(&mut reader).unwrap();
             fs.read_upcase_table(&mut reader).unwrap();
             let file = fs.file(&mut reader, rec).unwrap();
@@ -12841,8 +12828,8 @@ mod tests {
         }
 
         /// The unnamed stream of `rec`, read by the `ntfs` crate.
-        fn contents(dev: &MemDev, rec: u64) -> Vec<u8> {
-            let mut reader = Cursor::new(&dev.buf);
+        fn contents(dev: &ScratchVolume, rec: u64) -> Vec<u8> {
+            let mut reader = BufReader::new(File::open(dev.path()).unwrap());
             let mut fs = Ntfs::new(&mut reader).unwrap();
             fs.read_upcase_table(&mut reader).unwrap();
             let file = fs.file(&mut reader, rec).unwrap();
@@ -12868,17 +12855,17 @@ mod tests {
         const FITS_8_3: u8 = 3;
         const LONG: u8 = 0;
 
-        fn link_count(dev: &mut MemDev, rec: u64) -> u16 {
+        fn link_count(dev: &mut ScratchVolume, rec: u64) -> u16 {
             crate::read::read_stat(dev, rec).unwrap().link_count
         }
 
-        fn assert_clean(dev: &mut MemDev) {
+        fn assert_clean(dev: &mut ScratchVolume) {
             let report = crate::fsck::check_io(dev).unwrap();
             assert!(report.findings.is_empty(), "{:?}", report.findings);
         }
 
         /// `/a/f`, holding `body`, with `/a` and `/b` beside it.
-        fn two_directories(body: &[u8]) -> (MemDev, u64, u64, u64) {
+        fn two_directories(body: &[u8]) -> (ScratchVolume, u64, u64, u64) {
             let mut dev = fresh_vol();
             let a = mkdir_io(&mut dev, "/", "a").unwrap();
             let b = mkdir_io(&mut dev, "/", "b").unwrap();
@@ -13002,9 +12989,9 @@ mod tests {
         fn a_move_onto_another_name_of_the_same_file_changes_nothing() {
             let (mut dev, _, _, _) = two_directories(b"same file");
             link_io(&mut dev, "/a/f", "/b", "f").unwrap();
-            let before = dev.buf.clone();
+            let before = dev.snapshot();
             move_to_io(&mut dev, "/a/f", "/b", "F").unwrap();
-            assert!(dev.buf == before, "the volume changed");
+            assert!(dev.matches(&before), "the volume changed");
         }
 
         /// Each refusal is made before anything is written.
@@ -13013,7 +13000,7 @@ mod tests {
             let (mut dev, _, _, _) = two_directories(b"refused");
             mkdir_io(&mut dev, "/a", "d").unwrap();
             create_file_io(&mut dev, "/b", "taken").unwrap();
-            let before = dev.buf.clone();
+            let before = dev.snapshot();
             for (old, parent, name, kind) in [
                 ("/a/f", "/b", "TAKEN", crate::error::Kind::Exists),
                 ("/a/missing", "/b", "g", crate::error::Kind::NotFound),
@@ -13026,7 +13013,7 @@ mod tests {
             ] {
                 let err = move_to_io(&mut dev, old, parent, name).unwrap_err();
                 assert_eq!(err.kind(), kind, "{old} -> {parent}/{name}: {err}");
-                assert!(dev.buf == before, "{old} -> {parent}/{name} wrote");
+                assert!(dev.matches(&before), "{old} -> {parent}/{name} wrote");
             }
         }
     }

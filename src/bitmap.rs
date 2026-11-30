@@ -741,6 +741,8 @@ mod tests {
     use super::*;
     use crate::block_io::BlockIo;
 
+    // A toy device of at most 32 KiB modelling one $Bitmap and its
+    // neighbouring clusters; it holds no volume image.
     pub(super) struct MemDev {
         buf: Vec<u8>,
     }
@@ -1272,26 +1274,12 @@ mod tests {
 
     // --- locate_bitmap_io on a real formatted volume -------------------------
 
-    struct FmtDev(Vec<u8>);
-    impl BlockIo for FmtDev {
-        fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
-            let off = offset as usize;
-            buf.copy_from_slice(&self.0[off..off + buf.len()]);
-            Ok(())
-        }
-        fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), String> {
-            let off = offset as usize;
-            self.0[off..off + buf.len()].copy_from_slice(buf);
-            Ok(())
-        }
-        fn size(&self) -> u64 {
-            self.0.len() as u64
-        }
-    }
+    /// A formatted volume, kept in a sparse file on disk.
+    type FmtDev = crate::test_image::ScratchVolume;
 
     fn formatted_dev() -> FmtDev {
         const SIZE: u64 = 64 * 1024 * 1024;
-        let mut dev = FmtDev(vec![0u8; SIZE as usize]);
+        let mut dev = FmtDev::new("bitmap", SIZE);
         crate::mkfs::format_filesystem(
             &mut dev as &mut dyn BlockIo,
             SIZE,

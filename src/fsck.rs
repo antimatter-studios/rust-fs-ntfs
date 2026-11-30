@@ -2263,14 +2263,16 @@ mod tests {
     use super::*;
     use crate::block_io::BlockIo;
     use crate::mkfs::format_filesystem;
+    use crate::test_image::ScratchVolume;
     // Upstream `ntfs` is used only here, as the oracle the native fsck reads
     // are cross-checked against.
     use ntfs::structured_values::NtfsVolumeFlags;
     use ntfs::Ntfs;
 
-    /// Vec-backed dev implementing `BlockIo` (so `mkfs` can format into it);
-    /// the blanket impl in this module makes it an `FsckIo` too, so the
-    /// upgrade path can act on it without a separate delegating impl.
+    /// A few bytes for the `IoReader` tests, which model a device of 3 to
+    /// 64 bytes and never a volume; every formatted volume here is a
+    /// [`ScratchVolume`] on disk. The blanket impl in this module makes it
+    /// an `FsckIo` too.
     struct MemDev {
         buf: Vec<u8>,
     }
@@ -2300,9 +2302,7 @@ mod tests {
         // this test manually downgrades a fresh volume before
         // exercising the upgrade path.
         const SIZE: u64 = 64 * 1024 * 1024;
-        let mut dev = MemDev {
-            buf: vec![0u8; SIZE as usize],
-        };
+        let mut dev = ScratchVolume::new("fsck-upgrade", SIZE);
         format_filesystem(
             &mut dev as &mut dyn BlockIo,
             SIZE,
@@ -2389,9 +2389,7 @@ mod tests {
     fn fresh_mkfs_volume_is_1_2_with_modified_by_chkdsk_flag() {
         const SIZE: u64 = 64 * 1024 * 1024;
         const EXPECTED_FLAGS: u16 = 0x0080; // MODIFIED_BY_CHKDSK per Tuxera public docs.
-        let mut dev = MemDev {
-            buf: vec![0u8; SIZE as usize],
-        };
+        let mut dev = ScratchVolume::new("fsck-fresh-flags", SIZE);
         format_filesystem(
             &mut dev as &mut dyn BlockIo,
             SIZE,
@@ -2433,11 +2431,9 @@ mod tests {
         );
     }
 
-    fn fresh_dev() -> MemDev {
+    fn fresh_dev() -> ScratchVolume {
         const SIZE: u64 = 64 * 1024 * 1024;
-        let mut dev = MemDev {
-            buf: vec![0u8; SIZE as usize],
-        };
+        let mut dev = ScratchVolume::new("fsck-fresh", SIZE);
         format_filesystem(
             &mut dev as &mut dyn BlockIo,
             SIZE,
@@ -2770,42 +2766,74 @@ mod hostile_logfile_tests {
     use crate::block_io::BlockIo;
     use crate::mft_io::update_mft_record_io;
     use crate::mkfs::format_filesystem;
+    use crate::test_image::ScratchVolume;
 
-    struct MemDev {
-        buf: Vec<u8>,
+    /// A volume that grows when written past its end, like an image file
+    /// does: that is the point, since a write past the end of an image is
+    /// not an error, it is a bigger image. The volume itself stays a
+    /// [`ScratchVolume`] on disk; bytes written past its end are not kept,
+    /// only how far the image would have grown, which is all the test asks.
+    struct GrowingVolume {
+        volume: ScratchVolume,
+        length: u64,
     }
 
-    impl BlockIo for MemDev {
-        fn read_exact_at(&mut self, offset: u64, out: &mut [u8]) -> Result<(), String> {
-            let start = offset as usize;
-            let end = start
-                .checked_add(out.len())
-                .ok_or("read past the address space")?;
-            if end > self.buf.len() {
-                return Err(format!("read [{start}, {end}) past {}", self.buf.len()));
+    impl GrowingVolume {
+        fn new(size: u64) -> Self {
+            Self {
+                volume: ScratchVolume::new("fsck-hostile-logfile", size),
+                length: size,
             }
-            out.copy_from_slice(&self.buf[start..end]);
+        }
+    }
+
+    impl BlockIo for GrowingVolume {
+        fn read_exact_at(&mut self, offset: u64, out: &mut [u8]) -> Result<(), String> {
+            let start = offset;
+            let end = start
+                .checked_add(out.len() as u64)
+                .ok_or("read past the address space")?;
+            if end > self.length {
+                return Err(format!("read [{start}, {end}) past {}", self.length));
+            }
+            // What lies past the volume was written past its end and not
+            // kept; it reads as the zeros a grown image holds.
+            let inside = self
+                .volume
+                .len()
+                .saturating_sub(start)
+                .min(out.len() as u64) as usize;
+            let (kept, grown) = out.split_at_mut(inside);
+            if !kept.is_empty() {
+                self.volume.read_exact_at(start, kept)?;
+            }
+            grown.fill(0);
             Ok(())
         }
         fn write_all_at(&mut self, offset: u64, data: &[u8]) -> Result<(), String> {
-            let start = offset as usize;
+            let start = offset;
             let end = start
-                .checked_add(data.len())
+                .checked_add(data.len() as u64)
                 .ok_or("write past the address space")?;
             // Grows, like a file does. That is the point: a write past
             // the end of an image is not an error, it is a bigger
             // image.
-            if end > self.buf.len() {
-                self.buf.resize(end, 0);
+            self.length = self.length.max(end);
+            let inside = self
+                .volume
+                .len()
+                .saturating_sub(start)
+                .min(data.len() as u64) as usize;
+            if inside != 0 {
+                self.volume.write_all_at(start, &data[..inside])?;
             }
-            self.buf[start..end].copy_from_slice(data);
             Ok(())
         }
         fn sync(&mut self) -> Result<(), String> {
             Ok(())
         }
         fn size(&self) -> u64 {
-            self.buf.len() as u64
+            self.length
         }
     }
 
@@ -2822,9 +2850,7 @@ mod hostile_logfile_tests {
     #[test]
     fn a_logfile_run_outside_the_volume_is_refused_before_anything_is_written() {
         const SIZE: u64 = 16 * 1024 * 1024;
-        let mut dev = MemDev {
-            buf: vec![0u8; SIZE as usize],
-        };
+        let mut dev = GrowingVolume::new(SIZE);
         format_filesystem(
             &mut dev as &mut dyn BlockIo,
             SIZE,
@@ -2864,18 +2890,17 @@ mod hostile_logfile_tests {
         })
         .expect("patch the $LogFile record");
 
-        let before = dev.buf.len();
+        let before = dev.length;
         let outcome = reset_logfile_io(&mut dev, None);
         assert!(
             outcome.is_err(),
             "a $LogFile at cluster 0x7FFFFFFF of a 16 MiB volume was accepted"
         );
         assert_eq!(
-            dev.buf.len(),
-            before,
+            dev.length, before,
             "the image grew from {before} to {} bytes -- the fill was written past \
              the end of the volume",
-            dev.buf.len()
+            dev.length
         );
     }
 }
@@ -3015,29 +3040,26 @@ mod check_tests {
     use super::*;
     use crate::block_io::BlockIo;
     use crate::mkfs::format_filesystem;
+    use crate::test_image::ScratchVolume;
 
-    struct MemDev(Vec<u8>);
-
-    impl BlockIo for MemDev {
-        fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
-            let off = offset as usize;
-            let src = self.0.get(off..off + buf.len()).ok_or("read past end")?;
-            buf.copy_from_slice(src);
-            Ok(())
-        }
-        fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), String> {
-            let off = offset as usize;
-            self.0[off..off + buf.len()].copy_from_slice(buf);
-            Ok(())
-        }
-        fn size(&self) -> u64 {
-            self.0.len() as u64
-        }
+    /// Whether `len` bytes of `dev` from `offset` still hold what
+    /// `before` holds there, compared a chunk at a time.
+    fn region_unchanged(
+        dev: &ScratchVolume,
+        before: &crate::test_image::ImageSnapshot,
+        offset: usize,
+        len: usize,
+    ) -> bool {
+        const CHUNK: usize = 1 << 20;
+        (offset..offset + len).step_by(CHUNK).all(|at| {
+            let count = CHUNK.min(offset + len - at);
+            dev.read(at as u64, count) == before.read(at..at + count)
+        })
     }
 
-    fn fresh() -> MemDev {
+    fn fresh() -> ScratchVolume {
         const SIZE: u64 = 64 << 20;
-        let mut dev = MemDev(vec![0u8; SIZE as usize]);
+        let mut dev = ScratchVolume::new("fsck-check", SIZE);
         format_filesystem(
             &mut dev as &mut dyn BlockIo,
             SIZE,
@@ -3050,7 +3072,7 @@ mod check_tests {
         dev
     }
 
-    fn record_at(dev: &mut MemDev, record: u64) -> u64 {
+    fn record_at(dev: &mut ScratchVolume, record: u64) -> u64 {
         let params = crate::mft_io::read_boot_params_io(dev).unwrap();
         crate::mft_io::mft_record_offset_io(dev, &params, record).unwrap()
     }
@@ -3084,9 +3106,9 @@ mod check_tests {
             )
             .unwrap();
         }
-        let before = dev.0.clone();
+        let before = dev.snapshot();
         assert!(check_io(&mut dev).unwrap().findings.is_empty());
-        assert_eq!(dev.0, before, "checking the sorted control must not write");
+        dev.assert_unchanged(&before, "checking the sorted control must not write");
         let mut list =
             crate::read::read_attribute_value(&mut dev, base, AttrType::AttributeList, None)
                 .unwrap();
@@ -3112,7 +3134,7 @@ mod check_tests {
             Ok(())
         })
         .unwrap();
-        let before = dev.0.clone();
+        let before = dev.snapshot();
         let report = check_io(&mut dev).unwrap();
         assert_eq!(report.findings.len(), 1, "{report:#?}");
         assert!(
@@ -3124,7 +3146,7 @@ mod check_tests {
             )),
             "{report:#?}"
         );
-        assert_eq!(dev.0, before, "checking must not write");
+        dev.assert_unchanged(&before, "checking must not write");
     }
 
     #[test]
@@ -3174,7 +3196,7 @@ mod check_tests {
             Ok(())
         })
         .unwrap();
-        let before = dev.0.clone();
+        let before = dev.snapshot();
         let report = check_io(&mut dev).unwrap();
         assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
         assert!(
@@ -3186,7 +3208,7 @@ mod check_tests {
             "{:?}",
             report.findings
         );
-        assert_eq!(dev.0, before, "checking must not write");
+        dev.assert_unchanged(&before, "checking must not write");
     }
 
     #[test]
@@ -3219,7 +3241,7 @@ mod check_tests {
             Ok(())
         })
         .unwrap();
-        let before = dev.0.clone();
+        let before = dev.snapshot();
         let report = check_io(&mut dev).unwrap();
         assert!(
             report.findings.iter().any(|f| matches!(f,
@@ -3229,7 +3251,7 @@ mod check_tests {
             "{:?}",
             report.findings
         );
-        assert_eq!(dev.0, before, "checking must not write");
+        dev.assert_unchanged(&before, "checking must not write");
     }
 
     #[test]
@@ -3284,7 +3306,7 @@ mod check_tests {
                 Ok(())
             })
             .unwrap();
-            let before = dev.0.clone();
+            let before = dev.snapshot();
             let report = check_io(&mut dev).unwrap();
             assert!(
                 report.findings.iter().any(|f| matches!(f,
@@ -3297,7 +3319,7 @@ mod check_tests {
                 "whole_record={whole_record}: {:?}",
                 report.findings
             );
-            assert_eq!(dev.0, before, "checking must not write");
+            dev.assert_unchanged(&before, "checking must not write");
         }
     }
 
@@ -3305,14 +3327,17 @@ mod check_tests {
     /// the clean flag cleared and the authoritative restart area's
     /// `current_lsn` moved past the client's restart LSN. Neither field
     /// sits under the page's update sequence array.
-    fn unclean_log(dev: &mut MemDev) {
+    fn unclean_log(dev: &mut ScratchVolume) {
         let (log, _) = locate_logfile_data_io(dev).unwrap();
         let page = log as usize;
-        let ra = page + u16::from_le_bytes([dev.0[page + 0x18], dev.0[page + 0x19]]) as usize;
+        let ra_offset = dev.read(page as u64 + 0x18, 2);
+        let ra = page + u16::from_le_bytes([ra_offset[0], ra_offset[1]]) as usize;
         let flags = ra + crate::logfile::RESTART_AREA_FLAGS_OFFSET;
-        dev.0[flags] &= !(crate::logfile::RESTART_VOLUME_IS_CLEAN as u8);
-        let lsn = u64::from_le_bytes(dev.0[ra..ra + 8].try_into().unwrap()) + 0x100;
-        dev.0[ra..ra + 8].copy_from_slice(&lsn.to_le_bytes());
+        dev.update(flags as u64, |byte| {
+            byte & !(crate::logfile::RESTART_VOLUME_IS_CLEAN as u8)
+        });
+        let lsn = u64::from_le_bytes(dev.read(ra as u64, 8).try_into().unwrap()) + 0x100;
+        dev.write(ra as u64, &lsn.to_le_bytes());
     }
 
     #[test]
@@ -3320,11 +3345,11 @@ mod check_tests {
         let mut dev = fresh();
         let (log, len) = locate_logfile_data_io(&mut dev).unwrap();
         let (log, len) = (log as usize, len as usize);
-        let log_before = dev.0[log..log + len].to_vec();
+        let log_before = dev.snapshot();
         set_dirty_io(&mut dev).unwrap();
         assert!(repair_dirty_io(&mut dev).expect("repair"));
         assert!(
-            dev.0[log..log + len] == log_before[..],
+            region_unchanged(&dev, &log_before, log, len),
             "a clean log is kept, not overwritten"
         );
         let report = check_io(&mut dev).unwrap();
@@ -3337,9 +3362,12 @@ mod check_tests {
         let mut dev = fresh();
         let (log, _) = locate_logfile_data_io(&mut dev).unwrap();
         let page = log as usize;
-        let ra = page + u16::from_le_bytes([dev.0[page + 0x18], dev.0[page + 0x19]]) as usize;
-        dev.0[ra + crate::logfile::RESTART_AREA_FLAGS_OFFSET] &=
-            !(crate::logfile::RESTART_VOLUME_IS_CLEAN as u8);
+        let ra_offset = dev.read(page as u64 + 0x18, 2);
+        let ra = page + u16::from_le_bytes([ra_offset[0], ra_offset[1]]) as usize;
+        dev.update(
+            (ra + crate::logfile::RESTART_AREA_FLAGS_OFFSET) as u64,
+            |byte| byte & !(crate::logfile::RESTART_VOLUME_IS_CLEAN as u8),
+        );
         // The checkpoint record is at its home (0x22040) and in both LFS
         // tail copies (0x2000, 0x3000), as on Windows' clean log. It lists
         // nothing, and nothing follows it.
@@ -3348,14 +3376,14 @@ mod check_tests {
             LogfileState::Clean(crate::logfile::CleanBecause::CheckpointOnly)
         );
         // Either copy is enough to find it...
-        dev.0[page + 0x22000..page + 0x23000].fill(0xFF);
+        dev.write((page + 0x22000) as u64, &[0xFF; 0x1000]);
         assert_eq!(
             logfile_state_io(&mut dev).unwrap(),
             LogfileState::Clean(crate::logfile::CleanBecause::CheckpointOnly)
         );
         // ...and with none of them the checkpoint is nowhere, and a log
         // whose checkpoint cannot be read may hold work.
-        dev.0[page + 0x2000..page + 0x4000].fill(0xFF);
+        dev.write((page + 0x2000) as u64, &[0xFF; 0x2000]);
         assert!(logfile_state_io(&mut dev).unwrap().needs_replay());
     }
 
@@ -3373,9 +3401,9 @@ mod check_tests {
         let mut dev = fresh();
         let params = crate::mft_io::read_boot_params_io(&mut dev).unwrap();
         // $MFTMirr is one run at the LCN the boot sector names (+0x38).
-        let mirror_lcn = u64::from_le_bytes(dev.0[0x38..0x40].try_into().unwrap());
+        let mirror_lcn = u64::from_le_bytes(dev.read(0x38, 8).try_into().unwrap());
         let at = (mirror_lcn * params.cluster_size + 2 * params.file_record_size + 100) as usize;
-        dev.0[at] ^= 0xff;
+        dev.update(at as u64, |byte| byte ^ 0xff);
         let report = check_io(&mut dev).unwrap();
         assert_eq!(
             report.findings,
@@ -3387,7 +3415,7 @@ mod check_tests {
     fn an_in_use_record_without_its_signature_is_found() {
         let mut dev = fresh();
         let at = record_at(&mut dev, 13) as usize;
-        dev.0[at..at + 4].copy_from_slice(b"XXXX");
+        dev.write(at as u64, b"XXXX");
         let report = check_io(&mut dev).unwrap();
         assert!(
             matches!(&report.findings[..], [CheckFinding::BadRecord { record: 13, reason }] if reason.contains("FILE")),
@@ -3402,7 +3430,7 @@ mod check_tests {
         let at = record_at(&mut dev, 14) as usize;
         // The last two bytes of the record's first sector carry the update
         // sequence number; a sector written without the rest disagrees.
-        dev.0[at + 510] ^= 0xff;
+        dev.update((at + 510) as u64, |byte| byte ^ 0xff);
         let report = check_io(&mut dev).unwrap();
         assert!(
             matches!(
@@ -3419,10 +3447,10 @@ mod check_tests {
         let mut dev = fresh();
         unclean_log(&mut dev);
         set_dirty_io(&mut dev).unwrap();
-        let before = dev.0.clone();
+        let before = dev.snapshot();
         let err = repair_dirty_io(&mut dev).expect_err("a log with records is not discarded");
         assert!(err.contains("#137"), "{err}");
-        assert!(dev.0 == before, "a refused repair wrote to the volume");
+        assert!(dev.matches(&before), "a refused repair wrote to the volume");
     }
 
     /// #376: the dirty flag and the log are separate facts. A volume whose
@@ -3433,20 +3461,20 @@ mod check_tests {
         let mut dev = fresh();
         unclean_log(&mut dev);
         assert!(!is_dirty_io(&mut dev).unwrap());
-        let before = dev.0.clone();
+        let before = dev.snapshot();
         let err = fsck_io(&mut dev, None).expect_err("a log with records is not discarded");
         assert!(err.contains("#137"), "{err}");
-        assert!(dev.0 == before, "a refused fsck wrote to the volume");
+        assert!(dev.matches(&before), "a refused fsck wrote to the volume");
     }
 
     #[test]
     fn fsck_on_a_clean_volume_leaves_its_log_alone() {
         let mut dev = fresh();
-        let before = dev.0.clone();
+        let before = dev.snapshot();
         let report = fsck_io(&mut dev, None).expect("fsck");
         assert!(!report.dirty_cleared);
         assert!(
-            dev.0 == before,
+            dev.matches(&before),
             "fsck wrote to a volume with nothing to repair"
         );
     }
