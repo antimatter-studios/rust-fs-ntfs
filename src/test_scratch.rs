@@ -31,9 +31,60 @@ thread_local! {
 
 /// Allocate a collision-safe, panic-cleaned image path under `test-disks/`.
 pub fn temp_image_path(stem: impl AsRef<str>) -> String {
+    let path = allocate(stem.as_ref());
+    TEMP_IMAGES.with(|images| images.0.borrow_mut().push(path.clone()));
+    path.into_os_string()
+        .into_string()
+        .expect("temporary image path is UTF-8")
+}
+
+/// Allocate a collision-safe image path under `test-disks/` that every test
+/// in this process may use, removed when the process exits.
+///
+/// [`temp_image_path`] removes its image when the test that asked for it
+/// ends, so it cannot hold an image several tests share. This one keeps the
+/// image until the test program exits (`exit` runs the removal, and libtest
+/// ends through it), so an image built once can serve every test that only
+/// reads it. A test that writes takes its own copy with [`temp_image_path`].
+#[allow(dead_code)] // integration tests use it; the library's own tests do not
+pub fn shared_temp_image_path(stem: impl AsRef<str>) -> String {
+    use std::sync::{Mutex, Once};
+
+    static SHARED_IMAGES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    static REMOVE_AT_EXIT: Once = Once::new();
+
+    extern "C" {
+        fn atexit(callback: extern "C" fn()) -> std::os::raw::c_int;
+    }
+    extern "C" fn remove_shared_images() {
+        let paths = match SHARED_IMAGES.lock() {
+            Ok(mut paths) => std::mem::take(&mut *paths),
+            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+        };
+        for path in paths.into_iter().rev() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    REMOVE_AT_EXIT.call_once(|| {
+        // SAFETY: the callback is a plain function that touches only the
+        // static above, which outlives every call.
+        let status = unsafe { atexit(remove_shared_images) };
+        assert_eq!(status, 0, "register the shared image removal at exit");
+    });
+    let path = allocate(stem.as_ref());
+    SHARED_IMAGES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(path.clone());
+    path.into_os_string()
+        .into_string()
+        .expect("temporary image path is UTF-8")
+}
+
+fn allocate(stem: &str) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
 
-    let stem = stem.as_ref();
     assert!(!stem.is_empty(), "temporary image stem must not be empty");
     assert!(
         stem.bytes()
@@ -43,13 +94,9 @@ pub fn temp_image_path(stem: impl AsRef<str>) -> String {
 
     std::fs::create_dir_all("test-disks").expect("create test-disks directory");
     let serial = NEXT.fetch_add(1, Ordering::Relaxed);
-    let path = PathBuf::from(format!(
+    PathBuf::from(format!(
         "test-disks/_{stem}_{}_{}.img",
         std::process::id(),
         serial
-    ));
-    TEMP_IMAGES.with(|images| images.0.borrow_mut().push(path.clone()));
-    path.into_os_string()
-        .into_string()
-        .expect("temporary image path is UTF-8")
+    ))
 }

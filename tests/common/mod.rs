@@ -37,7 +37,7 @@ pub type Reader = BufReader<File>;
 #[path = "../../src/test_scratch.rs"]
 mod test_scratch;
 #[allow(unused_imports)]
-pub use test_scratch::temp_image_path;
+pub use test_scratch::{shared_temp_image_path, temp_image_path};
 
 pub mod fn_fields_windows;
 
