@@ -4,6 +4,8 @@
 
 #![cfg(feature = "plan-file")]
 
+mod common;
+
 use fs_ntfs::block_io::BlockIo;
 use fs_ntfs::repair_journal::{
     applied_record, apply_in_place, header_record, intent_record, resume_in_place, InPlaceError,
@@ -207,32 +209,26 @@ mod c_abi {
     use std::ffi::{c_int, CString};
     use std::path::{Path, PathBuf};
 
+    /// Each path comes from the shared temp-image primitive, which removes
+    /// it when the test ends, panicking or not.
     struct Files {
-        dir: PathBuf,
         device: PathBuf,
         plan: PathBuf,
         journal: PathBuf,
     }
 
-    impl Drop for Files {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
-
     /// A one-write plan made from a volume of serial [`SERIAL`], its
     /// journal stopped after the header, and a device of `serial`.
     fn files(name: &str, serial: u64) -> Files {
-        let dir = std::env::temp_dir().join(format!(
-            "fs-ntfs-in-place-identity-{name}-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let path = |part: &str| {
+            PathBuf::from(crate::common::temp_image_path(format!(
+                "in-place-identity-{name}-{part}"
+            )))
+        };
         let files = Files {
-            device: dir.join("device"),
-            plan: dir.join("plan"),
-            journal: dir.join("journal"),
-            dir,
+            device: path("device"),
+            plan: path("plan"),
+            journal: path("journal"),
         };
         let repair = RepairPlan {
             units: vec![write(512, &[0; 4], &[1; 4])],
