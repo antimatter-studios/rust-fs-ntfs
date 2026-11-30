@@ -16,7 +16,7 @@
 //!
 //! The Windows-made volume is judged by `tests/layers_windows.rs`.
 
-mod common;
+use crate::common;
 
 use common::ScratchVolume;
 use fs_core::layers::conformance::salvage::{
