@@ -7,10 +7,18 @@
 //! with exit 3 rather than deleting the old file first. The staging name is
 //! one per destination, so what an import killed before its rename leaves
 //! is removed by the next import of the same PATH (#1078).
+//!
+//! `--preserve=times` writes the source's modification and access times
+//! into the staged file's `$STANDARD_INFORMATION` before the rename, so
+//! PATH appears with them. `links`, `sparse` and `xattrs` are refused by
+//! name before the image is opened for writing (#1461): a single-file
+//! import has no tree to keep links in, writes every byte it reads, and
+//! does not yet carry host extended attributes into EAs or named streams.
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use fs_core::cli::{transfer, CliError, Json, Outcome};
 use fs_ntfs::attr_io::AttrType;
@@ -30,6 +38,35 @@ struct LocalSource {
     file: File,
     size: u64,
     temporary: Option<PathBuf>,
+}
+
+/// 100-ns intervals between 1601-01-01 and 1970-01-01.
+const NT_EPOCH_OFFSET: u64 = 116_444_736_000_000_000;
+
+/// A host time as an NTFS time. Times before 1970 are not representable
+/// through `SystemTime` arithmetic here and are refused, not clamped.
+fn nt_time(t: SystemTime) -> Result<u64, CliError> {
+    let since = t
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| error("--preserve=times: the source has a time before 1970"))?;
+    since
+        .as_secs()
+        .checked_mul(10_000_000)
+        .and_then(|n| n.checked_add(u64::from(since.subsec_nanos()) / 100))
+        .and_then(|n| n.checked_add(NT_EPOCH_OFFSET))
+        .ok_or_else(|| error("--preserve=times: the source's time is past NTFS's range"))
+}
+
+/// The source's modification and access times, as the staged file gets
+/// them. Creation and MFT-change times stay this import's own.
+fn source_times(file: &File) -> Result<fs_ntfs::write::FileTimes, CliError> {
+    let meta = file.metadata().map_err(error)?;
+    Ok(fs_ntfs::write::FileTimes {
+        creation: None,
+        modification: Some(nt_time(meta.modified().map_err(error)?)?),
+        mft_record_modification: None,
+        access: Some(nt_time(meta.accessed().map_err(error)?)?),
+    })
 }
 
 impl LocalSource {
@@ -239,6 +276,14 @@ impl Stage {
         Ok(())
     }
 
+    fn set_times(&self, times: fs_ntfs::write::FileTimes) -> Result<(), CliError> {
+        let (mut dev, _) = device::mount(&self.target, self.offset, true)?;
+        prepared(&mut dev, &self.staged, |dev| {
+            fs_ntfs::write::set_times_io(dev, &self.staged, times)
+        })?;
+        BlockIo::sync(&mut dev).map_err(|e| ntfs_error(&self.staged, e.into()))
+    }
+
     fn publish(&mut self) -> Result<(), CliError> {
         let (mut dev, _) = device::mount(&self.target, self.offset, true)?;
         // Same-directory rename of a name that does not exist yet: the
@@ -323,18 +368,38 @@ impl transfer::FileSource for StagedSource<'_> {
     }
 }
 
-/// Whether `source` is the same host file as the backing image.
-#[cfg(unix)]
-fn aliases(source: &File, target: &OsStr) -> Result<bool, CliError> {
-    use std::os::unix::fs::MetadataExt;
-    let a = source.metadata().map_err(error)?;
-    let b = std::fs::metadata(target).map_err(error)?;
-    Ok(a.dev() == b.dev() && a.ino() == b.ino())
-}
-
-#[cfg(not(unix))]
-fn aliases(_source: &File, _target: &OsStr) -> Result<bool, CliError> {
-    Ok(false)
+/// Refuse each requested preservation a single-file import cannot keep,
+/// by name, and say whether times are to be kept.
+fn preserve_times(preserve: &[String], stdin: bool) -> Result<bool, CliError> {
+    let mut times = false;
+    for what in preserve {
+        match what.as_str() {
+            "times" => times = true,
+            "links" => {
+                return Err(CliError::not_implemented(
+                    "import --preserve=links: a single-file import has no tree to keep links in",
+                ))
+            }
+            "sparse" => {
+                return Err(CliError::not_implemented(
+                    "import --preserve=sparse: import writes every byte, holes included",
+                ))
+            }
+            "xattrs" => {
+                return Err(CliError::not_implemented(
+                    "import --preserve=xattrs: host extended attributes are not yet \
+                     carried into EAs or named streams",
+                ))
+            }
+            other => return Err(CliError::usage(format!("--preserve={other}: unknown"))),
+        }
+    }
+    if times && stdin {
+        return Err(CliError::usage(
+            "--preserve=times needs a file SRC: stdin has no times to keep",
+        ));
+    }
+    Ok(times)
 }
 
 pub(super) fn run(
@@ -344,17 +409,23 @@ pub(super) fn run(
     src: &OsString,
     replace: bool,
     verify: bool,
+    preserve: &[String],
 ) -> Result<Outcome, CliError> {
+    let keep_times = preserve_times(preserve, src == "-")?;
     let mut source = if src == "-" {
         None
     } else {
         Some(LocalSource::open(src)?)
     };
-    if let Some(source) = &source {
-        if aliases(&source.file, target)? {
-            return Err(error("import source aliases the backing image"));
-        }
+    if source.is_some() {
+        // The shared check: the same inode, the same device node, or on
+        // Windows the same file by handle, before anything is staged.
+        transfer::refuse_image_alias(Path::new(target), Path::new(src))?;
     }
+    let times = match &source {
+        Some(source) if keep_times => Some(source_times(&source.file)?),
+        _ => None,
+    };
     let mut stage = Stage::create(target, offset, path, replace)?;
     let result: Result<Outcome, CliError> = (|| {
         if source.is_none() {
@@ -363,6 +434,9 @@ pub(super) fn run(
         let copied = stage.copy(source.as_mut().expect("opened source"))?;
         if verify {
             stage.verify(&copied)?;
+        }
+        if let Some(times) = times {
+            stage.set_times(times)?;
         }
         // A test kills the import here, after the staged file's sync and
         // before its rename, with no destructor run, as a SIGKILL or a
@@ -383,6 +457,14 @@ pub(super) fn run(
             ("sha256", Json::from(copied.sha256_hex())),
             ("replaced", Json::from(false)),
             ("verified", Json::from(verify)),
+            (
+                "preserved",
+                Json::Arr(if keep_times {
+                    vec![Json::from("times")]
+                } else {
+                    Vec::new()
+                }),
+            ),
         ]))
         .with_text(text))
     })();
