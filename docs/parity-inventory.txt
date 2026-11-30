@@ -1,0 +1,41 @@
+# The original parity inventory, verbatim: one capability per line, in its order.
+# Captured from #1323's "BEGIN PARITY INVENTORY" table (migrated into #1402 on 2026-11-21).
+# docs/parity.toml must carry exactly these rows; scripts/parity-ledger.py checks it.
+Boot, validated parsing, resident/nonresident/fragmented data, ADS, EAs, reparse, Unicode and volume information
+LZNT1 compressed reading and our broader portable Rust/C deployment
+Native journal writer, fragmented LogFile, commits/checkpoints and flush contracts
+All metadata edits, grouping, dirty/clean lifecycle and cluster quarantine
+Lost/reordered/torn writes, checkpoint/wrap/reuse and real Windows recovery
+Supplementary pinned Slate compatibility and disagreement fixtures
+LFS 1.x/2.x, tail/group/compensation, mapping retirement, HotFix and relative-index replay
+Writable admission, volume work requests, hibernation/Fast Startup and remount/parking
+Attribute lists, split DATA/EA/name families and extension creation/mutation
+Self-growing split MFT DATA/BITMAP, initialized slots, sequence reuse and mirrors
+Large directory indexes, nonresident I30 bitmap, push-down/collapse and fragmented blocks
+Derived ObjId/Reparse index edits and their spilled-index cases
+Sparse storage encoding and Windows allocation units
+Resident/split/sparse mutation, allocation/punch/zero/collapse/insert/unshare and extent reporting
+Open-unlink/replacement handles, nameless temporary files and durable orphan reclaim
+Cross-directory/exchange/whiteout rename, long symlinks, hard links and DOS aliases
+Modern cluster/record/sector geometry, independently generated formatter and dry-run plans
+Runtime Secure/SDS/SII/SDH descriptor allocation, dedupe and updates
+Native tokens, ordered ACL checks, inheritance, owner/integrity and explicit privileges
+UID/GID-to-SID mapping, POSIX ACL/mode, WSL device metadata, Linux flags and LSM/capability EAs
+Complete USN change policy and independent Windows journal-consumer behavior
+Quota admission/accounting and Windows owner/charge behavior
+Directory/parent/link/security/system-metadata checking and bounded large-volume audits
+Dry-run/copy/in-place repair plans, external journal, resume/cancel and final audit
+Boot/MFT/mirror/family/directory/allocation/cross-link/security/reserved-file structural repair
+BadClus maintenance, physical surface errors and resumable sector rescue/export
+BitLocker metadata, password/recovery/BEK/clear unlock, cipher/mapping states and validated writes
+Read/scanning/allocation/statfs caching, batch drains and measured real workload performance
+Kernel-safe allocation/I/O/scratch ABI with existing portable interfaces preserved
+Linux module without CONFIG_RUST, older/newer kernels and x86_64/ARM64 runtime coverage
+Page cache/mmap/writeback, direct/NOWAIT, copy/splice, locks/leases, notifications and NFS export
+Mount/remount/sync/freeze/shutdown, initramfs/root boot and suspend/resume/hibernation
+Unified CLI, inspection/repair/rescue commands, C/Python administration and volume discovery
+Opt-in mount/automount, native/Unix application views and hidden/system/metafile visibility
+Identity-checked Linux flag snapshot/restore/prune across Windows visits
+Optional permissive permissions editor with real descriptor/authorization feedback
+Model-based operation sequences, trace minimization and independent readback
+Read-only deleted-file candidate scanning and export, separately requested by the user
