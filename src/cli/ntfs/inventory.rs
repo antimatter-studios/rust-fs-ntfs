@@ -59,7 +59,7 @@ extern "system" fn on_console_ctrl(ctrl_type: u32) -> i32 {
 #[link(name = "kernel32")]
 extern "system" {
     /// `BOOL SetConsoleCtrlHandler(PHANDLER_ROUTINE, BOOL)` from kernel32.
-    fn SetConsoleCtrlHandler(handler: extern "system" fn(u32) -> i32, add: i32) -> i32;
+    fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
 }
 
 /// Route Ctrl-C and SIGTERM, or a Windows console's Ctrl-C and Ctrl-Break,
@@ -78,7 +78,7 @@ fn install_cancel_handler() {
     // whole process. Without a console the call fails and Ctrl-C keeps
     // its default, which is the behaviour before this handler existed.
     unsafe {
-        SetConsoleCtrlHandler(on_console_ctrl, 1);
+        SetConsoleCtrlHandler(Some(on_console_ctrl), 1);
     }
 }
 
@@ -122,6 +122,8 @@ pub fn command() -> Cmd {
 pub fn run<T: BlockIo + ?Sized>(io: &mut T, sub: &ArgMatches) -> Result<Outcome, CliError> {
     let max_slots = *sub.get_one::<u64>("max-slots").expect("clap requires it");
     let cursor = *sub.get_one::<u64>("cursor").expect("clap defaults it");
+    #[cfg(all(windows, feature = "harness"))]
+    console_test::enable_ctrl_c()?;
     install_cancel_handler();
     #[cfg(all(windows, feature = "harness"))]
     console_test::wait_for_cancel(&CANCELLED)?;
