@@ -345,16 +345,34 @@ fn undecodable_and_out_of_volume_runs_are_reported_and_leave_it_incomplete() {
     let volume = fixture.volume(fixture.bytes.clone());
     let map = fixture.map(&volume);
 
-    // A volume that ends half way: the runs past it are named.
-    let half = volume
-        .derive_allocation(&map, fixture.clusters / 2)
-        .unwrap();
-    assert!(!half.complete);
-    assert!(!half.outside.is_empty());
-    assert!(half
+    // A volume that ends one cluster before the last cluster the records
+    // claim: the run that maps it is named. Windows leaves the second half
+    // of this small volume unclaimed, so half the volume would cut nothing.
+    let full = volume.derive_allocation(&map, fixture.clusters).unwrap();
+    assert!(full.outside.is_empty(), "{:?}", full.outside);
+    let end = full
         .ranges
         .iter()
-        .all(|&(first, count)| first + count <= fixture.clusters / 2));
+        .map(|&(first, count)| first + count)
+        .max()
+        .unwrap();
+    let cut = end - 1;
+    let short = volume.derive_allocation(&map, cut).unwrap();
+    assert!(!short.complete);
+    assert!(!short.outside.is_empty());
+    assert!(short.outside.iter().all(|run| run.lcn + run.length > cut));
+    assert!(
+        short
+            .limitations
+            .iter()
+            .any(|l| l.contains(&format!("past the volume's {cut} clusters"))),
+        "{:?}",
+        short.limitations
+    );
+    assert!(short
+        .ranges
+        .iter()
+        .all(|&(first, count)| first + count <= cut));
 
     // $Bitmap's mapping pairs no longer decode.
     let record = volume.read_mapped_record(&map, BITMAP_RECORD).unwrap();
