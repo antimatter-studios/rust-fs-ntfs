@@ -776,6 +776,8 @@ typedef int (*fs_ntfs_repair_cancel_fn)(void *context);
  * fs_ntfs_repair_resume_in_place continues the repair from the journal a
  * stopped or cancelled apply left: units marked applied that read back
  * are skipped, and the open unit is finished without asking `cancel_cb`.
+ * Both functions hold the device and the journal exclusively, and a
+ * resume refuses a device whose size or volume serial is not the plan's.
  *
  * Returns 0 once every unit is applied, FS_NTFS_REPAIR_CANCELLED when
  * `cancel_cb` stopped it (the journal resumes it), -1 on error: EINVAL
