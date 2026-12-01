@@ -103,15 +103,26 @@ jobs:
         run: runner-gate pick windows-x64
 
   windows-cases:
-    name: Windows formats and chkdsk grades the cases
+    name: Windows formats and chkdsk grades the cases (shard ${{ matrix.shard }} of 3)
     needs: [writer-cases, windows-cases-gate]
     runs-on: ${{ needs.windows-cases-gate.outputs.runner }}
     # Seventeen images of up to 256 MiB, two Windows formats and seventeen read-only chkdsk
-    # passes. A bound, so a hung mount fails by name (#388).
+    # passes and read captures, about 100 s a case: more than one job's 30 minutes
+    # (run 46596417630, #1445). So three shards grade every third case each, about six,
+    # and slate-check puts their tables back together. The shard count is also the
+    # merge step's argument below; tests/scripts/slate-oracle-shards.sh holds the two
+    # to each other. The bound stays, so a hung mount fails by name (#388).
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      # The contracts below grade scratch volumes of their own, not the cases, so one
+      # shard runs them.
       - name: Windows namespace and stream manifest contracts (floor 14)
+        if: matrix.shard == 0
         shell: pwsh
         run: ./tests/scripts/slate-windows-manifest.ps1
       - uses: actions/download-artifact@v4
@@ -130,9 +141,11 @@ jobs:
           cargo install --locked --path $env:RUNNER_TEMP/rust-img-vhd --features cli --bin rust-img-vhd
       # The contracts' scratch volume goes through rust-img-vhd, so after it.
       - name: Windows cluster allocation contracts (floor 15)
+        if: matrix.shard == 0
         shell: pwsh
         run: ./tests/scripts/slate-windows-allocation.ps1
       - name: Windows security descriptor contracts (floor 17)
+        if: matrix.shard == 0
         shell: pwsh
         run: ./tests/scripts/slate-windows-acl.ps1
       - name: Build the test-opt CLI
@@ -149,12 +162,15 @@ jobs:
           -WriterCases tmp/writer-input/slate-writer/captures.tsv
           -WriterImages tmp/writer-input/slate-writer/images
           -LabSource tmp/writer-input/slate-writer/lab-source/slate-write-lab-source.img
+          -Shard ${{ matrix.shard }}
+          -Shards 3
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: slate-oracle-cases-${{ github.sha }}
+          name: slate-oracle-cases-${{ github.sha }}-${{ matrix.shard }}
           path: |
-            tmp/slate-oracle/cases.tsv
+            tmp/slate-oracle/cases.shard-*.tsv
+            tmp/slate-oracle/case-order.txt
             tmp/slate-oracle/lab-source.json
             tmp/slate-oracle/writer-captures.tsv
             tmp/slate-oracle/images/*.img
@@ -191,10 +207,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.95.0
+      # Every shard's artifact, into one directory: their images, logs and captures
+      # have distinct names; only their tables are merged.
       - uses: actions/download-artifact@v4
         with:
-          name: slate-oracle-cases-${{ github.sha }}
+          pattern: slate-oracle-cases-${{ github.sha }}-*
+          merge-multiple: true
           path: tmp/slate-oracle
+      - name: Put the Windows shards' case tables back together
+        run: bash scripts/slate-oracle-cases-merge.sh tmp/slate-oracle 3
       - name: Fetch Slate at the pinned commit and check its licences
         run: bash scripts/slate-oracle.sh fetch "$RUNNER_TEMP/slate-ntfs"
       - name: Build Slate's MIT checker

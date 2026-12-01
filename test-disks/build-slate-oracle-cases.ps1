@@ -42,6 +42,15 @@
 # job summary and never used to grade our reader; it does not fail the run)
 # or `not-written` (the writer left no copy; its own step already failed).
 #
+# With -Shards N and -Shard K (0 <= K < N) it grades only every Nth case of
+# the full ordered list, starting at K, so N Windows jobs share the work that
+# no longer fits one job's time (#1445): about 100 s of chkdsk and read
+# capture a case. Every shard computes the same order and writes it to
+# -OutDir/case-order.txt, and its rows to cases.shard-K.tsv instead of
+# cases.tsv; scripts/slate-oracle-cases-merge.sh puts them back together on
+# Linux. The Slate write lab source is graded in the shard of the capture it
+# was made from, because its check reads that capture's Windows manifest.
+#
 # Run from the repository root on an elevated Windows host with rust-img-vhd
 # on PATH; CI installs the pinned rust-img-vhd before invoking this.
 param(
@@ -51,7 +60,9 @@ param(
     [string]$WriterImages,
     [string]$LabSource,
     [string]$SlateWrites,
-    [string]$SlateWriteImages
+    [string]$SlateWriteImages,
+    [int]$Shard = 0,
+    [int]$Shards = 1
 )
 
 $ErrorActionPreference = 'Stop'
@@ -61,6 +72,7 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\capture-slate-windows-manifest.ps1"
 . "$PSScriptRoot\capture-slate-windows-allocation.ps1"
 . "$PSScriptRoot\capture-slate-windows-acl.ps1"
+. "$PSScriptRoot\slate-oracle-shards.ps1"
 
 if ([bool]$SlateWrites -ne [bool]$SlateWriteImages) {
     throw 'SlateWrites and SlateWriteImages must be supplied together'
@@ -69,6 +81,10 @@ if ($SlateWrites -and ($Cli -or $WriterCases -or $LabSource)) {
     throw 'SlateWrites grades Slate-written copies only; it formats no cases'
 }
 if (-not $SlateWrites -and -not $Cli) { throw 'Cli is required to format the cases' }
+if ($Shards -lt 1 -or $Shard -lt 0 -or $Shard -ge $Shards) {
+    throw "Shard $Shard of $Shards is not a shard: need 0 <= Shard < Shards"
+}
+if ($SlateWrites -and $Shards -ne 1) { throw 'SlateWrites grades every copy in one job; it takes no shards' }
 $cli = if ($Cli) { (Resolve-Path -LiteralPath $Cli).Path }
 $winChkdsk = (Resolve-Path "$PSScriptRoot\..\scripts\fs-windows-test-harness\win-chkdsk.ps1").Path
 $out = [System.IO.Path]::GetFullPath($OutDir)
@@ -105,6 +121,16 @@ $cases = @(
     @{ Name = 'ours-64k'; Origin = 'ours';    Cluster = 65536 }
 )
 if ($SlateWrites) { $cases = @() }
+
+# The full order of the cases every shard grades a part of: the formatted
+# volumes, the writer captures in their table's order, then the lab source.
+$labOrigin = 'cli-write-at-win-verify-chkdsk'
+$order = @($cases | ForEach-Object { $_.Name })
+if ($WriterCases) { $order += @(Import-Csv -LiteralPath $WriterCases -Delimiter "`t" | ForEach-Object { $_.case }) }
+if ($LabSource) { $order += 'slate-write-lab-source' }
+$shardOf = Get-SlateOracleShardMap -Order $order -Shards $Shards -Follow @{ 'slate-write-lab-source' = $labOrigin }
+function Test-InShard([string]$Name) { $shardOf[$Name] -eq $Shard }
+$cases = @($cases | Where-Object { Test-InShard $_.Name })
 
 foreach ($case in $cases) {
     $image = Join-Path $images "$($case.Name).img"
@@ -159,6 +185,7 @@ if ($WriterCases) {
             throw "Malformed or duplicate writer capture: $($capture.case)"
         }
         $seen[$capture.case] = $true
+        if (-not (Test-InShard $capture.case)) { continue }
         $source = Join-Path $WriterImages $capture.image
         if ((Get-Sha256 $source) -ne $capture.sha256) {
             throw "Writer capture $($capture.case) is not the SHA-256 exported by the matrix recipe"
@@ -174,8 +201,8 @@ if ($WriterCases) {
 # The copies Slate's copy-only writer left (#864). Each is checked against
 # the SHA-256 the writer recorded before Windows sees it. A writer row that
 # left no copy is still a row, so none disappears from the graded table.
-if ($LabSource) {
-    if (-not $WriterCases) { throw 'LabSource requires the original WriterCases' }
+if ($LabSource -and -not $WriterCases) { throw 'LabSource requires the original WriterCases' }
+if ($LabSource -and (Test-InShard 'slate-write-lab-source')) {
     $receipt = Get-Content -Raw -LiteralPath "$LabSource.json" | ConvertFrom-Json
     $original = Join-Path $images 'cli-write-at-win-verify-chkdsk.img'
     if ($receipt.schema -ne 1 -or $receipt.source_case -ne 'cli-write-at-win-verify-chkdsk' -or
@@ -329,7 +356,10 @@ if ($SlateWrites) {
     $summary | ForEach-Object { Write-Host $_ }
     if ($env:GITHUB_STEP_SUMMARY) { Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $summary }
 } else {
-    [System.IO.File]::WriteAllText((Join-Path $out 'cases.tsv'), (($rows -join "`n") + "`n"),
+    $table = if ($Shards -eq 1) { 'cases.tsv' } else { "cases.shard-$Shard.tsv" }
+    [System.IO.File]::WriteAllText((Join-Path $out $table), (($rows -join "`n") + "`n"),
+        (New-Object System.Text.UTF8Encoding($false)))
+    [System.IO.File]::WriteAllText((Join-Path $out 'case-order.txt'), (($order -join "`n") + "`n"),
         (New-Object System.Text.UTF8Encoding($false)))
 }
 Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
