@@ -19,10 +19,12 @@ use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+#[cfg(target_os = "linux")]
 const BIG: usize = 64 << 20;
 /// The peak a 64 MiB transfer may reach: the binary, one shared 1 MiB
 /// chunk, a compression unit and the engine's caches fit well inside it;
 /// holding the file would not.
+#[cfg(target_os = "linux")]
 const PEAK_LIMIT_KIB: i64 = 40 * 1024;
 
 fn bin() -> &'static str {
@@ -69,10 +71,12 @@ fn volume(name: &str, mib: u64) -> String {
 /// The 64 MiB pattern a chunk at a time, so this process never holds it:
 /// `ru_maxrss` carries the spawning process's high-water mark across exec,
 /// so a test holding the file would measure itself, not fs.ntfs.
+#[cfg(target_os = "linux")]
 fn big_chunks(seed: u32) -> impl Iterator<Item = Vec<u8>> {
     (0..BIG >> 20).map(move |i| pattern(1 << 20, seed.wrapping_add(i as u32 * 7)))
 }
 
+#[cfg(target_os = "linux")]
 fn big_sha(seed: u32) -> String {
     let mut hash = Sha256::new();
     for chunk in big_chunks(seed) {
