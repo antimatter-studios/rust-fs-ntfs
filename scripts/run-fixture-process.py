@@ -195,7 +195,7 @@ def last_phase(path):
         with path.open("rb") as stream:
             stream.seek(0, os.SEEK_END)
             stream.seek(max(0, stream.tell() - 8192))
-            lines = stream.read().decode("utf-8", errors="replace").splitlines()
+            lines = stream.read(8192).decode("utf-8", errors="replace").splitlines()
         return lines[-1] if lines else "lifecycle log is empty"
     except OSError as error:
         return f"lifecycle log unavailable: {error}"
