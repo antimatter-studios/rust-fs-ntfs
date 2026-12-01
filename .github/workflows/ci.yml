@@ -3103,7 +3103,7 @@ jobs:
         # non-UTF-8 xattr name (fs-linux-test-harness #274), and the harness's
         # ci-setup-linux.sh no longer installs it. The tag must match
         # LINUX_HARNESS_REF in chores.yml.
-        uses: antimatter-studios/fs-linux-test-harness/.github/actions/install-virtiofsd@v0.11.1
+        uses: antimatter-studios/fs-linux-test-harness/.github/actions/install-virtiofsd@v0.11.2
       - name: KVM, QEMU, virtiofsd and Vagrant
         if: steps.box.outputs.cache-hit != 'true'
         run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
@@ -3146,14 +3146,12 @@ jobs:
     if: needs.changes.outputs.code == 'true'
     runs-on: ${{ needs.kernel-gate.outputs.runner }}
     timeout-minutes: 45
+    # The whole job, guest included, stays within 4 GiB (#1452). The shared
+    # guest takes the harness's `low` profile, its default under GitHub
+    # Actions: 2G and 2 CPUs. Cargo builds the test program before the first
+    # test boots the guest, and two build jobs bound that phase.
     env:
-      # The shared guest's size. Harness v0.8.0 and later size it by a host
-      # resource profile, which on a GitHub-hosted runner is 2G and 2 CPUs;
-      # with that size test binaries were SIGKILLed in the guest in
-      # rust-fs-xfs and rust-fs-bcachefs (fs-linux-test-harness #290). 4G and
-      # 4 CPUs is the size those suites and rust-fs-btrfs's run on.
-      FLTH_SHARED_MEMORY: 4G
-      FLTH_SHARED_CPUS: "4"
+      CARGO_BUILD_JOBS: 2
     steps:
       - uses: actions/checkout@v4
       - name: C toolchain for the gated runner
@@ -3171,7 +3169,7 @@ jobs:
         # non-UTF-8 xattr name (fs-linux-test-harness #274), and the harness's
         # ci-setup-linux.sh no longer installs it. The tag must match
         # LINUX_HARNESS_REF in chores.yml.
-        uses: antimatter-studios/fs-linux-test-harness/.github/actions/install-virtiofsd@v0.11.1
+        uses: antimatter-studios/fs-linux-test-harness/.github/actions/install-virtiofsd@v0.11.2
       - name: KVM, QEMU, virtiofsd and Vagrant
         id: vm-host
         run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh

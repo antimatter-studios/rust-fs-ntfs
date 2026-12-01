@@ -87,7 +87,9 @@ vars:
   # guest run gets a private disk-backed temporary directory.
   # v0.11.1: ci-setup-linux.sh leaves an already read-write /dev/kvm alone,
   # so a runner with no udev daemon passes setup.
-  LINUX_HARNESS_REF: v0.11.1
+  # v0.11.2: a run profile's preparation waits for QEMU to exit after a
+  # graceful halt, so a slow exit on a loaded host is not a failed boot.
+  LINUX_HARNESS_REF: v0.11.2
 
   # The in-house VHD writer (rust-img-vhd) the Windows jobs build to wrap
   # a raw image for Windows. Not a cargo dependency, so this is the only
@@ -589,9 +591,10 @@ tasks:
     # A harness session: this run detaches when cargo ends, however it ends,
     # while the shared guest stays up for the next consumer. The
     # floor fails a run that built no kernel test, which `cargo test` would
-    # report as a green `0 passed`.
+    # report as a green `0 passed`. One test at a time: each holds a volume
+    # while it builds and compares it, and the mounts take turns anyway.
     cmds:
-      - bash ../rust-fs-core/scripts/tier.sh --refuse-skips kernel -- ../fs-linux-test-harness/scripts/vm.sh session cargo test --profile test-opt --locked --features cli,harness,kernel --test kernel_ntfs3
+      - bash ../rust-fs-core/scripts/tier.sh --refuse-skips kernel -- ../fs-linux-test-harness/scripts/vm.sh session cargo test --profile test-opt --locked --features cli,harness,kernel --test kernel_ntfs3 -- --test-threads=1
       - bash ../rust-fs-core/scripts/test-floor.sh kernel 6
 
   test:
