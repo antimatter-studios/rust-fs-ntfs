@@ -84,6 +84,25 @@ fn mirror_differs(io: &mut CutMem, records: &[u64]) -> Vec<u64> {
 
 #[test]
 fn a_replay_cut_after_a_mirrored_record_still_mirrors_it_when_run_again() {
+    let judged = sweep(None);
+    assert!(
+        judged > 0,
+        "no capture changes a mirrored record: nothing was judged"
+    );
+}
+
+/// Record 3, `$Volume`, alone: the record whose mirror a stale dirty bit or
+/// version would be restored from. `windows-interrupted-freed` changes it;
+/// `windows-interrupted-fresh-log` and `-1` name it in a log that leaves its
+/// primary as it is, which is the state a replay stopped after writing it
+/// leaves for the next run.
+#[test]
+fn record_3_matches_its_mirror_after_a_replay_is_cut_and_run_again() {
+    let judged = sweep(Some(3));
+    assert!(judged >= 3, "only {judged} captures name record 3");
+}
+
+fn sweep(only: Option<u64>) -> usize {
     let mut judged = 0usize;
     let mut bad = Vec::new();
     for entry in std::fs::read_dir("test-disks").unwrap() {
@@ -123,7 +142,10 @@ fn a_replay_cut_after_a_mirrored_record_still_mirrors_it_when_run_again() {
             .mft_records
             .iter()
             .map(|&(n, _)| n)
-            .filter(|&n| n < bound)
+            .chain(plan.mirror_records.iter().copied())
+            .filter(|&n| n < bound && only.is_none_or(|o| o == n))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
             .collect();
         if mirrored.is_empty() {
             continue;
@@ -155,10 +177,7 @@ fn a_replay_cut_after_a_mirrored_record_still_mirrors_it_when_run_again() {
             }
         }
     }
-    eprintln!("captures whose log changes a mirrored record: {judged}");
-    assert!(
-        judged > 0,
-        "no capture changes a mirrored record: nothing was judged"
-    );
+    eprintln!("captures whose log names a mirrored record: {judged}");
     assert!(bad.is_empty(), "{}", bad.join("\n"));
+    judged
 }
