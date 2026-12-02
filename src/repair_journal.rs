@@ -697,6 +697,24 @@ pub fn apply_in_place<D: BlockIo + ?Sized, J: BlockIo + ?Sized>(
     apply_in_place_observed(plan, plan_sha256, device, journal, &mut Unwatched)
 }
 
+/// Refuse to apply or resume `plan` on a device Windows is hibernated on, as
+/// it is or as the plan leaves it, or where that cannot be told of the second.
+/// Windows may have been started and hibernated since the plan was made, or
+/// since an apply of it stopped. Writes nothing.
+pub fn refuse_hibernated<D: BlockIo + ?Sized>(
+    plan: &SavedPlan,
+    device: &mut D,
+) -> Result<(), InPlaceError> {
+    let writes: Vec<(u64, &[u8])> = plan
+        .units
+        .iter()
+        .flat_map(|unit| &unit.writes)
+        .map(|w| (w.offset, w.after.as_slice()))
+        .collect();
+    crate::fsck::refuse_hibernated_after_io(device, &writes, "in-place repair")
+        .map_err(|e| InPlaceError::Io(e.to_string()))
+}
+
 /// [`apply_in_place`], telling `observer` the progress before the first
 /// unit and after each unit is marked applied, and asking it before each
 /// unit begins whether to stop (#956). A stop returns
@@ -710,6 +728,7 @@ pub fn apply_in_place_observed<D: BlockIo + ?Sized, J: BlockIo + ?Sized>(
     journal: &mut J,
     observer: &mut dyn ApplyObserver,
 ) -> Result<CheckReport, InPlaceError> {
+    refuse_hibernated(plan, device)?;
     let binding = JournalBinding {
         plan_sha256,
         source_size: plan.source_size,
@@ -792,6 +811,7 @@ pub fn resume_in_place_observed<D: BlockIo + ?Sized, J: BlockIo + ?Sized>(
     journal: &mut J,
     observer: &mut dyn ApplyObserver,
 ) -> Result<CheckReport, InPlaceError> {
+    refuse_hibernated(plan, device)?;
     let binding = JournalBinding {
         plan_sha256,
         source_size: plan.source_size,
