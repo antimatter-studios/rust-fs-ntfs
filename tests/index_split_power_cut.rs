@@ -774,3 +774,97 @@ fn rmdir_reads_every_allocated_block() {
         "no cut left a block with names behind, so the case was not reached"
     );
 }
+
+// ---- salvage keeps listing what the tree no longer reaches ----------------
+
+/// The first cut state in which a block is left allocated and replaced (the router
+/// is written, the free is not): the volume, the directory, the committed names.
+fn a_state_with_a_replaced_block() -> (CutMem, u64, Vec<String>) {
+    let (mut base, dir) = fresh_with_dir();
+    let mut committed: Vec<String> = Vec::new();
+    for i in 0..CREATES.min(24) {
+        let n = name(i);
+        let mut whole = base.clone();
+        whole.writes = 0;
+        write::create_file_io(&mut whole, "/d", &n).expect("create");
+        let total = whole.writes;
+        for cut in (1..=total).rev() {
+            let mut crashed = base.clone();
+            crashed.writes = 0;
+            crashed.cut_from = cut;
+            let _ = write::create_file_io(&mut crashed, "/d", &n);
+            crashed.cut_from = usize::MAX;
+            crashed.writes = 0;
+            let tree = fs_ntfs::read::read_dir_entries(&mut crashed, dir).expect("tree listing");
+            let every = fs_ntfs::read::read_dir_entries_every_block(&mut crashed, dir)
+                .expect("every block");
+            if every.len() > tree.len() {
+                return (crashed, dir, committed);
+            }
+        }
+        base = whole;
+        base.writes = 0;
+        committed.push(n);
+    }
+    panic!("no cut left a replaced block behind");
+}
+
+/// A name removed after the cut is still in the replaced block: the tree's listing
+/// has lost it, salvage's has it, once.
+#[test]
+fn salvage_lists_a_removed_name_the_tree_no_longer_has() {
+    let (mut io, dir, committed) = a_state_with_a_replaced_block();
+    let gone = committed.last().expect("a committed name").clone();
+    write::unlink_io(&mut io, &format!("/d/{gone}")).expect("remove it");
+    let tree: Vec<String> = fs_ntfs::read::read_dir_entries(&mut io, dir)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert!(
+        !tree.contains(&gone),
+        "the tree's listing has the removed name"
+    );
+    let salvage: Vec<String> = fs_ntfs::read::read_dir_entries_for_salvage(&mut io, dir)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(
+        salvage.iter().filter(|n| **n == gone).count(),
+        1,
+        "salvage lists the removed name once: {salvage:?}"
+    );
+    assert!(
+        duplicates(&salvage).is_empty(),
+        "{:?}",
+        duplicates(&salvage)
+    );
+    for kept in committed.iter().filter(|n| **n != gone) {
+        assert!(salvage.contains(kept), "salvage lost {}", &kept[..5]);
+    }
+}
+
+/// Once the record the removed name pointed at is reused, the name in the dead
+/// block is another file's past: it is not listed.
+#[test]
+fn salvage_drops_a_dead_name_whose_record_has_been_reused() {
+    let (mut io, dir, committed) = a_state_with_a_replaced_block();
+    let gone = committed.last().expect("a committed name").clone();
+    write::unlink_io(&mut io, &format!("/d/{gone}")).expect("remove it");
+    // Reuse every free record with new files elsewhere, so that the freed slot is taken.
+    write::mkdir_io(&mut io, "/", "other").expect("mkdir");
+    for k in 0..6 {
+        write::create_file_io(&mut io, "/other", &format!("n{k}")).expect("create");
+    }
+    let salvage: Vec<String> = fs_ntfs::read::read_dir_entries_for_salvage(&mut io, dir)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert!(
+        !salvage.contains(&gone),
+        "a name whose record now belongs to another file is listed: {}",
+        &gone[..5]
+    );
+}
