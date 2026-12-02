@@ -3040,12 +3040,38 @@ impl IndexBlockAllocator {
                     .taken
                     .last()
                     .map_or(self.ia.params.mft_lcn, |&(lcn, n)| lcn + n);
-                let lcn = crate::bitmap::find_free_run_io(io, &self.volume_bitmap, need, hint)?
-                    .ok_or_else(|| {
-                        Error::no_space(format!(
-                            "index capacity: no {need}-cluster run for a new INDX block"
-                        ))
-                    })?;
+                // A dry run takes nothing from the volume's bitmap, so what it found for
+                // the blocks before this one is still free to the search: skip it, or the
+                // one free run is counted for every block and a split that cannot be
+                // made passes its preflight.
+                let no_run = || {
+                    Error::no_space(format!(
+                        "index capacity: no {need}-cluster run for a new INDX block"
+                    ))
+                };
+                let mut search_from = hint;
+                let mut lcn = None;
+                for _ in 0..=self.taken.len() {
+                    let found = crate::bitmap::find_free_run_io(
+                        io,
+                        &self.volume_bitmap,
+                        need,
+                        search_from,
+                    )?
+                    .ok_or_else(no_run)?;
+                    match self
+                        .taken
+                        .iter()
+                        .find(|&&(at, n)| found < at + n && at < found + need)
+                    {
+                        None => {
+                            lcn = Some(found);
+                            break;
+                        }
+                        Some(&(at, n)) => search_from = at + n,
+                    }
+                }
+                let lcn = lcn.ok_or_else(no_run)?;
                 if !self.dry_run {
                     crate::bitmap::allocate_io(io, &self.volume_bitmap, lcn, need)?;
                 }
@@ -3356,14 +3382,19 @@ fn plan_index_split_io<T: BlockIo + ?Sized>(
     }
 }
 
-/// Write a planned split so that a power cut at any point leaves every name
-/// listed once. Both halves of a split block go to NEW blocks, so the old block
-/// is never half-rewritten: the new blocks first, then the records that
-/// allocate them, then the one block (or the root) that routes to them, and
-/// last the records that free the blocks the split replaced. Each step is
-/// flushed before the next. Until the routing lands the old tree is whole; once
-/// it has, the new one is. A cut before the last step leaks the replaced blocks
-/// as allocated until fsck, and loses and duplicates nothing.
+/// Write a planned split in an order in which a power cut between writes (each write
+/// whole, each flush honoured) leaves every name listed once. Both halves of a split
+/// block go to NEW blocks, so the old block is never half-rewritten: the new blocks
+/// first, then the records that allocate them, then the one block (or the root)
+/// that routes to them, and last the records that free the blocks the split
+/// replaced. Each step is flushed before the next. Until the routing lands the old
+/// tree is whole; once it has, the new one is. A cut before the last step leaks the
+/// replaced blocks as allocated until fsck, and loses and duplicates nothing.
+///
+/// What this does NOT cover: a write torn inside a block (a parent or leaf half
+/// written, which the update-sequence check refuses to read, so a parent block
+/// torn by the cut can still hide the names below it), and a device that
+/// reorders writes across a flush it said was complete.
 ///
 /// A failure puts the grown block and the records back and, once they are
 /// back, frees the clusters the split took. The replaced blocks were never
