@@ -1,0 +1,545 @@
+//! A volume whose `$LogFile` replay was cut, and that `fsck` or a mount which
+//! replays the log then opens: the replay is planned first, and Windows'
+//! hibernation is looked for on the volume as it is and as the replay leaves
+//! it, before anything is written (#137).
+//!
+//! A root folder block the cut lost used to stop both: `hiberfil.sys` could
+//! not be looked up, though the log held the block.
+//!
+//! Some images are Windows' own capture with one thing added that no capture
+//! holds: `hiberfil.sys`, in a root folder block or in a log record added at
+//! the log's end. Nothing here was run on Windows.
+
+use fs_ntfs::block_io::BlockIo;
+use fs_ntfs::fsck;
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::process::{Command, Stdio};
+
+const BLOCK: usize = 4096;
+
+/// A disk in memory that lists its writes.
+#[derive(Clone, Default)]
+struct Disk {
+    blocks: BTreeMap<u64, Vec<u8>>,
+    size: u64,
+    writes: Vec<(u64, Vec<u8>)>,
+    /// How many writes had been made at each sync.
+    syncs: Vec<usize>,
+}
+
+impl Disk {
+    fn unpack(name: &str) -> Self {
+        let mut gzip = Command::new("gzip")
+            .args(["-dc", &format!("test-disks/{name}.img.gz")])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("run gzip");
+        let mut image = gzip.stdout.take().expect("gzip's output");
+        let mut disk = Disk::default();
+        loop {
+            let mut block = vec![0u8; BLOCK];
+            let mut have = 0;
+            while have < BLOCK {
+                match image.read(&mut block[have..]).expect("read image") {
+                    0 => break,
+                    n => have += n,
+                }
+            }
+            if have == 0 {
+                break;
+            }
+            if block.iter().any(|&b| b != 0) {
+                disk.blocks.insert(disk.size, block);
+            }
+            disk.size += have as u64;
+        }
+        assert!(gzip.wait().expect("gzip").success(), "decompress {name}");
+        disk
+    }
+    fn put(&mut self, offset: u64, buf: &[u8]) {
+        for (i, &byte) in buf.iter().enumerate() {
+            let at = offset + i as u64;
+            let within = (at % BLOCK as u64) as usize;
+            self.blocks
+                .entry(at - within as u64)
+                .or_insert_with(|| vec![0; BLOCK])[within] = byte;
+        }
+    }
+}
+
+impl BlockIo for Disk {
+    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
+        for (i, byte) in buf.iter_mut().enumerate() {
+            let at = offset + i as u64;
+            let within = (at % BLOCK as u64) as usize;
+            *byte = self
+                .blocks
+                .get(&(at - within as u64))
+                .map_or(0, |b| b[within]);
+        }
+        Ok(())
+    }
+    fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), String> {
+        self.put(offset, buf);
+        self.writes.push((offset, buf.to_vec()));
+        Ok(())
+    }
+    fn size(&self) -> u64 {
+        self.size
+    }
+    fn sync(&mut self) -> Result<(), String> {
+        self.syncs.push(self.writes.len());
+        Ok(())
+    }
+}
+
+fn u64_at(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+}
+
+fn u16_at(b: &[u8], at: usize) -> usize {
+    usize::from(u16::from_le_bytes([b[at], b[at + 1]]))
+}
+
+/// Every state a power cut can leave: each write landed or not, in any order
+/// within what one flush covers, and everything before that flush landed.
+/// Not every subset: each prefix, each write alone, and all but each one.
+fn cuts(disk: &Disk) -> Vec<Vec<usize>> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    for &to in disk.syncs.iter().chain([&disk.writes.len()]) {
+        let base: Vec<usize> = (0..from).collect();
+        let group: Vec<usize> = (from..to).collect();
+        for &one in &group {
+            let keep = |f: &dyn Fn(usize) -> bool| -> Vec<usize> {
+                base.iter()
+                    .copied()
+                    .chain(group.iter().copied().filter(|&i| f(i)))
+                    .collect()
+            };
+            out.push(keep(&|i| i <= one));
+            out.push(keep(&|i| i == one));
+            out.push(keep(&|i| i != one));
+            out.push(keep(&|i| i >= one));
+        }
+        from = to;
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Where the log starts and ends, from a finished replay's writes.
+fn log_range(whole: &Disk) -> (u64, u64) {
+    let (at, page) = whole
+        .writes
+        .iter()
+        .find(|(_, b)| b.starts_with(b"RSTR"))
+        .expect("the replay wrote a restart page");
+    let area = u16::from_le_bytes([page[0x18], page[0x19]]) as usize;
+    let log = at - at % (2 * BLOCK as u64);
+    (log, log + u64_at(page, area + 0x18))
+}
+
+/// A block without its update sequence numbers: a retry that writes a record
+/// again counts one more. The bytes they stand in for are still compared.
+fn without_sequence_numbers(block: &[u8]) -> Vec<u8> {
+    let mut out = block.to_vec();
+    for at in (0..BLOCK).step_by(512) {
+        let magic = &block[at..at + 4];
+        if magic != b"FILE" && magic != b"INDX" {
+            continue;
+        }
+        let array = u16::from_le_bytes([block[at + 4], block[at + 5]]) as usize;
+        let sectors = u16::from_le_bytes([block[at + 6], block[at + 7]]) as usize - 1;
+        out[at + array..at + array + 2].fill(0);
+        for end in (1..=sectors).map(|n| at + n * 512) {
+            if end <= BLOCK {
+                out[end - 2..end].fill(0);
+            }
+        }
+    }
+    out
+}
+
+/// The blocks that differ outside the log.
+fn differ_outside(a: &Disk, b: &Disk, log: (u64, u64)) -> Vec<u64> {
+    let zero = vec![0u8; BLOCK];
+    let mut all: Vec<u64> = a.blocks.keys().chain(b.blocks.keys()).copied().collect();
+    all.sort_unstable();
+    all.dedup();
+    all.retain(|at| {
+        !(log.0..log.1).contains(at)
+            && without_sequence_numbers(a.blocks.get(at).unwrap_or(&zero))
+                != without_sequence_numbers(b.blocks.get(at).unwrap_or(&zero))
+    });
+    all
+}
+
+/// The root folder block the capture's replay makes, which holds `d030` to
+/// `d063` and `System Volume Information`: `hiberfil.sys` sorts into it.
+const LOST: u64 = 0x8c_0000;
+/// The log, and the tail copy that holds its last record.
+const LOG: u64 = 0x284_e000;
+const LAST_PAGE: u64 = LOG + 0x1_3000;
+/// Windows' record adding `d063` to that block.
+const ADDS_D063: u64 = LOG + 0x7_a000;
+const ADDS_D063_AT: usize = 0xb68;
+
+impl Disk {
+    fn read(&mut self, at: u64, len: usize) -> Vec<u8> {
+        let mut out = vec![0; len];
+        self.read_exact_at(at, &mut out).unwrap();
+        out
+    }
+    /// A block or record of the disk with its update sequence undone.
+    fn fixed(&mut self, at: u64, len: usize) -> Vec<u8> {
+        let mut b = self.read(at, len);
+        let array = u16_at(&b, 4);
+        for n in 1..u16_at(&b, 6) {
+            let bytes = [b[array + 2 * n], b[array + 2 * n + 1]];
+            b[n * 512 - 2..n * 512].copy_from_slice(&bytes);
+        }
+        b
+    }
+    /// Writes it back, as [`Disk::put`] does, with its update sequence done.
+    fn put_fixed(&mut self, at: u64, mut b: Vec<u8>) {
+        let array = u16_at(&b, 4);
+        for n in 1..u16_at(&b, 6) {
+            let (number, bytes) = ([b[array], b[array + 1]], [b[n * 512 - 2], b[n * 512 - 1]]);
+            b[array + 2 * n..array + 2 * n + 2].copy_from_slice(&bytes);
+            b[n * 512 - 2..n * 512].copy_from_slice(&number);
+        }
+        self.put(at, &b);
+    }
+}
+
+/// The capture, and what its whole replay wrote.
+struct Capture {
+    before: Disk,
+    whole: Disk,
+    log: (u64, u64),
+}
+
+impl Capture {
+    fn new() -> Self {
+        let before = Disk::unpack("windows-interrupted-1");
+        let mut whole = before.clone();
+        fsck::replay_logfile_io(&mut whole).expect("replay");
+        let log = log_range(&whole);
+        assert_eq!(log.0, LOG);
+        Capture { before, whole, log }
+    }
+    /// The metadata the replay writes, all of it landed but for the root
+    /// folder block, when `lost`. The log still holds its work.
+    fn metadata_landed(&self, lost: bool) -> Disk {
+        let mut disk = self.before.clone();
+        for (at, bytes) in &self.whole.writes[..self.whole.syncs[0]] {
+            if !(lost && *at == LOST) {
+                disk.put(*at, bytes);
+            }
+        }
+        disk
+    }
+}
+
+/// A file of the capture, to be found as `hiberfil.sys`: its MFT reference
+/// and where its data starts on disk.
+struct Target {
+    reference: u64,
+    data: Option<u64>,
+}
+
+/// The file of that name, from the replayed volume's MFT records.
+fn target(whole: &Disk, name: &str) -> Target {
+    let utf16: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut disk = whole.clone();
+    for (at, bytes) in whole.writes.iter().filter(|(_, b)| b.starts_with(b"FILE")) {
+        if !bytes.windows(utf16.len()).any(|w| w == utf16) {
+            continue;
+        }
+        let record = disk.fixed(*at, 1024);
+        if u16_at(&record, 0x16) != 1 {
+            continue; // a folder that holds the name, or a record not in use
+        }
+        let number = u32::from_le_bytes(record[0x2c..0x30].try_into().unwrap());
+        let reference = u64::from(number) | (u16_at(&record, 0x10) as u64) << 48;
+        let mut attr = u16_at(&record, 0x14);
+        while record[attr] != 0x80 {
+            attr += u16_at(&record, attr + 4);
+        }
+        let data = (record[attr + 8] != 0).then(|| {
+            let run = attr + u16_at(&record, attr + 0x20);
+            let (len, off) = (record[run] as usize & 15, record[run] as usize >> 4);
+            let lcn = (0..off).fold(0u64, |v, i| {
+                v | u64::from(record[run + 1 + len + i]) << (8 * i)
+            });
+            lcn * BLOCK as u64
+        });
+        return Target { reference, data };
+    }
+    panic!("no MFT record of the replay holds {name}");
+}
+
+/// An index entry naming `target` `hiberfil.sys`.
+fn entry(target: &Target, like: &[u8]) -> Vec<u8> {
+    let mut e = vec![0u8; 0x70];
+    e[..0x10 + 0x42].copy_from_slice(&like[..0x10 + 0x42]);
+    e[..8].copy_from_slice(&target.reference.to_le_bytes());
+    e[8..10].copy_from_slice(&0x70u16.to_le_bytes());
+    e[10..12].copy_from_slice(&0x5au16.to_le_bytes());
+    e[0x10 + 0x40] = 12;
+    for (i, unit) in "hiberfil.sys".encode_utf16().enumerate() {
+        e[0x52 + 2 * i..0x54 + 2 * i].copy_from_slice(&unit.to_le_bytes());
+    }
+    e
+}
+
+/// The offset in the replayed root folder block of the entry after `d063`.
+fn after_d063(block: &[u8]) -> usize {
+    let d063: Vec<u8> = "d063".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut at = 0x18 + u16_at(block, 0x18);
+    loop {
+        let len = u16_at(block, at + 8);
+        assert_eq!(block[at + 12] & 2, 0, "d063 is in the block");
+        if block[at + 0x52..at + 0x52 + 8] == d063 && block[at + 0x50] == 4 {
+            return at + len;
+        }
+        at += len;
+    }
+}
+
+/// `hiberfil.sys` in the root folder block that is on `disk`, as a replay of
+/// the log does not leave it: the block's LSN is older than the log's.
+fn add_on_disk(disk: &mut Disk, target: &Target) {
+    let mut block = disk.fixed(LOST, BLOCK);
+    let at = after_d063(&block);
+    let e = entry(target, &block[at - u16_at(&block, 0x18 + 0x18).max(0x60)..]);
+    let used = 0x18 + u32::from_le_bytes(block[0x1c..0x20].try_into().unwrap()) as usize;
+    block.copy_within(at..used, at + e.len());
+    block[at..at + e.len()].copy_from_slice(&e);
+    block[0x1c..0x20].copy_from_slice(&((used + e.len() - 0x18) as u32).to_le_bytes());
+    block[8..16].fill(0);
+    disk.put_fixed(LOST, block);
+}
+
+/// `hiberfil.sys` added by two records at the log's end: one like Windows'
+/// for `d063`, and one that ends its transaction.
+fn add_in_log(disk: &mut Disk, whole: &Disk, target: &Target) {
+    let mut replayed = whole.clone();
+    let block = replayed.fixed(LOST, BLOCK);
+    let at = after_d063(&block);
+    let like = disk.fixed(ADDS_D063, BLOCK)[ADDS_D063_AT..].to_vec();
+    assert_eq!(u16_at(&like, 0x30), 0x0e, "AddIndexEntryAllocation");
+    let mut page = disk.fixed(LAST_PAGE, BLOCK);
+    let last = u64_at(&page, 0x20);
+    let last_at = u16_at(&page, 0x18) - 0x58;
+    assert_eq!(u64_at(&page, last_at), last, "the log's last record");
+    let forget = page[last_at..last_at + 0x58].to_vec();
+    let lsn_at = |at: usize| last + (at - last_at) as u64 / 8;
+
+    let (add_at, forget_at) = (last_at + 0x58, last_at + 0x58 + 0x30 + 0x98);
+    let mut add = like[..0x58].to_vec();
+    add.extend(entry(target, &like[0x58..]));
+    add[..8].copy_from_slice(&lsn_at(add_at).to_le_bytes());
+    add[8..0x18].fill(0);
+    add[0x18..0x1c].copy_from_slice(&0x98u32.to_le_bytes());
+    add[0x24..0x28].copy_from_slice(&forget[0x24..0x28]);
+    add[0x32..0x34].fill(0); // nothing to undo
+    add[0x36..0x38].copy_from_slice(&0x70u16.to_le_bytes());
+    add[0x38..0x3a].copy_from_slice(&0x98u16.to_le_bytes());
+    add[0x42..0x44].copy_from_slice(&(at as u16).to_le_bytes());
+    let mut end = forget;
+    end[..8].copy_from_slice(&lsn_at(forget_at).to_le_bytes());
+    end[8..16].copy_from_slice(&lsn_at(add_at).to_le_bytes());
+    page[add_at..add_at + add.len()].copy_from_slice(&add);
+    page[forget_at..forget_at + end.len()].copy_from_slice(&end);
+    for field in [0x08, 0x20] {
+        page[field..field + 8].copy_from_slice(&lsn_at(forget_at).to_le_bytes());
+    }
+    page[0x18..0x1a].copy_from_slice(&((forget_at + 0x58) as u16).to_le_bytes());
+    disk.put_fixed(LAST_PAGE, page);
+}
+
+/// The two that replay a log they are asked to open.
+type Open = fn(&mut Disk) -> Result<(), String>;
+const OPENS: [(&str, Open); 2] = [
+    ("fsck", |d| {
+        fsck::fsck_io(d, None)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }),
+    ("the mount that replays", |d| {
+        fsck::prepare_rw_mount_replaying_io(d)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }),
+];
+
+/// Both refuse, saying `why`, and leave the volume byte for byte.
+fn refused(case: &str, disk: &Disk, why: &[&str]) {
+    for (how, open) in OPENS {
+        let mut tried = disk.clone();
+        let Err(e) = open(&mut tried) else {
+            panic!("{case}: {how} wrote to the volume");
+        };
+        for part in why {
+            assert!(e.contains(part), "{case}: {how}: {part:?} is not in: {e}");
+        }
+        assert!(tried.writes.is_empty(), "{case}: {how} refused and wrote");
+        assert!(tried.blocks == disk.blocks, "{case}: {how} changed a byte");
+    }
+}
+
+/// Both open it and leave the volume the whole replay left.
+fn replayed(case: &str, capture: &Capture, disk: &Disk) {
+    for (how, open) in OPENS {
+        let mut tried = disk.clone();
+        open(&mut tried).unwrap_or_else(|e| panic!("{case}: {how}: {e}"));
+        let differ = differ_outside(&tried, &capture.whole, capture.log);
+        assert!(differ.is_empty(), "{case}: {how}: blocks {differ:x?}");
+    }
+}
+
+fn sees_hibernation(disk: &Disk) -> Option<bool> {
+    fsck::hibernation_io(&mut disk.clone())
+        .ok()
+        .map(|w| w.is_some())
+}
+
+#[test]
+fn a_cut_that_lost_a_root_folder_block_is_replayed() {
+    let capture = Capture::new();
+    let mut unreadable = 0;
+    for kept in cuts(&capture.whole) {
+        if kept.len() >= capture.whole.syncs[0] || kept.last() < Some(&6) {
+            continue;
+        }
+        let mut cut = capture.before.clone();
+        for &i in &kept {
+            cut.put(capture.whole.writes[i].0, &capture.whole.writes[i].1);
+        }
+        if sees_hibernation(&cut).is_none() {
+            unreadable += 1;
+            replayed(&format!("cut {unreadable}"), &capture, &cut);
+        }
+    }
+    assert_eq!(unreadable, 6, "cuts that leave the root folder unreadable");
+}
+
+/// The headers that mean hibernated, as `hibernated_volume.rs` has them: the
+/// file to find as `hiberfil.sys`, and what its data begins with.
+const HIBERNATED: [(&str, &str, &[u8]); 3] = [
+    ("hibr", "f0000064.bin", b"hibr"),
+    ("HIBR", "f0000064.bin", b"HIBR"),
+    ("too short", "f0000131.bin", b""),
+];
+
+fn with_header(disk: &mut Disk, target: &Target, header: &[u8]) {
+    if !header.is_empty() {
+        disk.put(target.data.expect("data in clusters"), header);
+    }
+}
+
+#[test]
+fn hibernation_only_the_replay_shows_is_refused() {
+    let capture = Capture::new();
+    for (what, file, header) in HIBERNATED {
+        let target = target(&capture.whole, file);
+        for lost in [None, Some(true), Some(false)] {
+            let mut disk = match lost {
+                None => capture.before.clone(),
+                Some(lost) => capture.metadata_landed(lost),
+            };
+            with_header(&mut disk, &target, header);
+            add_in_log(&mut disk, &capture.whole, &target);
+            let expect = if lost == Some(true) {
+                None
+            } else {
+                Some(false)
+            };
+            assert_eq!(sees_hibernation(&disk), expect, "{what}: on disk");
+            let mut after = disk.clone();
+            fsck::replay_logfile_io(&mut after).expect("the log can be replayed");
+            assert_eq!(sees_hibernation(&after), Some(true), "{what}: replayed");
+            refused(&format!("{what}, {lost:?}"), &disk, &["hibernated on this"]);
+        }
+    }
+}
+
+#[test]
+fn a_hiberfil_only_the_replay_shows_that_is_not_hibernated_is_replayed() {
+    let capture = Capture::new();
+    let target = target(&capture.whole, "f0000064.bin");
+    for lost in [true, false] {
+        let mut disk = capture.metadata_landed(lost);
+        with_header(&mut disk, &target, &[0; 4]);
+        add_in_log(&mut disk, &capture.whole, &target);
+        for (how, open) in OPENS {
+            open(&mut disk.clone()).unwrap_or_else(|e| panic!("lost {lost}: {how}: {e}"));
+        }
+    }
+}
+
+#[test]
+fn hibernation_only_the_disk_shows_is_refused() {
+    let capture = Capture::new();
+    for (what, file, header) in HIBERNATED {
+        let target = target(&capture.whole, file);
+        let mut disk = capture.metadata_landed(false);
+        with_header(&mut disk, &target, header);
+        add_on_disk(&mut disk, &target);
+        assert_eq!(sees_hibernation(&disk), Some(true), "{what}: on disk");
+        let mut after = disk.clone();
+        fsck::replay_logfile_io(&mut after).expect("the log can be replayed");
+        assert_eq!(sees_hibernation(&after), Some(false), "{what}: replayed");
+        refused(what, &disk, &["hibernated on this"]);
+    }
+}
+
+#[test]
+fn an_unreadable_root_folder_with_a_log_that_cannot_be_replayed_is_refused() {
+    let capture = Capture::new();
+    let mut disk = capture.metadata_landed(true);
+    disk.put(ADDS_D063 + 0x800, &[0xA5; 64]);
+    disk.put(ADDS_D063 + 0x9fe, &[0xA5; 2]);
+    refused(
+        "a torn log page",
+        &disk,
+        &["may be hibernated", "replayed in full"],
+    );
+}
+
+#[test]
+fn an_unreadable_root_folder_with_a_clean_log_is_refused() {
+    let capture = Capture::new();
+    let mut disk = capture.whole.clone();
+    disk.put(LOST, &[0; BLOCK]);
+    disk.writes.clear();
+    refused("a clean log", &disk, &["may be hibernated"]);
+}
+
+/// `$UpCase`, which the replay does not write, is lost: the look-up fails on
+/// the disk and on the planned replay.
+#[test]
+fn a_planned_replay_whose_root_folder_cannot_be_read_is_refused() {
+    let capture = Capture::new();
+    let mut disk = capture.metadata_landed(true);
+    let boot = disk.read(0, 512);
+    let mft = u64_at(&boot, 0x30) * BLOCK as u64;
+    disk.put(mft + 10 * 1024, &[0; 1024]);
+    refused("$UpCase", &disk, &["may be hibernated"]);
+}
+
+/// A mount that does not replay refuses a log that holds work, as it did.
+#[test]
+fn a_mount_that_does_not_replay_still_refuses() {
+    let capture = Capture::new();
+    for lost in [true, false] {
+        let disk = capture.metadata_landed(lost);
+        let mut tried = disk.clone();
+        fsck::prepare_rw_mount_io(&mut tried).expect_err("a log holding work");
+        assert!(tried.writes.is_empty() && tried.blocks == disk.blocks);
+    }
+}
