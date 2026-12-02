@@ -96,6 +96,12 @@ use fs_ntfs::repair_plan::{
 };
 use sha2::{Digest, Sha256};
 
+/// What `-y` cannot check, said before it replays a log. A notice: it asks
+/// nothing and changes neither the report nor the exit status.
+const OTHER_DRIVE: &str = "note: Windows may be hibernated on another drive and still hold this \
+     one's state, which this check cannot see. If Windows was not restarted or fully shut down \
+     (shutdown /s /t 0), do that first";
+
 /// fsck(8): no errors.
 pub const CLEAN: u8 = 0;
 /// fsck(8): filesystem errors corrected.
@@ -155,6 +161,12 @@ fn command() -> Cmd {
              Nothing is written unless -y (or -p) is given. Then a $LogFile that holds \
              work is replayed; a log that cannot be replayed in full is left as it is, \
              with nothing written.\n\n\
+             Windows' hibernation and Fast Startup keep the state of every drive in \
+             hiberfil.sys on the drive Windows starts from. A TARGET that holds a \
+             hiberfil.sys in use is refused, but Windows hibernated on another drive \
+             cannot be seen from TARGET. Before -y on a drive Windows uses, restart \
+             Windows, or shut it down with `shutdown /s /t 0`. -y says so on stderr \
+             before it replays a log, and asks nothing.\n\n\
              --apply PLAN --to TARGET copy-repairs the volume into a new TARGET: the \
              volume is opened read-only and checked against PLAN, and only then is \
              the volume copied beside TARGET, moved to TARGET once complete and PLAN \
@@ -199,7 +211,7 @@ fn command() -> Cmd {
             Arg::new("yes")
                 .short('y')
                 .long("yes")
-                .help("Repair what can be repaired: replay $LogFile")
+                .help("Repair what can be repaired: replay $LogFile. Not while Windows is hibernated or shut down with Fast Startup, on this drive or another")
                 .action(ArgAction::SetTrue)
                 .conflicts_with("no"),
         )
@@ -391,6 +403,7 @@ fn run(matches: &ArgMatches) -> Result<Outcome, CliError> {
     let mut replayed = None;
     let mut repaired = 0u64;
     if repair && before.logfile.needs_replay() {
+        eprintln!("fsck.ntfs: {name}: {OTHER_DRIVE}");
         match replay_logfile_io(&mut dev) {
             Ok(report) => {
                 repaired += 1;

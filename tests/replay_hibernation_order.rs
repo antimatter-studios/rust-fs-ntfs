@@ -610,6 +610,9 @@ fn the_command_line_fsck_refuses_a_hibernated_volume_and_replays_a_cut_one() {
             + &String::from_utf8_lossy(&out.stderr);
         let after = std::fs::read(&img).unwrap();
         std::fs::remove_file(&img).unwrap();
+        // Said before a replay, whatever comes of it: the case it cannot see.
+        let notice = String::from_utf8_lossy(&out.stderr).contains("on another drive");
+        assert!(notice, "{case}: the notice: {said}");
         if writes {
             assert!(
                 after != bytes && out.status.code() == Some(1),
@@ -1053,5 +1056,30 @@ fn the_command_line_set_dirty_refuses_a_hibernated_volume() {
         assert!(after == before, "{tool} wrote: {said}");
         assert!(said.contains("hibernated on this"), "{tool}: {said}");
         assert!(!out.status.success(), "{tool}");
+    }
+}
+
+/// The notice is only for a repair that may write: none for a check, nor for
+/// `-y` with nothing to replay, and the report on stdout is the same.
+#[cfg(feature = "cli")]
+#[test]
+fn the_notice_is_given_only_before_a_replay() {
+    let capture = Capture::new();
+    for (case, disk, args) in [
+        ("a check", capture.before.clone(), vec![]),
+        ("nothing to replay", capture.whole.clone(), vec!["-y"]),
+    ] {
+        let (img, before) = to_file(&disk);
+        let out = Command::new(env!("CARGO_BIN_EXE_rust-fs-ntfs"))
+            .arg("fsck")
+            .args(args)
+            .arg(&img)
+            .output()
+            .expect("run fsck");
+        let after = std::fs::read(&img).unwrap();
+        std::fs::remove_file(&img).unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!err.contains("on another drive"), "{case}: {err}");
+        assert!(after == before, "{case}: wrote");
     }
 }
