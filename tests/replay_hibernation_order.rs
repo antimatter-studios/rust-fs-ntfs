@@ -447,6 +447,20 @@ fn with_header(disk: &mut Disk, target: &Target, header: &[u8]) {
     }
 }
 
+/// Whether the volume reads as hibernated once its log is replayed, which the
+/// header of zeros put there for the replay lets it be. `None` for a file too
+/// short to hold one.
+fn replayed_unhibernated(disk: &Disk, target: &Target, header: &[u8]) -> Option<bool> {
+    if header.is_empty() {
+        return None;
+    }
+    let mut disk = disk.clone();
+    with_header(&mut disk, target, &[0; 4096]);
+    fsck::replay_logfile_io(&mut disk).expect("the log can be replayed");
+    with_header(&mut disk, target, header);
+    sees_hibernation(&disk)
+}
+
 #[test]
 fn hibernation_only_the_replay_shows_is_refused() {
     let capture = Capture::new();
@@ -465,9 +479,8 @@ fn hibernation_only_the_replay_shows_is_refused() {
                 Some(false)
             };
             assert_eq!(sees_hibernation(&disk), expect, "{what}: on disk");
-            let mut after = disk.clone();
-            fsck::replay_logfile_io(&mut after).expect("the log can be replayed");
-            assert_eq!(sees_hibernation(&after), Some(true), "{what}: replayed");
+            let after = replayed_unhibernated(&disk, &target, header);
+            assert!(after.is_none_or(|seen| seen), "{what}: replayed");
             refused(&format!("{what}, {lost:?}"), &disk, &["hibernated on this"]);
         }
     }
@@ -496,9 +509,8 @@ fn hibernation_only_the_disk_shows_is_refused() {
         with_header(&mut disk, &target, header);
         add_on_disk(&mut disk, &target);
         assert_eq!(sees_hibernation(&disk), Some(true), "{what}: on disk");
-        let mut after = disk.clone();
-        fsck::replay_logfile_io(&mut after).expect("the log can be replayed");
-        assert_eq!(sees_hibernation(&after), Some(false), "{what}: replayed");
+        let after = replayed_unhibernated(&disk, &target, header);
+        assert!(after.is_none_or(|seen| !seen), "{what}: replayed");
         refused(what, &disk, &["hibernated on this"]);
     }
 }
@@ -769,5 +781,250 @@ fn a_sparse_compressed_or_encrypted_hiberfil_is_refused() {
         }
         disk.put_fixed(at, record);
         assert_ne!(sees_hibernation(&disk), Some(false), "{what}");
+    }
+}
+
+/// A disk's bytes in a file of its own.
+fn to_file(disk: &Disk) -> (String, Vec<u8>) {
+    let img = common::temp_image_path("replay_hibernation_order");
+    let mut bytes = vec![0u8; disk.size as usize];
+    for (at, block) in &disk.blocks {
+        bytes[*at as usize..][..block.len()].copy_from_slice(block);
+    }
+    std::fs::write(&img, &bytes).unwrap();
+    (img, bytes)
+}
+
+#[cfg(feature = "plan-file")]
+mod saved_plan {
+    use super::*;
+    use fs_ntfs::block_io::PathIo;
+    use fs_ntfs::repair_journal::{
+        apply_in_place, apply_in_place_observed, resume_in_place, ApplyObserver, ApplyProgress,
+    };
+    use fs_ntfs::repair_plan::{load_plan, plan_in_place_io, save_plan, SavedPlan};
+
+    fn plan(disk: &Disk) -> SavedPlan {
+        let mut disk = disk.clone();
+        disk.writes.clear();
+        let options = fsck::FsckOptions { clear_dirty: true };
+        let plan = plan_in_place_io(&mut disk, options).expect("plan");
+        assert!(disk.writes.is_empty() && !plan.units.is_empty());
+        load_plan(&save_plan(&plan, &mut disk).expect("save")).expect("load")
+    }
+
+    fn journal() -> (String, PathIo) {
+        let path = common::temp_image_path("replay_hibernation_journal");
+        std::fs::write(&path, b"").unwrap();
+        let io = PathIo::open_rw(std::path::Path::new(&path)).unwrap();
+        (path, io)
+    }
+
+    fn hibernate(disk: &mut Disk, capture: &Capture) {
+        let target = target(&capture.whole, "f0000064.bin");
+        with_header(disk, &target, b"hibr");
+        add_on_disk(disk, &target);
+        disk.writes.clear();
+    }
+
+    /// Stops after its first unit.
+    struct StopAfterOne(u32);
+    impl ApplyObserver for StopAfterOne {
+        fn progress(&mut self, done: ApplyProgress) {
+            self.0 = done.units;
+        }
+        fn cancel_requested(&mut self) -> bool {
+            self.0 >= 1
+        }
+    }
+
+    #[test]
+    fn a_plan_is_not_applied_once_windows_is_hibernated() {
+        let capture = Capture::new();
+        let plan = plan(&capture.whole);
+        let mut disk = capture.whole.clone();
+        hibernate(&mut disk, &capture);
+        let (path, mut journal) = journal();
+        let e = apply_in_place(&plan, [0; 32], &mut disk, &mut journal).expect_err("applied");
+        assert!(e.to_string().contains("hibernated on this"), "{e}");
+        assert!(disk.writes.is_empty(), "the apply wrote to the volume");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_plan_is_not_resumed_once_windows_is_hibernated() {
+        let capture = Capture::new();
+        let plan = plan(&capture.whole);
+        let mut disk = capture.whole.clone();
+        let (path, mut journal) = journal();
+        apply_in_place_observed(
+            &plan,
+            [0; 32],
+            &mut disk,
+            &mut journal,
+            &mut StopAfterOne(0),
+        )
+        .expect_err("stopped");
+        hibernate(&mut disk, &capture);
+        drop(journal);
+        let mut journal = PathIo::open_rw(std::path::Path::new(&path)).unwrap();
+        let e = resume_in_place(&plan, [0; 32], &mut disk, &mut journal).expect_err("resumed");
+        assert!(e.to_string().contains("hibernated on this"), "{e}");
+        assert!(disk.writes.is_empty(), "the resume wrote to the volume");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_plan_that_repairs_a_lost_root_folder_block_is_applied_and_resumed() {
+        let capture = Capture::new();
+        let cut = capture.metadata_landed(true);
+        let plan = plan(&cut);
+        for stop in [false, true] {
+            let mut disk = cut.clone();
+            let (path, mut journal) = journal();
+            if stop {
+                let mut stop = StopAfterOne(0);
+                apply_in_place_observed(&plan, [0; 32], &mut disk, &mut journal, &mut stop)
+                    .expect_err("stopped");
+                drop(journal);
+                journal = PathIo::open_rw(std::path::Path::new(&path)).unwrap();
+                resume_in_place(&plan, [0; 32], &mut disk, &mut journal).expect("resume");
+            } else {
+                apply_in_place(&plan, [0; 32], &mut disk, &mut journal).expect("apply");
+            }
+            assert_eq!(sees_hibernation(&disk), Some(false));
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+}
+
+/// Every public call that writes to a whole volume by its path, with no mount
+/// before it.
+#[test]
+fn every_path_based_write_refuses_a_hibernated_volume() {
+    use std::ffi::CString;
+    use std::path::Path;
+    type Write = fn(&str) -> Result<(), String>;
+    fn said<T, E: std::fmt::Display>(r: Result<T, E>) -> Result<(), String> {
+        r.map(|_| ()).map_err(|e| e.to_string())
+    }
+    fn c(img: &str, call: impl Fn(*const std::ffi::c_char) -> i64) -> Result<(), String> {
+        let path = CString::new(img).unwrap();
+        if call(path.as_ptr()) >= 0 {
+            return Ok(());
+        }
+        let e = unsafe { std::ffi::CStr::from_ptr(fs_ntfs::fs_ntfs_last_error()) };
+        Err(e.to_string_lossy().into_owned())
+    }
+    let writes: [(&str, Write); 12] = [
+        ("set_dirty", |p| said(fsck::set_dirty(p))),
+        ("clear_dirty", |p| said(fsck::clear_dirty(p))),
+        ("reset_logfile", |p| said(fsck::reset_logfile(p))),
+        ("replay_logfile", |p| said(fsck::replay_logfile(p))),
+        ("upgrade_volume_version", |p| {
+            said(fsck::upgrade_volume_version(p))
+        }),
+        ("fs_ntfs_clear_dirty", |p| {
+            c(p, |p| fs_ntfs::fs_ntfs_clear_dirty(p).into())
+        }),
+        ("fs_ntfs_reset_logfile", |p| {
+            c(p, |p| fs_ntfs::fs_ntfs_reset_logfile(p))
+        }),
+        ("bitmap::allocate", |p| {
+            let bm = fs_ntfs::bitmap::locate_bitmap(Path::new(p)).unwrap();
+            let free = fs_ntfs::bitmap::find_free_run(Path::new(p), &bm, 1, 0);
+            let lcn = free.unwrap().expect("a free cluster");
+            said(fs_ntfs::bitmap::allocate(Path::new(p), &bm, lcn, 1))
+        }),
+        ("bitmap::free", |p| {
+            let bm = fs_ntfs::bitmap::locate_bitmap(Path::new(p)).unwrap();
+            said(fs_ntfs::bitmap::free(Path::new(p), &bm, 0x8c0, 1))
+        }),
+        ("mft_bitmap::allocate", |p| {
+            let bm = fs_ntfs::mft_bitmap::locate(Path::new(p)).unwrap();
+            let free = fs_ntfs::mft_bitmap::find_free_record(Path::new(p), &bm, 24);
+            let n = free.unwrap().expect("a free record");
+            said(fs_ntfs::mft_bitmap::allocate(Path::new(p), &bm, n))
+        }),
+        ("mft_bitmap::free", |p| {
+            let bm = fs_ntfs::mft_bitmap::locate(Path::new(p)).unwrap();
+            said(fs_ntfs::mft_bitmap::free(Path::new(p), &bm, 5))
+        }),
+        ("update_mft_record", |p| {
+            said(fs_ntfs::mft_io::update_mft_record(Path::new(p), 5, |r| {
+                r[0x200] ^= 1;
+                Ok(())
+            }))
+        }),
+    ];
+    let capture = Capture::new();
+    let mut clean = with_hiberfil(&capture, b"hibr");
+    fsck::set_dirty_io(&mut clean).expect("set the dirty flag");
+    let mut pending = capture.metadata_landed(false);
+    let target = target(&capture.whole, "f0000064.bin");
+    with_header(&mut pending, &target, b"hibr");
+    add_on_disk(&mut pending, &target);
+    let mut wrote = Vec::new();
+    for (volume, disk) in [("clean log", clean), ("log with work", pending)] {
+        for (how, write) in &writes {
+            let (img, before) = to_file(&disk);
+            let result = write(&img);
+            let after = std::fs::read(&img).unwrap();
+            std::fs::remove_file(&img).unwrap();
+            let refused = result
+                .as_ref()
+                .is_err_and(|e| e.contains("hibernated on this"));
+            if after != before || !refused {
+                wrote.push(format!(
+                    "{volume}: {how}: {result:?}, changed {}",
+                    after != before
+                ));
+            }
+        }
+        for how in ["replay_logfile_io", "reset_logfile_io"] {
+            let mut tried = disk.clone();
+            tried.writes.clear();
+            let result = if how.starts_with("replay") {
+                said(fsck::replay_logfile_io(&mut tried))
+            } else {
+                said(fsck::reset_logfile_io(&mut tried, None))
+            };
+            if !tried.writes.is_empty() || result.is_ok() {
+                wrote.push(format!("{volume}: {how}: {result:?}"));
+            }
+        }
+    }
+    assert!(wrote.is_empty(), "{}", wrote.join("\n"));
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn the_command_line_set_dirty_refuses_a_hibernated_volume() {
+    let capture = Capture::new();
+    let disk = with_hiberfil(&capture, b"hibr");
+    for tool in ["fs.ntfs", "rust-ntfs"] {
+        let (img, before) = to_file(&disk);
+        let out = if tool == "fs.ntfs" {
+            Command::new(env!("CARGO_BIN_EXE_rust-fs-ntfs"))
+                .args(["fs", &img, "set", "dirty", "true"])
+                .output()
+        } else {
+            #[cfg(feature = "harness")]
+            {
+                Command::new(env!("CARGO_BIN_EXE_rust-ntfs"))
+                    .args(["set-dirty", &img])
+                    .output()
+            }
+            #[cfg(not(feature = "harness"))]
+            continue;
+        };
+        let out = out.expect("run");
+        let after = std::fs::read(&img).unwrap();
+        std::fs::remove_file(&img).unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        assert!(after == before, "{tool} wrote: {said}");
+        assert!(said.contains("hibernated on this"), "{tool}: {said}");
+        assert!(!out.status.success(), "{tool}");
     }
 }
