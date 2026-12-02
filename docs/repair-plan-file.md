@@ -118,6 +118,12 @@ copy, moves it to the target path, flushes the directory, and applies the
 plan's units there in order with `apply_plan_units`. The source is never
 opened for writing, and a refused check leaves no target behind.
 
+The copy leaves each 4096-byte block of zeroes as a hole, so a target takes the
+disk space of the source's data, not of its size. A block one of the plan's
+writes touches is written whatever it holds, so applying the plan fills no hole.
+A filesystem without holes writes the zeroes itself. The target shares nothing
+with the source: every block that holds data is written again.
+
 The move refuses a target that appeared during the copy, and removes the copy.
 It claims the path by creating an empty file there with `create_new`, then
 renames the copy over that file, so it needs no hard links, which exFAT and FAT
@@ -218,7 +224,8 @@ unit. On Unix it runs `fsck.ntfs --apply` under a file-size limit smaller than
 the source, and checks that the copy fails with no name left at the target or
 beside it, that the source is unchanged and that a retry succeeds. It also
 copy-repairs sources with modes 0600 and 0644 under umask 022 and checks that
-each target has mode 0600.
+each target has mode 0600. On Linux it copy-repairs a 32 MiB source holding
+10 kB and checks that the target holds the same bytes in at most 1 MiB of disk.
 The full pull-request CI runs this file; `chore test:repair-plan-copy` uses the
 same command.
 
