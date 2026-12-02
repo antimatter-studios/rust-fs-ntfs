@@ -601,11 +601,11 @@ pub struct Plan {
     /// volume's `$MFT` has that record before writing anything: a log that
     /// is not this volume's must not be replayed onto it.
     pub mft_records: Vec<(u64, u64)>,
-    /// Every MFT record the log names whose block reads as one, changed by this
-    /// replay or not. A record already carrying the log's LSN, because an earlier
+    /// Every MFT record the log names whose block reads as one, by number and the
+    /// device byte offset the log puts it at, changed by this replay or not. A record already carrying the log's LSN, because an earlier
     /// replay stopped after writing it, is not changed again, and its `$MFTMirr`
     /// copy may still be the one that replay stopped before writing.
-    pub mirror_records: Vec<u64>,
+    pub mirror_records: Vec<(u64, u64)>,
     /// Records read from the oldest dirty page to the log's end.
     pub records: u64,
     /// Redo operations applied.
@@ -1270,7 +1270,7 @@ pub fn plan(log: &[u8], params: &BootParams, read: &mut ReadVolume<'_>) -> Resul
     for (at, mut block) in blocks {
         if !block.changed {
             if let (Some(n), true) = (block.record, block.valid && block.magic == b"FILE") {
-                plan.mirror_records.push(n);
+                plan.mirror_records.push((n, at));
             }
             continue;
         }
@@ -1278,7 +1278,7 @@ pub fn plan(log: &[u8], params: &BootParams, read: &mut ReadVolume<'_>) -> Resul
             .map_err(|e| refuse(format!("the block at byte {at:#x}: {e}")))?;
         if let Some(n) = block.record {
             plan.mft_records.push((n, at));
-            plan.mirror_records.push(n);
+            plan.mirror_records.push((n, at));
         }
         plan.writes.insert(at, block.bytes);
     }
