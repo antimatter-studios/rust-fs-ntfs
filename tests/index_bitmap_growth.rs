@@ -98,14 +98,17 @@ fn one_directory_grows_past_sixty_four_index_blocks() {
     let directory = write::mkdir(path, "/", "d").expect("mkdir");
 
     let with_content: Vec<usize> = (0..NAMES).step_by(CONTENT_EVERY).collect();
+    let mut io = common::UnsyncedIo::open_rw(path).expect("open_rw");
     for i in 0..NAMES {
-        write::create_file(path, "/d", &name(i))
+        write::create_file_io(&mut io, "/d", &name(i))
             .unwrap_or_else(|e| panic!("create {} after {i} names: {e}", name(i)));
         if i % CONTENT_EVERY == 0 {
-            write::write_file_contents(path, &format!("/d/{}", name(i)), &content(i))
+            write::write_file_contents_io(&mut io, &format!("/d/{}", name(i)), &content(i))
                 .expect("write content");
         }
     }
+    // A create a name: a sync each at least.
+    io.finish(NAMES as u64);
 
     let (_, record) = mft_io::read_mft_record(path, directory).expect("directory record");
     let bitmap = attr_io::find_attribute(&record, AttrType::Bitmap, Some("$I30"))
@@ -134,9 +137,11 @@ fn one_directory_grows_past_sixty_four_index_blocks() {
     }
 
     // Removing names from blocks past the first eight bytes frees them.
+    let mut io = common::UnsyncedIo::open_rw(path).expect("open_rw");
     for i in (NAMES - 200)..NAMES {
-        write::unlink(path, &format!("/d/{}", name(i))).expect("unlink");
+        write::unlink_io(&mut io, &format!("/d/{}", name(i))).expect("unlink");
     }
+    io.finish(200);
     let (names, _) = read_directory(&img, &[]);
     assert_eq!(names, expected[..NAMES - 200], "names after removal");
 }

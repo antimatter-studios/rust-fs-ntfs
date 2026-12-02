@@ -45,7 +45,7 @@ fn volume_with_a_listed_file(tag: &str) -> (String, u64) {
     let f = File::create(&img).expect("create image");
     f.set_len(VOL_SIZE).expect("set_len");
     drop(f);
-    let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
+    let mut io = common::UnsyncedIo::open_rw(Path::new(&img)).expect("open_rw");
     format_filesystem(&mut io, VOL_SIZE, CLUSTER, RECORD_SIZE, None, Some(1))
         .expect("format_filesystem");
     let rec = write::create_file_io(&mut io, "/", "f").expect("create /f");
@@ -90,12 +90,12 @@ fn volume_with_a_listed_file(tag: &str) -> (String, u64) {
         write::delete_named_stream_io(&mut io, "/f", &name)
             .unwrap_or_else(|e| panic!("delete /f:{name}: {e}"));
     }
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    io.sync_now(1);
     (img, rec)
 }
 
 /// The longest run of free clusters on the volume.
-fn longest_free_run(io: &mut PathIo) -> u64 {
+fn longest_free_run(io: &mut impl BlockIo) -> u64 {
     let bm = bitmap::locate_bitmap_io(io).expect("locate $Bitmap");
     let (mut lo, mut hi) = (0u64, bm.total_bits);
     while lo < hi {
@@ -114,7 +114,7 @@ fn longest_free_run(io: &mut PathIo) -> u64 {
 /// one-cluster files, every free run longer than one cluster filled by a
 /// file of its own, then every other one-cluster file unlinked.
 fn fragment_free_space(img: &str) {
-    let mut io = PathIo::open_rw(Path::new(img)).expect("open_rw");
+    let mut io = common::UnsyncedIo::open_rw(Path::new(img)).expect("open_rw");
     let one = vec![0xC5u8; CLUSTER as usize];
     for i in 0..2 * HOLES {
         let name = format!("c{i}");
@@ -141,12 +141,13 @@ fn fragment_free_space(img: &str) {
     for i in (1..2 * HOLES).step_by(2) {
         write::unlink_io(&mut io, &format!("/c{i}")).expect("unlink a one-cluster file");
     }
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
     let longest = longest_free_run(&mut io);
     assert!(
         longest < 2,
         "the free space was not fragmented: a run of {longest} clusters is free"
     );
+    // Two one-cluster files a hole, and one of them unlinked: a sync each at least.
+    io.finish(3 * HOLES as u64);
 }
 
 fn u32_at(b: &[u8], at: usize) -> u32 {
@@ -563,7 +564,7 @@ fn eas_are_true(img: &str, rec: u64, expected: &[(&[u8], Vec<u8>)], what: &str) 
 }
 
 fn write_ea(img: &str, name: &[u8], value: &[u8], what: &str) {
-    let mut io = PathIo::open_rw(Path::new(img)).expect("open_rw");
+    let mut io = common::UnsyncedIo::open_rw(Path::new(img)).expect("open_rw");
     write::write_ea_io(&mut io, "/f", name, value, 0).unwrap_or_else(|e| {
         panic!(
             "{what}: write EA {} of {} bytes on /f: {e}",
@@ -571,18 +572,18 @@ fn write_ea(img: &str, name: &[u8], value: &[u8], what: &str) {
             value.len()
         )
     });
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    io.sync_now(1);
 }
 
 fn remove_ea(img: &str, name: &[u8], what: &str) {
-    let mut io = PathIo::open_rw(Path::new(img)).expect("open_rw");
+    let mut io = common::UnsyncedIo::open_rw(Path::new(img)).expect("open_rw");
     write::remove_ea_io(&mut io, "/f", name).unwrap_or_else(|e| {
         panic!(
             "{what}: remove EA {} from /f: {e}",
             String::from_utf8_lossy(name)
         )
     });
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    io.sync_now(1);
 }
 
 /// Split `/f`'s `$EA` by hand and check the split is true before the
