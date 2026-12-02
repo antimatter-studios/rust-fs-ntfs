@@ -113,7 +113,6 @@ fn one_directory_grows_past_sixty_four_index_blocks() {
     io.assert_saved();
 
     let with_content: Vec<usize> = (0..NAMES).step_by(CONTENT_EVERY).collect();
-    let mut io = common::UnsyncedIo::open_rw(path).expect("open_rw");
     for i in 0..NAMES {
         prepare_write(&mut io);
         write::create_file_io(&mut io, "/d", &name(i))
@@ -126,8 +125,6 @@ fn one_directory_grows_past_sixty_four_index_blocks() {
             io.assert_saved();
         }
     }
-    // A create a name: a sync each at least.
-    io.finish(NAMES as u64);
 
     io.persist().expect("sync the directory growth fixture");
     drop(io);
@@ -159,11 +156,9 @@ fn one_directory_grows_past_sixty_four_index_blocks() {
     }
 
     // Removing names from blocks past the first eight bytes frees them.
-    let mut io = common::UnsyncedIo::open_rw(path).expect("open_rw");
     for i in (NAMES - 200)..NAMES {
-        write::unlink_io(&mut io, &format!("/d/{}", name(i))).expect("unlink");
+        write::unlink(path, &format!("/d/{}", name(i))).expect("unlink");
     }
-    io.finish(200);
     let (names, _) = read_directory(&img, &[]);
     assert_eq!(names, expected[..NAMES - 200], "names after removal");
 }

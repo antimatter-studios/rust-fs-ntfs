@@ -49,7 +49,7 @@ fn volume_with_a_listed_file(tag: &str) -> (String, u64) {
         write::write_named_stream_io(&mut io, "/f", &format!("s{i}"), &[b'a' + i as u8; 120])
             .unwrap_or_else(|e| panic!("write /f:s{i}: {e}"));
     }
-    io.sync_now(1);
+    io.sync_now(33);
     assert!(
         read::read_attribute_value_if_present(&mut io, rec, AttrType::AttributeList, None)
             .expect("read /f's list")

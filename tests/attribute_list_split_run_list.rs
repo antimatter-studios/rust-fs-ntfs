@@ -16,7 +16,7 @@ use crate::common;
 use crate::common::fragment_free_space;
 
 use fs_ntfs::attr_io::{self, AttrType};
-use fs_ntfs::block_io::{BlockIo, PathIo};
+use fs_ntfs::block_io::PathIo;
 use fs_ntfs::mkfs::format_filesystem;
 use fs_ntfs::{data_runs, fsck, mft_io, read, write};
 use std::fs::File;
@@ -48,7 +48,7 @@ fn volume_with_a_listed_file(tag: &str) -> (String, u64) {
         write::write_named_stream_io(&mut io, "/f", &format!("s{i}"), &[b'a' + i as u8; 120])
             .unwrap_or_else(|e| panic!("write /f:s{i}: {e}"));
     }
-    io.sync_now(1);
+    io.sync_now(33);
     assert!(
         read::read_attribute_value_if_present(&mut io, rec, AttrType::AttributeList, None)
             .expect("read /f's list")
@@ -184,7 +184,7 @@ fn a_run_list_too_long_for_one_record_is_split_into_listed_extents() {
     let written = write::write_file_contents_io(&mut io, "/f", &data)
         .unwrap_or_else(|e| panic!("write {} bytes to /f: {e}", data.len()));
     assert_eq!(written, data.len() as u64);
-    io.sync_now(1);
+    io.sync_now(406);
     drop(io);
     let extents = unnamed_data_extents(&img, rec);
     assert!(
