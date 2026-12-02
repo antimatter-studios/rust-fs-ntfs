@@ -543,3 +543,234 @@ fn a_cache_that_loses_or_reorders_unflushed_writes_never_hides_a_name_below_the_
 fn a_cache_that_loses_or_reorders_unflushed_writes_never_hides_a_name_in_a_three_level_tree() {
     assert!(volatile_sweep(CREATES) > 1000);
 }
+
+// ---- a directory whose index attributes live in an extension record -------
+//
+// Windows moves attributes into extension records when a directory's base
+// record is full, and then `$INDEX_ALLOCATION:$I30` and `$BITMAP:$I30` may be in one.
+// This crate only moves EAs and named streams there, so the shape is built by
+// hand: a directory with an 700-byte EA (so it has an `$ATTRIBUTE_LIST` and an
+// extension record; 800 bytes leave the extension no room for the index attributes) whose two index attributes are then moved into that record.
+
+fn u16_at(b: &[u8], at: usize) -> usize {
+    usize::from(u16::from_le_bytes([b[at], b[at + 1]]))
+}
+fn u32_at(b: &[u8], at: usize) -> usize {
+    u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize
+}
+
+/// Move `$INDEX_ALLOCATION:$I30` and `$BITMAP:$I30` out of directory `dir`'s base
+/// record into its extension record, and make the `$ATTRIBUTE_LIST` say so.
+fn move_index_attributes_to_the_extension(io: &mut CutMem, dir: u64) {
+    use fs_ntfs::attr_io::{self, AttrType};
+    use fs_ntfs::mft_io;
+    // The extension record: the one the list names for the EA.
+    let list = fs_ntfs::read::read_attribute_value(io, dir, AttrType::AttributeList, None)
+        .expect("attribute list");
+    let entries = fs_ntfs::read::parse_attribute_list(&list).expect("entries");
+    let ext = entries
+        .iter()
+        .map(|e| e.record_number)
+        .find(|&n| n != dir)
+        .expect("an extension record");
+    let mut taken: Vec<(u32, Vec<u8>)> = Vec::new();
+    mft_io::update_mft_record_io(io, dir, |rec| {
+        // Bitmap (0xB0) first: it is after the allocation (0xA0), so the offset of the
+        // other stays put.
+        for ty in [0xB0u32, 0xA0] {
+            let loc = attr_io::iter_attributes(rec)
+                .find(|a| a.type_code == ty && a.name_length == 4)
+                .expect("the index attribute is in the base");
+            let (at, len) = (loc.attr_offset, loc.attr_length);
+            taken.push((ty, rec[at..at + len].to_vec()));
+            let used = u32_at(rec, 0x18);
+            rec.copy_within(at + len..used, at);
+            rec[used - len..used].fill(0);
+            rec[0x18..0x1C].copy_from_slice(&((used - len) as u32).to_le_bytes());
+        }
+        Ok(())
+    })
+    .expect("take the attributes out of the base record");
+    taken.reverse(); // 0xA0 then 0xB0: type order
+    let mut ids = Vec::new();
+    mft_io::update_mft_record_io(io, ext, |rec| {
+        let first_after = attr_io::iter_attributes(rec)
+            .find(|a| a.type_code > 0xA0)
+            .expect("the extension holds a later attribute")
+            .attr_offset;
+        let used = u32_at(rec, 0x18);
+        let total: usize = taken.iter().map(|(_, b)| b.len()).sum();
+        assert!(used + total <= u32_at(rec, 0x1C), "the extension has room");
+        rec.copy_within(first_after..used, first_after + total);
+        let mut at = first_after;
+        for (n, (_, bytes)) in taken.iter().enumerate() {
+            rec[at..at + bytes.len()].copy_from_slice(bytes);
+            let id = 0x70 + n as u16;
+            rec[at + 0xE..at + 0x10].copy_from_slice(&id.to_le_bytes());
+            ids.push(id);
+            at += bytes.len();
+        }
+        rec[0x18..0x1C].copy_from_slice(&((used + total) as u32).to_le_bytes());
+        Ok(())
+    })
+    .expect("put the attributes in the extension record");
+    let (_, ext_rec) = mft_io::read_mft_record_io(io, ext).expect("extension");
+    let sequence = u64::from(u16::from_le_bytes([ext_rec[0x10], ext_rec[0x11]]));
+    mft_io::update_mft_record_io(io, dir, |rec| {
+        let list = attr_io::find_attribute(rec, AttrType::AttributeList, None).expect("list");
+        let value = list.attr_offset + list.resident_value_offset.expect("resident") as usize;
+        let end = value + list.resident_value_length.expect("resident") as usize;
+        let mut at = value;
+        while at < end {
+            let (ty, len) = (u32_at(rec, at) as u32, u16_at(rec, at + 4));
+            if let Some(n) = taken.iter().position(|(t, _)| *t == ty) {
+                let reference = ext | (sequence << 48);
+                rec[at + 0x10..at + 0x18].copy_from_slice(&reference.to_le_bytes());
+                rec[at + 0x18..at + 0x1A].copy_from_slice(&ids[n].to_le_bytes());
+            }
+            at += len;
+        }
+        Ok(())
+    })
+    .expect("repoint the attribute list");
+}
+
+fn fresh_with_index_in_extension() -> (CutMem, u64) {
+    let (mut io, dir) = fresh_with_dir();
+    // An attribute too big for the base record next to the index: 800 bytes puts it
+    // in an extension record that then has no room for the index attributes, so the
+    // first size that leaves 200 bytes is used.
+    let attribute = std::env::var("EA_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(700usize);
+    write::write_ea_io(&mut io, "/d", b"USER.BIG", &vec![7u8; attribute], 0)
+        .expect("a big attribute");
+    for i in 0..2 {
+        write::create_file_io(&mut io, "/d", &name(i)).expect("create");
+    }
+    move_index_attributes_to_the_extension(&mut io, dir);
+    // The shape holds: a reader finds both names through the moved attributes.
+    assert_eq!(listed(&io.bytes, "d").len(), 2, "the volume still reads");
+    (io, dir)
+}
+
+/// Every create after the first two is cut at every write; the volume read back by
+/// the upstream parser and by our own reader must list every earlier name, and a
+/// further create must not overwrite a block the tree still reaches (it takes any
+/// block the bitmap calls free).
+fn extension_sweep(creates: usize) -> usize {
+    let (mut base, dir) = fresh_with_index_in_extension();
+    let mut committed: Vec<String> = (0..2).map(name).collect();
+    let mut cuts = 0usize;
+    let mut problems: Vec<String> = Vec::new();
+    for i in 2..creates {
+        let n = name(i);
+        let mut whole = base.clone();
+        whole.writes = 0;
+        write::create_file_io(&mut whole, "/d", &n).expect("create");
+        let total = whole.writes;
+        for cut in 1..=total {
+            let mut crashed = base.clone();
+            crashed.writes = 0;
+            crashed.cut_from = cut;
+            let _ = write::create_file_io(&mut crashed, "/d", &n);
+            crashed.cut_from = usize::MAX;
+            crashed.writes = 0;
+            cuts += 1;
+            let tag = format!("create #{i}, cut {cut}/{total}");
+            match fs_ntfs::read::read_dir_entries(&mut crashed, dir) {
+                Err(e) => problems.push(format!("{tag}: our reader refuses the directory: {e}")),
+                Ok(entries) => {
+                    let ours: Vec<String> = entries.into_iter().map(|e| e.name).collect();
+                    if let Some(lost) = committed.iter().find(|c| !ours.contains(c)) {
+                        problems.push(format!("{tag}: our reader lost {}", &lost[..5]));
+                    }
+                }
+            }
+            let seen = listed(&crashed.bytes, "d");
+            if let Some(lost) = committed.iter().find(|c| !seen.contains(c)) {
+                problems.push(format!("{tag}: the upstream parser lost {}", &lost[..5]));
+            }
+            // What a later writer does with a block the bitmap calls free.
+            let mut later = crashed.clone();
+            let mut all = committed.clone();
+            for j in 100..112 {
+                if write::create_file_io(&mut later, "/d", &name(j)).is_err() {
+                    problems.push(format!("{tag}: a later create failed"));
+                    break;
+                }
+                all.push(name(j));
+            }
+            let after = listed(&later.bytes, "d");
+            if let Some(lost) = all.iter().find(|c| !after.contains(c)) {
+                problems.push(format!("{tag}: after later creates {} is gone", &lost[..5]));
+            }
+        }
+        base = whole;
+        base.writes = 0;
+        committed.push(n);
+    }
+    assert!(
+        problems.is_empty(),
+        "{} problems in {cuts} cuts (index attributes in an extension record):\n{}",
+        problems.len(),
+        problems.join("\n")
+    );
+    cuts
+}
+
+#[test]
+fn a_cut_split_of_a_directory_with_an_attribute_list_frees_no_live_block() {
+    assert!(extension_sweep(24) > 100);
+}
+
+/// rmdir reads every allocated block, not the tree's: a directory whose names were
+/// all removed is refused while a block a cut left allocated and unreachable still
+/// holds names, and removed when no allocated block does.
+#[test]
+fn rmdir_reads_every_allocated_block() {
+    let (mut base, dir) = fresh_with_dir();
+    let mut committed: Vec<String> = Vec::new();
+    let (mut refused, mut removed) = (0usize, 0usize);
+    for i in 0..CREATES.min(24) {
+        let n = name(i);
+        let mut whole = base.clone();
+        whole.writes = 0;
+        write::create_file_io(&mut whole, "/d", &n).expect("create");
+        let total = whole.writes;
+        for cut in 1..=total {
+            let mut crashed = base.clone();
+            crashed.writes = 0;
+            crashed.cut_from = cut;
+            let _ = write::create_file_io(&mut crashed, "/d", &n);
+            crashed.cut_from = usize::MAX;
+            crashed.writes = 0;
+            for gone in &committed {
+                write::unlink_io(&mut crashed, &format!("/d/{gone}")).expect("unlink");
+            }
+            let holding = fs_ntfs::read::read_dir_entries_every_block(&mut crashed, dir)
+                .expect("every block")
+                .len();
+            let result = write::rmdir_io(&mut crashed, "/d");
+            match (holding > 0, result) {
+                (true, Err(_)) => refused += 1,
+                (false, Ok(())) => removed += 1,
+                (true, Ok(())) => {
+                    panic!("create #{i}, cut {cut}/{total}: rmdir removed a directory whose allocated blocks still hold {holding} names")
+                }
+                (false, Err(e)) => {
+                    panic!("create #{i}, cut {cut}/{total}: rmdir refused an empty directory: {e}")
+                }
+            }
+        }
+        base = whole;
+        base.writes = 0;
+        committed.push(n);
+    }
+    assert!(removed > 0, "no state had an empty directory to remove");
+    assert!(
+        refused > 0,
+        "no cut left a block with names behind, so the case was not reached"
+    );
+}
