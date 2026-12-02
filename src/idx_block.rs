@@ -33,9 +33,12 @@ pub struct IndexAllocation {
     pub bitmap: Vec<u8>,
     /// Total bytes in `$INDEX_ALLOCATION:$I30`.
     pub data_length: u64,
-    /// The blocks the directory's `$INDEX_ROOT` routes to, for a file-name
-    /// index; `None` for any other index, which has no tree walk.
+    /// The blocks the index's `$INDEX_ROOT` routes to, so that its tree can be
+    /// walked: for a directory's `$I30` and for a view index (`$SII`, `$SDH`, `$O`, `$Q`,
+    /// `$R`), each read with its own keys. `None` when the root does not parse.
     pub root_children: Option<Vec<u64>>,
+    /// How this index's nodes are keyed.
+    pub(crate) node_keys: crate::index_io::NodeKeys,
 }
 
 impl IndexAllocation {
@@ -104,8 +107,7 @@ impl IndexAllocation {
                 continue;
             }
             let block = read_indx_block_io(io, self, vcn)?;
-            let node =
-                crate::index_io::parse_indx_node_of(&block, crate::index_io::NodeKeys::FileNames)?;
+            let node = crate::index_io::parse_indx_node_of(&block, self.node_keys)?;
             pending.extend(node.entries.iter().filter_map(|e| e.child));
             pending.extend(node.last_child);
         }
@@ -245,16 +247,13 @@ pub(crate) fn load_index_io<T: BlockIo + ?Sized>(
         .map_err(|e| e.context(format!("reading a non-resident $Bitmap:{index_name}")))?
     };
 
-    let root_children = (index_name == stream::I30)
-        .then(|| {
-            crate::index_io::parse_index_root_node_of(
-                &record,
-                index_name,
-                crate::index_io::NodeKeys::FileNames,
-            )
-            .ok()
-        })
-        .flatten()
+    let node_keys = if index_name == stream::I30 {
+        crate::index_io::NodeKeys::FileNames
+    } else {
+        crate::index_io::NodeKeys::View
+    };
+    let root_children = crate::index_io::parse_index_root_node_of(&record, index_name, node_keys)
+        .ok()
         .map(|root| {
             root.entries
                 .iter()
@@ -269,6 +268,7 @@ pub(crate) fn load_index_io<T: BlockIo + ?Sized>(
         bitmap,
         data_length,
         root_children,
+        node_keys,
     })
 }
 
@@ -656,6 +656,7 @@ mod tests {
     ) -> IndexAllocation {
         IndexAllocation {
             root_children: None,
+            node_keys: crate::index_io::NodeKeys::FileNames,
             params: BootParams {
                 bytes_per_sector: 512,
                 sectors_per_cluster: cluster_size / 512,

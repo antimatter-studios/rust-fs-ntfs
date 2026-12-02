@@ -363,6 +363,7 @@ mod tests {
             bitmap: vec![0b11],
             data_length: 8192,
             root_children: None,
+            node_keys: crate::index_io::NodeKeys::FileNames,
         };
         let gone = entry((7 << 48) | 41, (5 << 48) | 5, 1, "gone.txt");
         // In the second fragment, 64 bytes past its start.
