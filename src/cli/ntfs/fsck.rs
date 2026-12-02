@@ -86,7 +86,7 @@ use fs_core::cli::{CliError, Json, Outcome, Tool};
 #[cfg(unix)]
 use fs_ntfs::block_io::PathIo;
 use fs_ntfs::fsck::{
-    check_io, repair_dirty_io, replay_logfile_io, CheckFinding, CheckReport, FsckOptions,
+    check_io, repair_dirty_io, replay_unhibernated_io, CheckFinding, CheckReport, FsckOptions,
     LogfileState,
 };
 #[cfg(unix)]
@@ -391,7 +391,7 @@ fn run(matches: &ArgMatches) -> Result<Outcome, CliError> {
     let mut replayed = None;
     let mut repaired = 0u64;
     if repair && before.logfile.needs_replay() {
-        match replay_logfile_io(&mut dev) {
+        match replay_unhibernated_io(&mut dev) {
             Ok(report) => {
                 repaired += 1;
                 replayed = Some(report);

@@ -827,6 +827,15 @@ pub fn replay_logfile_io<T: FsckIo>(io: &mut T) -> Result<ReplayReport, Error> {
     write_replay_io(io, planned)
 }
 
+/// [`replay_logfile_io`], refused with nothing written when Windows is
+/// hibernated on the volume ([`hibernation_io`]), as it is or as the replay
+/// leaves it, or that cannot be told.
+pub fn replay_unhibernated_io<T: FsckIo>(io: &mut T) -> Result<ReplayReport, Error> {
+    let seen = refuse_if_hibernated(io, "fsck")?;
+    let planned = plan_unhibernated(io, "fsck", seen, |e| e)?;
+    write_replay_io(io, planned)
+}
+
 /// A replay of `$LogFile`, planned in full and not yet written.
 struct PlannedReplay {
     plan: crate::logfile_replay::Plan,
