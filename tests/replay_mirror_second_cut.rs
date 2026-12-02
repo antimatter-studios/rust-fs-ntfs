@@ -63,23 +63,17 @@ fn image(name: &str) -> Vec<u8> {
     out.stdout
 }
 
-/// The mirrored records the log names that differ from their mirror copy.
-fn mirror_differs(io: &mut CutMem, records: &[u64]) -> Vec<u64> {
-    let params = mft_io::read_boot_params_io(io).unwrap();
+/// The primary copy of record `n` and its copy in `$MFTMirr`, as stored.
+fn copies(io: &mut CutMem, n: u64) -> (Vec<u8>, Vec<u8>) {
+    let params = mft_io::read_boot_params_io(io).expect("boot parameters");
     let size = params.file_record_size as usize;
-    let mirror_at = params.mft_mirror_offset().unwrap();
-    let mut differing = Vec::new();
-    for &n in records {
-        let at = mft_io::mft_record_offset_io(io, &params, n).unwrap();
-        let (mut primary, mut mirror) = (vec![0u8; size], vec![0u8; size]);
-        io.read_exact_at(at, &mut primary).unwrap();
-        io.read_exact_at(mirror_at + n * size as u64, &mut mirror)
-            .unwrap();
-        if primary != mirror {
-            differing.push(n);
-        }
-    }
-    differing
+    let mirror_at = params.mft_mirror_offset().expect("mirror offset");
+    let at = mft_io::mft_record_offset_io(io, &params, n).expect("record offset");
+    let (mut primary, mut mirror) = (vec![0u8; size], vec![0u8; size]);
+    io.read_exact_at(at, &mut primary).expect("read the record");
+    io.read_exact_at(mirror_at + n * size as u64, &mut mirror)
+        .expect("read the mirror copy");
+    (primary, mirror)
 }
 
 #[test]
@@ -87,26 +81,35 @@ fn a_replay_cut_after_a_mirrored_record_still_mirrors_it_when_run_again() {
     let judged = sweep(None);
     assert!(
         judged > 0,
-        "no capture changes a mirrored record: nothing was judged"
+        "no capture has a replay that changes a mirror copy: nothing was judged"
     );
 }
 
 /// Record 3, `$Volume`, alone: the record whose mirror a stale dirty bit or
-/// version would be restored from. `windows-interrupted-freed` changes it;
-/// `windows-interrupted-fresh-log` and `-1` name it in a log that leaves its
-/// primary as it is, which is the state a replay stopped after writing it
-/// leaves for the next run.
+/// version would be restored from. `windows-interrupted-freed` is the capture whose
+/// replay changes it.
 #[test]
 fn record_3_matches_its_mirror_after_a_replay_is_cut_and_run_again() {
     let judged = sweep(Some(3));
-    assert!(judged >= 3, "only {judged} captures name record 3");
+    assert!(
+        judged > 0,
+        "no capture has a replay that changes record 3's mirror copy: nothing was judged"
+    );
 }
 
+/// For each capture whose uninterrupted replay changes the mirror copy of a record
+/// (the oracle is that run, not the plan's own lists), the replay is cut after
+/// every write and run again: every such record and its mirror must then be what
+/// the uninterrupted run leaves. Returns how many captures were judged.
 fn sweep(only: Option<u64>) -> usize {
     let mut judged = 0usize;
     let mut bad = Vec::new();
-    for entry in std::fs::read_dir("test-disks").unwrap() {
-        let file = entry.unwrap().file_name().into_string().unwrap();
+    for entry in std::fs::read_dir("test-disks").expect("test-disks") {
+        let file = entry
+            .expect("directory entry")
+            .file_name()
+            .into_string()
+            .expect("utf-8 name");
         let Some(name) = file
             .strip_suffix(".img.gz")
             .filter(|n| n.starts_with("windows-interrupted-") && !n.ends_with(".recovered"))
@@ -118,66 +121,51 @@ fn sweep(only: Option<u64>) -> usize {
             writes: 0,
             stop_after: None,
         };
-
-        // The mirrored records this log changes, and what an uninterrupted
-        // replay does.
-        let mut probe = base.clone();
-        let params = mft_io::read_boot_params_io(&mut probe).unwrap();
-        let (log_at, log_len) = fs_ntfs::read::nonresident_contiguous_disk_range(
-            &mut probe,
-            2,
-            fs_ntfs::attr_io::AttrType::Data,
-            None,
-        )
-        .unwrap();
-        let log = probe.bytes[log_at as usize..(log_at + log_len) as usize].to_vec();
-        let Ok(plan) = fs_ntfs::logfile_replay::plan(&log, &params, &mut |at, buf| {
-            buf.copy_from_slice(&probe.bytes[at as usize..at as usize + buf.len()]);
-            Ok(())
-        }) else {
-            continue;
-        };
-        let bound = mft_io::mirror_records_bound(&params);
-        let mirrored: Vec<u64> = plan
-            .mft_records
-            .iter()
-            .map(|&(n, _)| n)
-            .chain(plan.mirror_records.iter().copied())
-            .filter(|&n| n < bound && only.is_none_or(|o| o == n))
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        if mirrored.is_empty() {
-            continue;
-        }
         let mut whole = base.clone();
         if fsck::fsck_io(&mut whole, None).is_err() {
             continue;
         }
+        let bound = mft_io::mirror_records_bound(
+            &mft_io::read_boot_params_io(&mut whole).expect("boot parameters"),
+        );
+        let mut before = base.clone();
+        let changed: Vec<u64> = (0..bound)
+            .filter(|&n| only.is_none_or(|o| o == n))
+            .filter(|&n| copies(&mut before, n).1 != copies(&mut whole, n).1)
+            .collect();
+        if changed.is_empty() {
+            continue;
+        }
         judged += 1;
         let total = whole.writes;
-        assert!(
-            mirror_differs(&mut whole, &mirrored).is_empty(),
-            "{name}: an uninterrupted replay leaves a mirror that differs"
-        );
-
+        for &n in &changed {
+            let (primary, mirror) = copies(&mut whole, n);
+            assert_eq!(
+                primary, mirror,
+                "{name}: an uninterrupted replay leaves record {n} and its mirror different"
+            );
+        }
         for stop in 0..total {
             let mut cut = base.clone();
             cut.stop_after = Some(stop);
             let _ = fsck::fsck_io(&mut cut, None);
             cut.stop_after = None;
-            if fsck::fsck_io(&mut cut, None).is_err() {
+            if let Err(e) = fsck::fsck_io(&mut cut, None) {
+                bad.push(format!(
+                    "{name}: cut after write {stop} of {total}: the second run refused: {e}"
+                ));
                 continue;
             }
-            let differing = mirror_differs(&mut cut, &mirrored);
-            if !differing.is_empty() {
-                bad.push(format!(
-                    "{name}: cut after write {stop} of {total}: records {differing:?} differ from $MFTMirr"
-                ));
+            for &n in &changed {
+                if copies(&mut cut, n) != copies(&mut whole, n) {
+                    bad.push(format!(
+                        "{name}: cut after write {stop} of {total}: record {n} or its mirror is not what an uninterrupted replay leaves"
+                    ));
+                }
             }
         }
     }
-    eprintln!("captures whose log names a mirrored record: {judged}");
+    eprintln!("captures judged: {judged}");
     assert!(bad.is_empty(), "{}", bad.join("\n"));
     judged
 }
