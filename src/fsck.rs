@@ -931,7 +931,7 @@ fn write_replay_io<T: FsckIo>(io: &mut T, planned: PlannedReplay) -> Result<Repl
         io.write_all_at(at, bytes)
             .map_err(|e| format!("replay $LogFile: write byte {at:#x}: {e}"))?;
     }
-    for &(record, _) in &plan.mft_records {
+    for &record in &plan.mirror_records {
         crate::mft_io::sync_mftmirr_record_io(io, record)?;
     }
     io.sync()
