@@ -330,17 +330,17 @@ pub(crate) fn lookup_indx_node(
     )
 }
 
-/// Visit every entry of an index node, in the order they are stored:
-/// `visit(name, file reference)` for each one that names a file, and the
-/// child VCNs are returned. An entry that does not parse, or a node that does
-/// not end with its last entry, is an error: a caller that saw no name in a
-/// node this accepted has seen all of it.
-fn walk_node(
-    buf: &[u8],
-    ih_start: usize,
-    limit: usize,
-    visit: &mut dyn FnMut(&[u16], u64),
-) -> Result<Vec<u64>, Error> {
+/// One entry of an index node: the name and file reference it holds, `None`
+/// for the node's last one, and the node below it.
+pub(crate) struct WalkedEntry {
+    pub name: Option<(Vec<u16>, u64)>,
+    pub child: Option<u64>,
+}
+
+/// Every entry of an index node, in the order they are stored. An entry that
+/// does not parse, or a node that does not end with its last entry, is an
+/// error: a name not in a node this accepted is not in that node.
+fn walk_node(buf: &[u8], ih_start: usize, limit: usize) -> Result<Vec<WalkedEntry>, Error> {
     if ih_start.saturating_add(INDEX_HEADER_SIZE) > limit || limit > buf.len() {
         return Err(Error::io("index node is too short for an index header"));
     }
@@ -353,7 +353,7 @@ fn walk_node(
     if first < INDEX_HEADER_SIZE || !first.is_multiple_of(8) {
         return Err(Error::io("index node's first entry is not at a boundary"));
     }
-    let mut children = Vec::new();
+    let mut entries = Vec::new();
     let mut cursor = ih_start + first;
     while cursor < end {
         if cursor.saturating_add(IE_KEY_START) > end {
@@ -369,13 +369,14 @@ fn walk_node(
             .checked_add(length)
             .filter(|&entry_end| length >= IE_KEY_START && entry_end <= end)
             .ok_or_else(|| Error::io(format!("malformed index entry at {cursor}")))?;
+        let mut child = None;
         if flags & IE_FLAG_HAS_SUBNODE != 0 {
             if length < IE_KEY_START + 8 {
                 return Err(Error::io(format!(
                     "index entry at {cursor} is too short for its child VCN"
                 )));
             }
-            children.push(u64::from_le_bytes(
+            child = Some(u64::from_le_bytes(
                 buf[entry_end - 8..entry_end].try_into().unwrap(),
             ));
         }
@@ -383,7 +384,8 @@ fn walk_node(
             if entry_end != end {
                 return Err(Error::io("index node holds entries past its last one"));
             }
-            return Ok(children);
+            entries.push(WalkedEntry { name: None, child });
+            return Ok(entries);
         }
         if key_length < FN_NAME_OFFSET || cursor + IE_KEY_START + key_length > entry_end {
             return Err(Error::io(format!(
@@ -392,17 +394,17 @@ fn walk_node(
         }
         let at = cursor + IE_FILE_REFERENCE;
         let reference = u64::from_le_bytes(buf[at..at + 8].try_into().unwrap());
-        visit(&entry_name(buf, cursor, length)?, reference);
+        entries.push(WalkedEntry {
+            name: Some((entry_name(buf, cursor, length)?, reference)),
+            child,
+        });
         cursor = entry_end;
     }
     Err(Error::io("index node has no LAST entry"))
 }
 
 /// [`walk_node`] over a directory record's `$INDEX_ROOT:$I30`.
-pub(crate) fn walk_index_root_node(
-    record: &[u8],
-    visit: &mut dyn FnMut(&[u16], u64),
-) -> Result<Vec<u64>, Error> {
+pub(crate) fn walk_index_root_node(record: &[u8]) -> Result<Vec<WalkedEntry>, Error> {
     let ir = attr_io::find_attribute(record, AttrType::IndexRoot, Some(stream::I30))
         .filter(|ir| ir.is_resident)
         .ok_or_else(|| Error::io("no resident $INDEX_ROOT:$I30"))?;
@@ -410,19 +412,16 @@ pub(crate) fn walk_index_root_node(
         .resident_value_offset
         .ok_or(Error::io("no value_offset"))? as usize;
     let ih_start = ir.attr_offset + value_offset + IR_INDEX_HEADER_OFFSET;
-    walk_node(record, ih_start, index_root_value_end(record, &ir)?, visit)
+    walk_node(record, ih_start, index_root_value_end(record, &ir)?)
 }
 
 /// [`walk_node`] over a clean (post-fixup) INDX block.
-pub(crate) fn walk_indx_node(
-    block: &[u8],
-    visit: &mut dyn FnMut(&[u16], u64),
-) -> Result<Vec<u64>, Error> {
+pub(crate) fn walk_indx_node(block: &[u8]) -> Result<Vec<WalkedEntry>, Error> {
     if block.len() < 4 || &block[..4] != b"INDX" {
         return Err(Error::io("not an INDX block (fixup missing?)"));
     }
     let start = crate::idx_block::INDX_INDEX_HEADER_OFFSET;
-    walk_node(block, start, block.len(), visit)
+    walk_node(block, start, block.len())
 }
 
 /// One located index entry inside an `$INDEX_ROOT`.

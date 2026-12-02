@@ -698,7 +698,7 @@ pub fn apply_in_place<D: BlockIo + ?Sized, J: BlockIo + ?Sized>(
 }
 
 /// Refuse to apply or resume `plan` on a device Windows is hibernated on, as
-/// it is or as the plan leaves it, or where that cannot be told of the second.
+/// it is or as the plan leaves it, or where either cannot be told.
 /// Windows may have been started and hibernated since the plan was made, or
 /// since an apply of it stopped. Writes nothing.
 pub fn refuse_hibernated<D: BlockIo + ?Sized>(

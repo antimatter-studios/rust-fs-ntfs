@@ -280,48 +280,31 @@ fn lookup_in_directory<T: BlockIo + ?Sized>(
     }
 }
 
-/// Look for `name`, an ASCII name in any letter case, among every entry of
-/// the root folder. `Ok(None)` only when the whole folder was read and no
-/// entry has it: every node of the index tree, and every other block the
-/// index's bitmap has in use. Neither `$UpCase` nor the order of the entries
-/// is relied on, which a search that compares names needs (#137).
-pub(crate) fn find_in_whole_root<T: BlockIo + ?Sized>(
+/// Compare `name`, an ASCII name, with an entry's, in any letter case. No
+/// `$UpCase` is read: NTFS folds no character outside ASCII into it.
+fn cmp_ascii_name(name: &str, entry: &[u16]) -> std::cmp::Ordering {
+    let fold = |unit: u16| match u8::try_from(unit) {
+        Ok(byte) if byte.is_ascii() => u16::from(byte.to_ascii_uppercase()),
+        _ => unit,
+    };
+    let name: Vec<u16> = name.encode_utf16().map(fold).collect();
+    name.iter().copied().cmp(entry.iter().copied().map(fold))
+}
+
+/// Look for `name`, an ASCII name in any letter case, in the root folder, by
+/// the way through its index that leads to it: the way Windows takes, a few
+/// blocks whatever the folder's size.
+///
+/// `Ok(None)` only when every block on the way was read in full and has the
+/// entries before the name before it, and the rest after, so that there is
+/// nowhere else for it to be. Blocks not on the way prove nothing and are not
+/// read. `$UpCase` is not needed (#137).
+pub(crate) fn find_in_root<T: BlockIo + ?Sized>(
     io: &mut T,
     name: &str,
 ) -> Result<Option<u64>, Error> {
-    let (_, dir_bytes) = read_directory_record_io(io, ROOT_RECORD_NUMBER)?;
-    if record_flags(&dir_bytes) & MFT_FLAG_DIRECTORY == 0 {
-        return Err(Error::io("the root folder's record is not a folder's"));
-    }
-    let mut found = None;
-    let mut visit = |entry: &[u16], reference: u64| {
-        let same = entry.len() == name.len()
-            && entry.iter().zip(name.bytes()).all(|(&unit, byte)| {
-                u8::try_from(unit).is_ok_and(|unit| unit.eq_ignore_ascii_case(&byte))
-            });
-        if same {
-            found = Some(reference);
-        }
-    };
-    let mut pending = index_io::walk_index_root_node(&dir_bytes, &mut visit)?;
-    let blocks = attr_io::find_attribute(&dir_bytes, AttrType::IndexAllocation, Some("$I30"));
-    if !pending.is_empty() || blocks.is_some() {
-        let ia = idx_block::load_for_directory_io(io, ROOT_RECORD_NUMBER)?;
-        let in_use = ia.allocated_block_vcns();
-        pending.extend(&in_use);
-        let mut visited = HashSet::new();
-        while let Some(vcn) = pending.pop() {
-            if in_use.binary_search(&vcn).is_err() {
-                return Err(Error::io(format!(
-                    "the root folder's index names VCN {vcn}, which is not in use"
-                )));
-            }
-            if visited.insert(vcn) {
-                let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
-                pending.extend(index_io::walk_indx_node(&block, &mut visit)?);
-            }
-        }
-    }
+    let found = find_in_root_index(io, name)
+        .map_err(|e| e.context("the root folder is damaged on the way to it"))?;
     let Some(reference) = found else {
         return Ok(None);
     };
@@ -329,6 +312,99 @@ pub(crate) fn find_in_whole_root<T: BlockIo + ?Sized>(
     let (_, record) = read_mft_record_io(io, record_number)?;
     refuse_if_stale(&record, record_number, (reference >> 48) as u16, name)?;
     Ok(Some(record_number))
+}
+
+fn find_in_root_index<T: BlockIo + ?Sized>(io: &mut T, name: &str) -> Result<Option<u64>, Error> {
+    let (_, dir_bytes) = read_directory_record_io(io, ROOT_RECORD_NUMBER)?;
+    if record_flags(&dir_bytes) & MFT_FLAG_DIRECTORY == 0 {
+        return Err(Error::io("record 5 is not a folder's"));
+    }
+    let mut node = index_io::walk_index_root_node(&dir_bytes)?;
+    let mut index = None;
+    let mut visited = HashSet::new();
+    loop {
+        // The first entry past the name, whose child holds what is before it.
+        let mut past: Option<Option<u64>> = None;
+        for entry in &node {
+            let order = match &entry.name {
+                None => std::cmp::Ordering::Less,
+                Some((entry_name, reference)) => match cmp_ascii_name(name, entry_name) {
+                    std::cmp::Ordering::Equal => return Ok(Some(*reference)),
+                    order => order,
+                },
+            };
+            match (order, past) {
+                (std::cmp::Ordering::Less, None) => past = Some(entry.child),
+                (std::cmp::Ordering::Greater, Some(_)) => {
+                    return Err(Error::io("the entries of an index node are out of order"))
+                }
+                _ => {}
+            }
+        }
+        let Some(vcn) = past.flatten() else {
+            return Ok(None);
+        };
+        if !visited.insert(vcn) {
+            return Err(Error::io(format!("a cycle at index VCN {vcn}")));
+        }
+        if index.is_none() {
+            index = Some(idx_block::load_for_directory_io(io, ROOT_RECORD_NUMBER)?);
+        }
+        let ia = index.as_ref().expect("loaded above");
+        if !ia.block_in_use(vcn) {
+            return Err(Error::io(format!(
+                "its index names VCN {vcn}, which is not in use"
+            )));
+        }
+        node = index_io::walk_indx_node(&idx_block::read_indx_block_io(io, ia, vcn)?)?;
+    }
+}
+
+/// The records whose own `$FILE_NAME` says they are `name`, an ASCII name in
+/// any letter case, in the root folder: for a root folder that cannot be
+/// searched. A record that does not read as one is passed over.
+pub(crate) fn records_named_in_root<T: BlockIo + ?Sized>(
+    io: &mut T,
+    name: &str,
+) -> Result<Vec<u64>, Error> {
+    let records = crate::mft_bitmap::locate_io(io)?.record_limit();
+    let mut found = Vec::new();
+    for number in 0..records {
+        let Ok((_, record)) = read_mft_record_io(io, number) else {
+            continue;
+        };
+        if record_flags(&record) & 1 == 0 {
+            continue;
+        }
+        let named = attr_io::iter_attributes(&record)
+            .filter(|a| a.type_code == AttrType::FileName as u32 && a.is_resident)
+            .any(|a| {
+                let Some(start) = attr_io::resident_value_start(&a) else {
+                    return false;
+                };
+                let Some(value) = record.get(start..a.attr_offset + a.attr_length) else {
+                    return false;
+                };
+                let (Some(parent), Some(&units)) = (value.get(..6), value.get(0x40)) else {
+                    return false;
+                };
+                let Some(units) = value.get(0x42..0x42 + 2 * units as usize) else {
+                    return false;
+                };
+                let units: Vec<u16> = units
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                parent == [ROOT_RECORD_NUMBER as u8, 0, 0, 0, 0, 0]
+                    && cmp_ascii_name(name, &units).is_eq()
+            });
+        if named {
+            // An extension record holds a name for its base record.
+            let base = attr_io::read_u64_le(&record, 0x20).unwrap_or(0) & 0x0000_FFFF_FFFF_FFFF;
+            found.push(if base == 0 { number } else { base });
+        }
+    }
+    Ok(found)
 }
 
 /// The first `len` bytes of a file's unnamed `$DATA`, as they are on disk:

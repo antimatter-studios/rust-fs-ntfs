@@ -3023,6 +3023,12 @@ impl IndexBlockAllocator {
                 self.index
             )));
         }
+        if block != 0 && self.ia.params.cluster_size > self.ia.block_size {
+            return Err(Error::refused(
+                "growing an index whose blocks are smaller than the volume's clusters is not \
+                 supported (#704)",
+            ));
+        }
         let byte = usize::try_from(block / 8).map_err(|_| "index block does not fit usize")?;
         let vcn = block * self.clusters;
         if reused.is_none() {
@@ -8674,7 +8680,7 @@ fn clear_index_block_bits_of(
             as usize;
     let length = bitmap.resident_value_length.unwrap_or(0) as usize;
     for &vcn in vcns {
-        let block = vcn * ia.params.cluster_size / ia.block_size;
+        let block = vcn * ia.vcn_unit() / ia.block_size;
         let byte = (block / 8) as usize;
         if byte >= length {
             return Err(Error::io(format!(
