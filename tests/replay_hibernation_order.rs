@@ -28,6 +28,10 @@ struct Disk {
     writes: Vec<(u64, Vec<u8>)>,
     /// How many writes had been made at each sync.
     syncs: Vec<usize>,
+    /// The power goes half way through a write that starts here.
+    cut_at: Option<u64>,
+    /// How many reads were of one byte.
+    byte_reads: usize,
 }
 
 impl Disk {
@@ -72,6 +76,7 @@ impl Disk {
 
 impl BlockIo for Disk {
     fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
+        self.byte_reads += usize::from(buf.len() == 1);
         for (i, byte) in buf.iter_mut().enumerate() {
             let at = offset + i as u64;
             let within = (at % BLOCK as u64) as usize;
@@ -83,6 +88,10 @@ impl BlockIo for Disk {
         Ok(())
     }
     fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), String> {
+        if self.cut_at == Some(offset) {
+            self.put(offset, &buf[..buf.len() / 2]);
+            return Err("the power went".into());
+        }
         self.put(offset, buf);
         self.writes.push((offset, buf.to_vec()));
         Ok(())
@@ -422,7 +431,9 @@ fn a_cut_that_lost_a_root_folder_block_is_replayed() {
         for &i in &kept {
             cut.put(capture.whole.writes[i].0, &capture.whole.writes[i].1);
         }
-        if sees_hibernation(&cut).is_none() {
+        let looked = fs_ntfs::read::resolve_path(&mut cut.clone(), "/hiberfil.sys");
+        let kind = looked.expect_err("there is no hiberfil.sys").kind();
+        if kind != fs_ntfs::error::Kind::NotFound {
             unreadable += 1;
             replayed(&format!("cut {unreadable}"), &capture, &cut);
         }
@@ -473,12 +484,7 @@ fn hibernation_only_the_replay_shows_is_refused() {
             };
             with_header(&mut disk, &target, header);
             add_in_log(&mut disk, &capture.whole, &target);
-            let expect = if lost == Some(true) {
-                None
-            } else {
-                Some(false)
-            };
-            assert_eq!(sees_hibernation(&disk), expect, "{what}: on disk");
+            assert_eq!(sees_hibernation(&disk), Some(false), "{what}: on disk");
             let after = replayed_unhibernated(&disk, &target, header);
             assert!(after.is_none_or(|seen| seen), "{what}: replayed");
             refused(&format!("{what}, {lost:?}"), &disk, &["hibernated on this"]);
@@ -515,26 +521,121 @@ fn hibernation_only_the_disk_shows_is_refused() {
     }
 }
 
+/// The root folder cannot be searched and the log is clean. `$MFT`, read
+/// whole, shows there is no `hiberfil.sys`; damaged, it does not.
+#[test]
+fn an_unreadable_root_folder_is_no_refusal_when_mft_shows_no_hiberfil() {
+    let capture = Capture::new();
+    let mut disk = capture.whole.clone();
+    disk.put(LOST, &[0; BLOCK]);
+    disk.writes.clear();
+    assert_eq!(sees_hibernation(&disk), Some(false));
+    for (how, open) in OPENS {
+        open(&mut disk.clone()).unwrap_or_else(|e| panic!("{how}: {e}"));
+    }
+    // $MFT's bitmap is read once, not a byte for each record.
+    let mut counted = disk.clone();
+    counted.byte_reads = 0;
+    fsck::hibernation_io(&mut counted).unwrap();
+    assert_eq!(counted.byte_reads, 0);
+    let mut damaged = disk.clone();
+    damage_a_record(&capture, &mut damaged);
+    refused(
+        "a damaged record",
+        &damaged,
+        &["may be hibernated", "the root folder is damaged", "copy"],
+    );
+    // Torn, not marked: its update sequence does not fit.
+    let mut torn = disk.clone();
+    let at = record_at(&mut torn, 5) + 510;
+    torn.put(at, &[0xEE, 0xEE]);
+    refused("the root's own record torn", &torn, &["may be hibernated"]);
+    // An attribute that runs on past its record, in a record that is in use.
+    let target = target(&capture.whole, "f0000064.bin");
+    let mut cut_short = disk.clone();
+    let at = record_of(&capture, &mut cut_short, &target);
+    let mut record = cut_short.fixed(at, 1024);
+    let first = u16_at(&record, 0x14);
+    record[first + 4..first + 8].copy_from_slice(&0x7000u32.to_le_bytes());
+    cut_short.put_fixed(at, record);
+    refused(
+        "a record that does not parse",
+        &cut_short,
+        &["may be hibernated"],
+    );
+    // Named in $MFT: not absent, whatever its header.
+    for header in [&b"hibr"[..], b"wake"] {
+        let mut named = disk.clone();
+        with_header(&mut named, &target, header);
+        name_record(&capture, &mut named, &target);
+        assert_ne!(sees_hibernation(&named), Some(false));
+        refused("named in $MFT", &named, &["hibernated"]);
+    }
+}
+
+/// What counts in `$MFT` as a `hiberfil.sys` in the root: a name in any record
+/// in use, an extension record's too; not a free record's, nor a name in
+/// another folder.
+#[test]
+fn only_a_name_in_use_in_the_root_keeps_mft_from_showing_there_is_none() {
+    let capture = Capture::new();
+    let target = target(&capture.whole, "f0000064.bin");
+    let mut lost = capture.whole.clone();
+    lost.put(LOST, &[0; BLOCK]);
+    let mut named = capture.whole.clone();
+    name_record(&capture, &mut named, &target);
+    let from = record_of(&capture, &mut named, &target);
+    let record = named.fixed(from, 1024);
+    // A record slot $MFT has that neither its bitmap nor its flag has in use.
+    let bitmap = fs_ntfs::mft_bitmap::locate_io(&mut lost).unwrap();
+    let free = fs_ntfs::mft_bitmap::find_free_record_io(&mut lost, &bitmap, 24)
+        .unwrap()
+        .expect("a free record");
+    let slot = record_at(&mut lost, free);
+    assert_eq!(sees_hibernation(&lost), Some(false));
+    for (case, in_use, base, folder, proven) in [
+        ("an extension record", 1u16, target.reference, 5u64, false),
+        ("a base record", 1, 0, 5, false),
+        ("a free record", 0, 0, 5, true),
+        ("another folder", 1, 0, 25, true),
+        (
+            "a folder numbered 5 in its low bytes only",
+            1,
+            0,
+            5 | 1 << 40,
+            true,
+        ),
+    ] {
+        let mut disk = lost.clone();
+        let mut record = record.clone();
+        record[0x16..0x18].copy_from_slice(&in_use.to_le_bytes());
+        record[0x20..0x28].copy_from_slice(&base.to_le_bytes());
+        record[0x2c..0x30].copy_from_slice(&(free as u32).to_le_bytes());
+        let mut attr = u16_at(&record, 0x14);
+        while record[attr] != 0x30 {
+            attr += u16_at(&record, attr + 4);
+        }
+        let name = attr + u16_at(&record, attr + 0x14);
+        record[name..name + 8].copy_from_slice(&(folder | 5 << 48).to_le_bytes());
+        disk.put_fixed(slot, record);
+        let seen = sees_hibernation(&disk);
+        assert_eq!(seen == Some(false), proven, "{case}: {seen:?}");
+    }
+}
+
 #[test]
 fn an_unreadable_root_folder_with_a_log_that_cannot_be_replayed_is_refused() {
     let capture = Capture::new();
     let mut disk = capture.metadata_landed(true);
     disk.put(ADDS_D063 + 0x800, &[0xA5; 64]);
     disk.put(ADDS_D063 + 0x9fe, &[0xA5; 2]);
+    refused("a torn log page", &disk, &["replayed in full"]);
+    damage_a_record(&capture, &mut disk);
     refused(
-        "a torn log page",
+        "a torn log page and a damaged record",
         &disk,
         &["may be hibernated", "replayed in full"],
     );
-}
-
-#[test]
-fn an_unreadable_root_folder_with_a_clean_log_is_refused() {
-    let capture = Capture::new();
-    let mut disk = capture.whole.clone();
-    disk.put(LOST, &[0; BLOCK]);
-    disk.writes.clear();
-    refused("a clean log", &disk, &["may be hibernated"]);
 }
 
 /// The log can be replayed, and what it leaves names a `hiberfil.sys` whose
@@ -632,8 +733,32 @@ fn with_hiberfil(capture: &Capture, header: &[u8]) -> Disk {
     let mut disk = capture.whole.clone();
     with_header(&mut disk, &target, header);
     add_on_disk(&mut disk, &target);
+    name_record(capture, &mut disk, &target);
     disk.writes.clear();
     disk
+}
+
+/// Make the file's own MFT record say it is `hiberfil.sys`, in the root.
+fn name_record(capture: &Capture, disk: &mut Disk, target: &Target) {
+    let at = record_of(capture, disk, target);
+    let mut record = disk.fixed(at, 1024);
+    let mut attr = u16_at(&record, 0x14);
+    while record[attr] != 0x30 {
+        attr += u16_at(&record, attr + 4);
+    }
+    let name = attr + u16_at(&record, attr + 0x14);
+    record[name..name + 8].copy_from_slice(&(5u64 | 5 << 48).to_le_bytes());
+    for (i, unit) in "HiberFil.sys".encode_utf16().enumerate() {
+        record[name + 0x42 + 2 * i..name + 0x44 + 2 * i].copy_from_slice(&unit.to_le_bytes());
+    }
+    disk.put_fixed(at, record);
+}
+
+/// Damage `$BadClus`'s record, which the replay does not write, so that `$MFT` no longer proves what it does not hold.
+fn damage_a_record(capture: &Capture, disk: &mut Disk) {
+    let at = record_at(disk, 8);
+    assert!(!capture.whole.writes.iter().any(|(w, _)| *w == at));
+    disk.put(at, b"BAAD");
 }
 
 /// Where record `number` of `$MFT` is, for the records at its start.
@@ -805,7 +930,9 @@ mod saved_plan {
     use fs_ntfs::repair_journal::{
         apply_in_place, apply_in_place_observed, resume_in_place, ApplyObserver, ApplyProgress,
     };
-    use fs_ntfs::repair_plan::{load_plan, plan_in_place_io, save_plan, SavedPlan};
+    use fs_ntfs::repair_plan::{
+        load_plan, plan_in_place_io, save_plan, PlanUnit, PlannedWrite, SavedPlan,
+    };
 
     fn plan(disk: &Disk) -> SavedPlan {
         let mut disk = disk.clone();
@@ -891,20 +1018,219 @@ mod saved_plan {
         std::fs::remove_file(path).unwrap();
     }
 
-    /// Not applied where the disk cannot be searched, though the plan would
-    /// repair that: `fsck` with a replay plans it again and looks at more.
     #[test]
-    fn a_plan_is_not_applied_to_an_unreadable_root_folder() {
+    fn a_plan_that_repairs_a_lost_root_folder_block_is_applied_and_resumed() {
         let capture = Capture::new();
         let cut = capture.metadata_landed(true);
         let plan = plan(&cut);
-        let mut disk = cut.clone();
-        disk.writes.clear();
+        for stop in [false, true] {
+            let mut disk = cut.clone();
+            let (path, mut journal) = journal();
+            if stop {
+                let mut stop = StopAfterOne(0);
+                apply_in_place_observed(&plan, [0; 32], &mut disk, &mut journal, &mut stop)
+                    .expect_err("stopped");
+                drop(journal);
+                journal = PathIo::open_rw(std::path::Path::new(&path)).unwrap();
+                resume_in_place(&plan, [0; 32], &mut disk, &mut journal).expect("resume");
+            } else {
+                apply_in_place(&plan, [0; 32], &mut disk, &mut journal).expect("apply");
+            }
+            assert_eq!(sees_hibernation(&disk), Some(false));
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    /// Where `$MFT` does not prove it either, a plan is not applied.
+    #[test]
+    fn a_plan_is_not_applied_to_an_unreadable_root_folder() {
+        let capture = Capture::new();
+        let mut cut = capture.metadata_landed(true);
+        let plan = plan(&cut);
+        damage_a_record(&capture, &mut cut);
+        cut.writes.clear();
         let (path, mut journal) = journal();
-        let e = apply_in_place(&plan, [0; 32], &mut disk, &mut journal).expect_err("applied");
+        let e = apply_in_place(&plan, [0; 32], &mut cut, &mut journal).expect_err("applied");
         assert!(e.to_string().contains("may be hibernated"), "{e}");
-        assert!(disk.writes.is_empty(), "the apply wrote to the volume");
+        assert!(cut.writes.is_empty(), "the apply wrote to the volume");
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// The apply of `plan` to the capture, cut half way through the root
+    /// folder block, with `$MFT` unable to prove anything.
+    fn cut_in_the_block(capture: &Capture) -> (SavedPlan, Disk, String) {
+        let mut disk = capture.before.clone();
+        let plan = plan(&disk);
+        disk.cut_at = Some(LOST);
+        let (path, mut journal) = journal();
+        let e = apply_in_place(&plan, [0; 32], &mut disk, &mut journal).expect_err("cut");
+        assert!(e.to_string().contains("the power went"), "{e}");
+        disk.cut_at = None;
+        damage_a_record(capture, &mut disk);
+        disk.writes.clear();
+        (plan, disk, path)
+    }
+
+    /// Every write of the block's unit landed but the block itself, which is
+    /// half there.
+    fn tear_after_the_rest(plan: &SavedPlan, disk: &mut Disk) {
+        let unit = plan
+            .units
+            .iter()
+            .find(|unit| unit.writes.iter().any(|w| w.offset == LOST))
+            .expect("the plan writes the block");
+        for write in &unit.writes {
+            if write.offset != LOST {
+                disk.put(write.offset, &write.after);
+            }
+        }
+        assert_eq!(sees_hibernation(disk), None, "the block is torn");
+    }
+
+    #[test]
+    fn a_plan_cut_in_the_block_that_would_list_hiberfil_is_resumed() {
+        let capture = Capture::new();
+        let (plan, mut disk, path) = cut_in_the_block(&capture);
+        tear_after_the_rest(&plan, &mut disk);
+        let mut journal = PathIo::open_rw(std::path::Path::new(&path)).unwrap();
+        resume_in_place(&plan, [0; 32], &mut disk, &mut journal).expect("resume");
+        assert_eq!(sees_hibernation(&disk), Some(false));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// A plan of two units, the first of which leaves the root folder block
+    /// that would list `hiberfil.sys` unreadable and the second whole again,
+    /// applied up to between them, with `$MFT` unable to prove anything.
+    fn cut_between_units(capture: &Capture, start: &Disk) -> (SavedPlan, Disk, String) {
+        let mut disk = start.clone();
+        let found = disk.read(LOST, BLOCK);
+        let block = capture.whole.clone().read(LOST, BLOCK);
+        let unit = |before: &[u8], after: &[u8]| PlanUnit {
+            writes: vec![PlannedWrite {
+                offset: LOST,
+                before: before.to_vec(),
+                after: after.to_vec(),
+            }],
+        };
+        let mut plan = plan(&capture.whole);
+        plan.units = vec![unit(&found, &[0xAA; BLOCK]), unit(&[0xAA; BLOCK], &block)];
+        plan.clear_dirty_from = None;
+        let (path, mut journal) = journal();
+        apply_in_place_observed(
+            &plan,
+            [0; 32],
+            &mut disk,
+            &mut journal,
+            &mut StopAfterOne(0),
+        )
+        .expect_err("stopped");
+        damage_a_record(capture, &mut disk);
+        disk.writes.clear();
+        assert_eq!(sees_hibernation(&disk), None, "the block is unreadable");
+        (plan, disk, path)
+    }
+
+    fn resume(plan: &SavedPlan, disk: &mut Disk, path: &str) -> Result<(), String> {
+        let mut journal = PathIo::open_rw(std::path::Path::new(path)).unwrap();
+        resume_in_place(plan, [0; 32], disk, &mut journal)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn a_plan_cut_between_units_is_resumed_when_it_made_the_block_unreadable() {
+        let capture = Capture::new();
+        let (plan, mut disk, path) = cut_between_units(&capture, &capture.whole);
+        resume(&plan, &mut disk, &path).expect("resume");
+        assert_eq!(sees_hibernation(&disk), Some(false));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Refused as before: hibernated since; what the plan has left to write
+    /// does not make it readable; or the block was unreadable before the plan
+    /// wrote anything.
+    #[test]
+    fn a_plan_cut_between_units_is_not_resumed_otherwise() {
+        let capture = Capture::new();
+        let target = target(&capture.whole, "f0000064.bin");
+        for what in [
+            "hibernated",
+            "its own header",
+            "not made readable",
+            "not its doing",
+        ] {
+            let mut start = capture.whole.clone();
+            match what {
+                "its own header" => {
+                    // Listed by the block as the plan found it, and not
+                    // hibernated then.
+                    with_header(&mut start, &target, b"wake");
+                    add_on_disk(&mut start, &target);
+                }
+                "not its doing" => start.put(LOST, &[0; BLOCK]),
+                _ => {}
+            }
+            let (mut plan, mut disk, path) = cut_between_units(&capture, &start);
+            match what {
+                "hibernated" => {
+                    with_header(&mut disk, &target, b"hibr");
+                    let mut named = capture.whole.clone();
+                    name_record(&capture, &mut named, &target);
+                    let from = record_of(&capture, &mut named, &target);
+                    let record = named.read(from, 1024);
+                    let to = record_at(&mut disk, 20);
+                    disk.put(to, &record);
+                }
+                "its own header" => with_header(&mut disk, &target, b"hibr"),
+                "not made readable" => plan.units[1].writes[0].after = vec![0xAB; BLOCK],
+                _ => {}
+            }
+            let e = resume(&plan, &mut disk, &path).expect_err(what);
+            assert!(disk.writes.is_empty(), "{what}: {e}");
+            assert!(e.contains("hibernated"), "{what}: {e}");
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    /// Not trusted: `$UpCase` aside, nothing on the way but what this plan was
+    /// writing may be damaged, nor may the block hold anything else.
+    #[test]
+    fn a_plan_cut_in_that_block_is_not_resumed_over_other_damage() {
+        let capture = Capture::new();
+        for what in [
+            "the allocation's blocks elsewhere",
+            "the block changed",
+            "hibernated",
+        ] {
+            let (plan, mut disk, path) = cut_in_the_block(&capture);
+            tear_after_the_rest(&plan, &mut disk);
+            match what {
+                "the block changed" => disk.put(LOST + 100, &[0xEE; 8]),
+                "hibernated" => {
+                    // A record this plan does not write, so that only the look
+                    // for hibernation can refuse.
+                    let target = target(&capture.whole, "f0000064.bin");
+                    with_header(&mut disk, &target, b"hibr");
+                    let mut named = capture.whole.clone();
+                    name_record(&capture, &mut named, &target);
+                    let from = record_of(&capture, &mut named, &target);
+                    let record = named.read(from, 1024);
+                    let to = record_at(&mut disk, 20);
+                    disk.put(to, &record);
+                }
+                _ => {
+                    let at = record_at(&mut disk, 5);
+                    disk.put(at, b"BAAD");
+                }
+            }
+            let mut journal = PathIo::open_rw(std::path::Path::new(&path)).unwrap();
+            let e = resume_in_place(&plan, [0; 32], &mut disk, &mut journal).expect_err(what);
+            assert!(disk.writes.is_empty(), "{what}: {e}");
+            if what == "hibernated" {
+                assert!(e.to_string().contains("hibernated on this"), "{e}");
+            }
+            std::fs::remove_file(path).unwrap();
+        }
     }
 }
 
@@ -1100,20 +1426,6 @@ fn a_damaged_block_not_on_the_way_is_no_refusal() {
     assert_eq!(sees_hibernation(&hibernated), Some(true));
 }
 
-/// A refusal because the folder is damaged says that it is.
-#[test]
-fn a_damaged_block_on_the_way_is_named() {
-    let capture = Capture::new();
-    let mut disk = capture.whole.clone();
-    disk.put(LOST, &[0; BLOCK]);
-    disk.writes.clear();
-    refused(
-        "a damaged block",
-        &disk,
-        &["may be hibernated", "the root folder is damaged"],
-    );
-}
-
 /// The folder cannot be searched, and the log does not name `hiberfil.sys`,
 /// but the file's own MFT record does.
 #[test]
@@ -1123,18 +1435,7 @@ fn hibernation_only_the_files_own_record_shows_is_refused() {
     for (header, hibernated) in [(b"hibr", true), (b"wake", false)] {
         let mut disk = capture.metadata_landed(true);
         with_header(&mut disk, &target, header);
-        let at = record_of(&capture, &mut disk, &target);
-        let mut record = disk.fixed(at, 1024);
-        let mut attr = u16_at(&record, 0x14);
-        while record[attr] != 0x30 {
-            attr += u16_at(&record, attr + 4);
-        }
-        let name = attr + u16_at(&record, attr + 0x14);
-        record[name..name + 8].copy_from_slice(&(5u64 | 5 << 48).to_le_bytes());
-        for (i, unit) in "HiberFil.sys".encode_utf16().enumerate() {
-            record[name + 0x42 + 2 * i..name + 0x44 + 2 * i].copy_from_slice(&unit.to_le_bytes());
-        }
-        disk.put_fixed(at, record);
+        name_record(&capture, &mut disk, &target);
         if hibernated {
             refused("its own record", &disk, &["hibernated on this"]);
         } else {
