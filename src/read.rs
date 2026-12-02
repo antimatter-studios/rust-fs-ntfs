@@ -1971,6 +1971,87 @@ pub fn read_dir_entries_every_block<T: BlockIo + ?Sized>(
     read_dir_entries_with(io, dir_record, true)
 }
 
+/// A directory's names as salvage reads them: those the tree reaches, and those
+/// only a block a power cut left allocated and unreachable still holds (a name
+/// removed since, or one the live copy also has). A name found only in such a
+/// block is kept unless its target record is in use with another sequence number
+/// (the slot has been reused, so the name is another file's past), and a name
+/// the live part already has is not listed twice. Nothing is hidden because the
+/// tree no longer reaches it, which is why this and not [`read_dir_entries`] is
+/// what the salvage readers (the file API, the layers) list.
+pub fn read_dir_entries_for_salvage<T: BlockIo + ?Sized>(
+    io: &mut T,
+    dir_record: u64,
+) -> Result<Vec<DirEntry>, Error> {
+    let live = read_dir_entries_with(io, dir_record, false).ok();
+    let every = read_dir_entries_with_sequences(io, dir_record)?;
+    let mut out: Vec<DirEntry> = live.clone().unwrap_or_default();
+    let mut seen: std::collections::HashSet<(String, u64)> = out
+        .iter()
+        .map(|e| (e.name.clone(), e.record_number))
+        .collect();
+    for (entry, sequence) in every {
+        let key = (entry.name.clone(), entry.record_number);
+        if live.is_some() && seen.contains(&key) {
+            continue;
+        }
+        if sequence != 0 {
+            if let Ok((_, record)) = read_mft_record_io(io, entry.record_number) {
+                let in_use = record_flags(&record) & crate::mft_io::MFT_FLAG_IN_USE != 0;
+                if in_use && crate::mft_io::record_sequence(&record) != sequence {
+                    continue;
+                }
+            }
+        }
+        seen.insert(key);
+        out.push(entry);
+    }
+    Ok(out)
+}
+
+/// Every entry of every allocated block (and the root's), each with the sequence
+/// number its file reference carries.
+fn read_dir_entries_with_sequences<T: BlockIo + ?Sized>(
+    io: &mut T,
+    dir_record: u64,
+) -> Result<Vec<(DirEntry, u16)>, Error> {
+    let (_, dir_bytes) = read_directory_record_io(io, dir_record)?;
+    if record_flags(&dir_bytes) & MFT_FLAG_DIRECTORY == 0 {
+        return Err(Error::not_directory(format!(
+            "read_dir_entries: record {dir_record} is not a directory"
+        )));
+    }
+    let mut raw = Vec::new();
+    index_io::collect_index_root_entries(&dir_bytes, &mut raw)?;
+    let ir_flags = index_io::index_root_flags(&dir_bytes).ok_or_else(|| {
+        Error::io(format!(
+            "directory record {dir_record} has no readable $INDEX_ROOT"
+        ))
+    })?;
+    if ir_flags & IH_FLAG_HAS_SUBNODES != 0 {
+        let ia = idx_block::load_for_directory_io(io, dir_record)?;
+        for vcn in ia.allocated_block_vcns() {
+            let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
+            index_io::collect_indx_block_entries(&block, &mut raw)?;
+        }
+    }
+    const FN_IS_DIRECTORY: u32 = 0x1000_0000;
+    Ok(raw
+        .into_iter()
+        .filter(|e| e.namespace != 2)
+        .map(|e| {
+            (
+                DirEntry {
+                    name: e.name,
+                    record_number: e.file_record_number,
+                    is_dir: e.file_attributes & FN_IS_DIRECTORY != 0,
+                },
+                e.sequence,
+            )
+        })
+        .collect())
+}
+
 fn read_dir_entries_with<T: BlockIo + ?Sized>(
     io: &mut T,
     dir_record: u64,

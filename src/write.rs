@@ -405,7 +405,7 @@ fn security_id_is_defined_io<T: BlockIo + ?Sized>(
             .map_err(|e| e.context("reading $Secure:$SII"))?;
     if has_blocks {
         let ia = idx_block::load_index_io(io, SECURE_RECORD, crate::mkfs::stream::SII)?;
-        for vcn in ia.allocated_block_vcns() {
+        for vcn in ia.tree_block_vcns(io)? {
             let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
             index_io::collect_view_indx_block_keys(&block, &mut keys)?;
         }
