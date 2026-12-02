@@ -1806,6 +1806,26 @@ impl IndexNode {
         Ok(())
     }
 
+    /// As [`IndexNode::route_split`], for a child whose halves are both new
+    /// blocks: the left half is at `new_left_vcn`, and `old_vcn`, which no
+    /// entry routes to afterwards, is left untouched for the caller to retire.
+    pub(crate) fn route_split_copying(
+        &mut self,
+        separator: Vec<u8>,
+        old_vcn: u64,
+        new_left_vcn: u64,
+        right_vcn: u64,
+    ) -> Result<(), Error> {
+        self.route_split(separator, old_vcn, right_vcn)?;
+        let at = self
+            .entries
+            .iter()
+            .position(|e| e.child == Some(old_vcn))
+            .ok_or_else(|| Error::io("the split's separator lost its child"))?;
+        self.entries[at].child = Some(new_left_vcn);
+        Ok(())
+    }
+
     /// Split around the middle entry. See [`SplitNode`].
     pub(crate) fn split(mut self) -> Result<SplitNode, Error> {
         if self.entries.len() < 2 {
