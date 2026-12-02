@@ -27,6 +27,28 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
+/// What a scan does to its archive: a [`File`] everywhere but in the tests
+/// that record the order of the writes and the syncs.
+trait ArchiveFile: Read + Write + Seek {
+    fn set_len(&mut self, len: u64) -> io::Result<()>;
+    fn sync_data(&mut self) -> io::Result<()>;
+    fn sync_all(&mut self) -> io::Result<()>;
+}
+
+impl ArchiveFile for File {
+    fn set_len(&mut self, len: u64) -> io::Result<()> {
+        File::set_len(self, len)
+    }
+
+    fn sync_data(&mut self) -> io::Result<()> {
+        File::sync_data(self)
+    }
+
+    fn sync_all(&mut self) -> io::Result<()> {
+        File::sync_all(self)
+    }
+}
+
 /// The archive's first eight bytes.
 pub const ARCHIVE_MAGIC: [u8; 8] = *b"NTRESCUE";
 /// The archive layout this module writes. A reader refuses any other.
@@ -304,6 +326,14 @@ pub fn scan<S: RescueSource + ?Sized>(
     archive: &mut File,
     options: ScanOptions,
 ) -> Result<ScanReport, String> {
+    scan_into(source, archive, options)
+}
+
+fn scan_into<S: RescueSource + ?Sized>(
+    source: &mut S,
+    archive: &mut dyn ArchiveFile,
+    options: ScanOptions,
+) -> Result<ScanReport, String> {
     let size = source.size();
     if size == 0 {
         return Err(EMPTY_SOURCE.into());
@@ -349,6 +379,14 @@ pub fn scan<S: RescueSource + ?Sized>(
 pub fn resume<S: RescueSource + ?Sized>(
     source: &mut S,
     archive: &mut File,
+    options: ScanOptions,
+) -> Result<ScanReport, String> {
+    resume_into(source, archive, options)
+}
+
+fn resume_into<S: RescueSource + ?Sized>(
+    source: &mut S,
+    archive: &mut dyn ArchiveFile,
     options: ScanOptions,
 ) -> Result<ScanReport, String> {
     if let Some(given) = options.sector_size {
@@ -420,7 +458,7 @@ pub fn resume<S: RescueSource + ?Sized>(
 /// skipped: an unreadable sector is no difference.
 fn compare_retained<S: RescueSource + ?Sized>(
     source: &mut S,
-    archive: &mut File,
+    archive: &mut dyn ArchiveFile,
     records: &[ArchivedRecord],
     options: ScanOptions,
     sector: u32,
@@ -511,7 +549,7 @@ fn missing(held: &[ArchivedRecord], start: u64, end: u64) -> Vec<(u64, u64)> {
 /// records hold come from the archive, and only the rest from the source.
 struct Archived<'a, S: ?Sized> {
     source: &'a mut S,
-    archive: &'a mut File,
+    archive: &'a mut dyn ArchiveFile,
     /// The archive's data records, sorted by offset.
     held: &'a [ArchivedRecord],
 }
@@ -811,7 +849,7 @@ fn retry_by_sector<S: RescueSource + ?Sized>(
 /// current unreadable span until it ends so adjacent sectors of one class
 /// become one.
 struct Records<'a> {
-    archive: &'a mut File,
+    archive: &'a mut dyn ArchiveFile,
     /// The class of space the records being made are in.
     class: RangeClass,
     pending: Option<(u64, u64, RangeClass)>,
@@ -819,7 +857,7 @@ struct Records<'a> {
 }
 
 impl<'a> Records<'a> {
-    fn new(archive: &'a mut File, size: u64) -> Self {
+    fn new(archive: &'a mut dyn ArchiveFile, size: u64) -> Self {
         Self {
             archive,
             class: RangeClass::Unclassified,
@@ -893,7 +931,7 @@ impl<'a> Records<'a> {
     }
 }
 
-fn write_header(archive: &mut File, sector_size: u32, size: u64) -> Result<(), String> {
+fn write_header(archive: &mut dyn ArchiveFile, sector_size: u32, size: u64) -> Result<(), String> {
     let mut head = [0u8; HEADER_LEN];
     head[0..8].copy_from_slice(&ARCHIVE_MAGIC);
     head[8..12].copy_from_slice(&ARCHIVE_VERSION.to_le_bytes());
@@ -1276,6 +1314,112 @@ thread_local! {
 #[doc(hidden)]
 pub fn set_before_export_rename(hook: Option<ExportRenameHook>) {
     BEFORE_EXPORT_RENAME.with(|slot| *slot.borrow_mut() = hook);
+}
+
+/// The scan and the resume over a recorded archive, for the tests that check
+/// each sync's place among the writes. Not built into a release.
+#[cfg(feature = "harness")]
+#[doc(hidden)]
+pub mod recorded {
+    use super::{ArchiveFile, File, RescueSource, ScanOptions, ScanReport};
+    use std::io::{self, Read, Seek, SeekFrom, Write};
+
+    /// What was done to an archive, in order.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Step {
+        Write { offset: u64, len: u64 },
+        SetLen(u64),
+        SyncData,
+        SyncAll,
+    }
+
+    /// An archive that records its writes, and its syncs without making them.
+    pub struct Archive {
+        file: File,
+        pub steps: Vec<Step>,
+        /// The sync, counted from 0, that fails.
+        pub fails: Option<usize>,
+        syncs: usize,
+    }
+
+    impl Archive {
+        pub fn new(file: File) -> Self {
+            Self {
+                file,
+                steps: Vec::new(),
+                fails: None,
+                syncs: 0,
+            }
+        }
+
+        fn sync(&mut self, step: Step) -> io::Result<()> {
+            let at = self.syncs;
+            self.syncs += 1;
+            self.steps.push(step);
+            if self.fails == Some(at) {
+                return Err(io::Error::other("injected sync failure"));
+            }
+            Ok(())
+        }
+    }
+
+    impl Read for Archive {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.file.read(buf)
+        }
+    }
+
+    impl Seek for Archive {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.file.seek(to)
+        }
+    }
+
+    impl Write for Archive {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let offset = self.file.stream_position()?;
+            let len = self.file.write(buf)? as u64;
+            self.steps.push(Step::Write { offset, len });
+            Ok(len as usize)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.file.flush()
+        }
+    }
+
+    impl ArchiveFile for Archive {
+        fn set_len(&mut self, len: u64) -> io::Result<()> {
+            self.steps.push(Step::SetLen(len));
+            self.file.set_len(len)
+        }
+
+        fn sync_data(&mut self) -> io::Result<()> {
+            self.sync(Step::SyncData)
+        }
+
+        fn sync_all(&mut self) -> io::Result<()> {
+            self.sync(Step::SyncAll)
+        }
+    }
+
+    /// [`super::scan`] into a recorded archive.
+    pub fn scan<S: RescueSource + ?Sized>(
+        source: &mut S,
+        archive: &mut Archive,
+        options: ScanOptions,
+    ) -> Result<ScanReport, String> {
+        super::scan_into(source, archive, options)
+    }
+
+    /// [`super::resume`] of a recorded archive.
+    pub fn resume<S: RescueSource + ?Sized>(
+        source: &mut S,
+        archive: &mut Archive,
+        options: ScanOptions,
+    ) -> Result<ScanReport, String> {
+        super::resume_into(source, archive, options)
+    }
 }
 
 /// Write `report`'s missing spans to the error manifest at `path` through a
