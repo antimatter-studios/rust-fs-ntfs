@@ -127,8 +127,8 @@ fn a_directory_past_one_index_level_is_emptied_and_removed() {
         read::resolve_path(&mut io, "/d").is_err(),
         "/d is still found"
     );
-    // A create and an unlink a name: a sync each at least.
-    io.finish(2 * FILES as u64);
+    // What the driver asks for over these writes.
+    io.finish(4_970);
     let (ntfs, mut reader) = common::open(&img);
     assert!(
         !common::list_names(&ntfs, &mut reader, "/")

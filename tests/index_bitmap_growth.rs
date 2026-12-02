@@ -107,8 +107,8 @@ fn one_directory_grows_past_sixty_four_index_blocks() {
                 .expect("write content");
         }
     }
-    // A create a name: a sync each at least.
-    io.finish(NAMES as u64);
+    // What the driver asks for over these writes.
+    io.finish(13_090);
 
     let (_, record) = mft_io::read_mft_record(path, directory).expect("directory record");
     let bitmap = attr_io::find_attribute(&record, AttrType::Bitmap, Some("$I30"))
@@ -141,7 +141,7 @@ fn one_directory_grows_past_sixty_four_index_blocks() {
     for i in (NAMES - 200)..NAMES {
         write::unlink_io(&mut io, &format!("/d/{}", name(i))).expect("unlink");
     }
-    io.finish(200);
+    io.finish(809);
     let (names, _) = read_directory(&img, &[]);
     assert_eq!(names, expected[..NAMES - 200], "names after removal");
 }

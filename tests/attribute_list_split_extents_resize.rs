@@ -47,7 +47,7 @@ fn volume_with_a_listed_file(tag: &str) -> (String, u64) {
         write::write_named_stream_io(&mut io, "/f", &format!("s{i}"), &[b'a' + i as u8; 120])
             .unwrap_or_else(|e| panic!("write /f:s{i}: {e}"));
     }
-    io.sync_now(1);
+    io.sync_now(33);
     assert!(
         read::read_attribute_value_if_present(&mut io, rec, AttrType::AttributeList, None)
             .expect("read /f's list")
@@ -109,8 +109,8 @@ fn fragment_free_space(img: &str) {
         longest < STREAM_CLUSTERS as u64,
         "the free space was not fragmented: a run of {longest} clusters holds the stream"
     );
-    // Two one-cluster files a hole, and one of them unlinked: a sync each at least.
-    io.finish(3 * HOLES as u64);
+    // What the driver asks for over these writes.
+    io.finish(10_769);
 }
 
 /// Every attribute of the file at `rec` is named by a list entry where it
@@ -299,7 +299,7 @@ fn a_split_stream_keeps_its_extents_true_through_writes_and_truncates() {
     let mut io = common::UnsyncedIo::open_rw(Path::new(&img)).expect("open_rw");
     write::write_file_contents_io(&mut io, "/f", &expected)
         .unwrap_or_else(|e| panic!("write {} bytes to /f: {e}", expected.len()));
-    io.sync_now(1);
+    io.sync_now(406);
     drop(io);
     let extents = file_is_true(&img, rec, &expected, "the first write");
     assert!(extents > 1, "the stream is in {extents} extent, not split");
@@ -316,7 +316,7 @@ fn a_split_stream_keeps_its_extents_true_through_writes_and_truncates() {
     let at = expected.len() + cluster;
     write::write_at_io(&mut io, "/f", at as u64, &tail)
         .unwrap_or_else(|e| panic!("write {} bytes at {at} of the split /f: {e}", tail.len()));
-    io.sync_now(1);
+    io.sync_now(2_131);
     drop(io);
     expected.resize(at, 0);
     expected.extend_from_slice(&tail);
@@ -332,7 +332,7 @@ fn a_split_stream_keeps_its_extents_true_through_writes_and_truncates() {
     let at = 150 * cluster + 7;
     write::write_at_io(&mut io, "/f", at as u64, &patch)
         .unwrap_or_else(|e| panic!("write {} bytes at {at} of /f: {e}", patch.len()));
-    io.sync_now(1);
+    io.sync_now(5);
     drop(io);
     expected[at..at + patch.len()].copy_from_slice(&patch);
     file_is_true(&img, rec, &expected, "a write inside it");
@@ -342,7 +342,7 @@ fn a_split_stream_keeps_its_extents_true_through_writes_and_truncates() {
     expected = expected.iter().map(|b| b ^ 0x5A).collect();
     write::write_file_contents_io(&mut io, "/f", &expected)
         .unwrap_or_else(|e| panic!("rewrite /f: {e}"));
-    io.sync_now(1);
+    io.sync_now(5);
     drop(io);
     file_is_true(&img, rec, &expected, "a rewrite");
 
@@ -352,7 +352,7 @@ fn a_split_stream_keeps_its_extents_true_through_writes_and_truncates() {
     let short = 2 * cluster - 9;
     write::truncate_io(&mut io, "/f", short as u64)
         .unwrap_or_else(|e| panic!("truncate /f to {short}: {e}"));
-    io.sync_now(1);
+    io.sync_now(404);
     drop(io);
     expected.truncate(short);
     let extents = file_is_true(&img, rec, &expected, "cutting it short");
@@ -363,7 +363,7 @@ fn a_split_stream_keeps_its_extents_true_through_writes_and_truncates() {
     let long = 300 * cluster;
     write::truncate_io(&mut io, "/f", long as u64)
         .unwrap_or_else(|e| panic!("extend /f to {long}: {e}"));
-    io.sync_now(1);
+    io.sync_now(22);
     drop(io);
     expected.resize(long, 0);
     file_is_true(&img, rec, &expected, "extending it");
@@ -391,7 +391,7 @@ fn a_split_stream_is_written_with_less_free_space_than_it_holds() {
     let mut io = common::UnsyncedIo::open_rw(Path::new(&img)).expect("open_rw");
     write::write_file_contents_io(&mut io, "/f", &expected)
         .unwrap_or_else(|e| panic!("write {} bytes to /f: {e}", expected.len()));
-    io.sync_now(1);
+    io.sync_now(406);
     drop(io);
     let extents = file_is_true(&img, rec, &expected, "the first write");
     assert!(extents > 1, "the stream is in {extents} extent, not split");
@@ -407,7 +407,7 @@ fn a_split_stream_is_written_with_less_free_space_than_it_holds() {
     let at = 150 * cluster + 7;
     write::write_at_io(&mut io, "/f", at as u64, &patch)
         .unwrap_or_else(|e| panic!("write {} bytes at {at} of /f: {e}", patch.len()));
-    io.sync_now(1);
+    io.sync_now(5);
     drop(io);
     expected[at..at + patch.len()].copy_from_slice(&patch);
     let extents = file_is_true(&img, rec, &expected, "a write inside it");
@@ -426,7 +426,7 @@ fn a_split_stream_is_written_with_less_free_space_than_it_holds() {
         .collect();
     write::write_file_contents_io(&mut io, "/f", &expected)
         .unwrap_or_else(|e| panic!("rewrite /f: {e}"));
-    io.sync_now(1);
+    io.sync_now(8);
     drop(io);
     let extents = file_is_true(&img, rec, &expected, "a shorter rewrite");
     assert!(extents > 1, "the rewritten stream is in {extents} extent");
@@ -442,7 +442,7 @@ fn a_split_stream_is_written_with_less_free_space_than_it_holds() {
     let half = STREAM_CLUSTERS / 2 * cluster + 100;
     write::truncate_io(&mut io, "/f", half as u64)
         .unwrap_or_else(|e| panic!("truncate /f to {half}: {e}"));
-    io.sync_now(1);
+    io.sync_now(201);
     drop(io);
     expected.truncate(half);
     file_is_true(&img, rec, &expected, "cutting it to half");
@@ -450,7 +450,7 @@ fn a_split_stream_is_written_with_less_free_space_than_it_holds() {
     let long = (STREAM_CLUSTERS + 2) * cluster;
     write::truncate_io(&mut io, "/f", long as u64)
         .unwrap_or_else(|e| panic!("extend /f to {long}: {e}"));
-    io.sync_now(1);
+    io.sync_now(206);
     drop(io);
     expected.resize(long, 0);
     let extents = file_is_true(&img, rec, &expected, "extending it past its first length");

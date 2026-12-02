@@ -130,7 +130,7 @@ fn fill_until_full(img: &str, dir: &str, prefix: &str) -> (usize, String) {
             }
         }
     }
-    io.finish(created as u64);
+    io.finish(3_770);
     (created, err)
 }
 
@@ -341,7 +341,7 @@ fn root_dir_fills_gracefully_at_capacity() {
             }
         }
     }
-    io.finish(created as u64);
+    io.finish(3_777);
     assert!(created >= 1, "must create at least one root entry");
     // The refusal must preserve the names already committed.
     assert!(
@@ -369,7 +369,8 @@ fn root_dir_fills_gracefully_at_capacity() {
 /// Create every name in `order` in `/d` of a fresh volume formatted with
 /// Windows' 1024-byte MFT records, then prove with the upstream `ntfs`
 /// parser that the directory lists each of them exactly once.
-fn directory_takes_every_name(tag: &str, order: &[usize]) {
+/// Creating them asks for at least `syncs` syncs.
+fn directory_takes_every_name(tag: &str, order: &[usize], syncs: u64) {
     let img = fresh_vol_with_records(tag, WINDOWS_MFT_RECORD);
     write::mkdir(Path::new(&img), "/", "d").expect("mkdir");
     let mut io = common::UnsyncedIo::open_rw(Path::new(&img)).expect("open_rw");
@@ -379,7 +380,7 @@ fn directory_takes_every_name(tag: &str, order: &[usize]) {
             panic!("create {name} after {done} names already in the directory: {e}")
         });
     }
-    io.finish(order.len() as u64);
+    io.finish(syncs);
 
     let names = list_subdir(&img, "d");
     assert_eq!(names.len(), order.len(), "independent parser lost entries");
@@ -402,7 +403,7 @@ fn directory_takes_every_name(tag: &str, order: &[usize]) {
 #[test]
 fn a_directory_keeps_growing_after_its_index_root_fills() {
     let order: Vec<usize> = (0..400).collect();
-    directory_takes_every_name("root_split_ascending", &order);
+    directory_takes_every_name("root_split_ascending", &order, 1_725);
 }
 
 /// Descending names fill the leftmost leaf, so each separator lands in
@@ -410,7 +411,7 @@ fn a_directory_keeps_growing_after_its_index_root_fills() {
 #[test]
 fn a_directory_keeps_growing_after_its_index_root_fills_from_the_left() {
     let order: Vec<usize> = (0..400).rev().collect();
-    directory_takes_every_name("root_split_descending", &order);
+    directory_takes_every_name("root_split_descending", &order, 1_725);
 }
 
 /// Scattered names split leaves in the middle of the key range, after the
@@ -420,7 +421,7 @@ fn a_directory_keeps_growing_when_names_arrive_out_of_order() {
     const N: usize = 600;
     // 7919 is prime and does not divide 600, so this visits every index.
     let order: Vec<usize> = (0..N).map(|i| i * 7919 % N).collect();
-    directory_takes_every_name("root_split_scattered", &order);
+    directory_takes_every_name("root_split_scattered", &order, 2_573);
 }
 
 /// Enough sorted names that the index block the root handed its entries to
@@ -428,5 +429,5 @@ fn a_directory_keeps_growing_when_names_arrive_out_of_order() {
 #[test]
 fn an_interior_index_block_splits_when_it_fills() {
     let order: Vec<usize> = (0..900).collect();
-    directory_takes_every_name("interior_split", &order);
+    directory_takes_every_name("interior_split", &order, 3_905);
 }

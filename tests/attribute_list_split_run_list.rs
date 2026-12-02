@@ -47,7 +47,7 @@ fn volume_with_a_listed_file(tag: &str) -> (String, u64) {
         write::write_named_stream_io(&mut io, "/f", &format!("s{i}"), &[b'a' + i as u8; 120])
             .unwrap_or_else(|e| panic!("write /f:s{i}: {e}"));
     }
-    io.sync_now(1);
+    io.sync_now(33);
     assert!(
         read::read_attribute_value_if_present(&mut io, rec, AttrType::AttributeList, None)
             .expect("read /f's list")
@@ -109,8 +109,8 @@ fn fragment_free_space(img: &str) {
         longest < STREAM_CLUSTERS as u64,
         "the free space was not fragmented: a run of {longest} clusters holds the stream"
     );
-    // Two one-cluster files a hole, and one of them unlinked: a sync each at least.
-    io.finish(3 * HOLES as u64);
+    // What the driver asks for over these writes.
+    io.finish(10_769);
 }
 
 /// Every attribute of the file at `rec` is named by a list entry where it
@@ -231,7 +231,7 @@ fn a_run_list_too_long_for_one_record_is_split_into_listed_extents() {
     let written = write::write_file_contents_io(&mut io, "/f", &data)
         .unwrap_or_else(|e| panic!("write {} bytes to /f: {e}", data.len()));
     assert_eq!(written, data.len() as u64);
-    io.sync_now(1);
+    io.sync_now(406);
     drop(io);
     let extents = unnamed_data_extents(&img, rec);
     assert!(
