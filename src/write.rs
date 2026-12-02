@@ -3086,6 +3086,16 @@ impl IndexBlockAllocator {
         Ok(vcn)
     }
 
+    /// Mark the block at `vcn` free again: nothing routes to it any more. It
+    /// is reused by a later insert; the bytes in it are never read.
+    fn retire(&mut self, vcn: u64) {
+        let block = vcn / self.clusters;
+        if let Some(byte) = self.ia.bitmap.get_mut((block / 8) as usize) {
+            *byte &= !(1u8 << (block % 8));
+        }
+        self.changed = true;
+    }
+
     /// Write the grown `$INDEX_ALLOCATION` and `$Bitmap` of the index
     /// into `record`.
     fn finish_record(&self, record: &mut [u8]) -> Result<(), Error> {
@@ -3159,8 +3169,14 @@ struct IndexSplitPlan {
     /// The directory's record with its new root and grown allocation.
     record: Vec<u8>,
     created: CreatedBlocks,
+    /// The one block, if any, that only gained the separator of a split below
+    /// it: the parent that publishes the new halves.
     rewritten: RewrittenBlocks,
     extensions: IndexExtensions,
+    /// `record` and `extensions` once the blocks the split replaced are free:
+    /// written after the routing has landed, never before.
+    final_record: Vec<u8>,
+    final_extensions: Vec<Vec<u8>>,
     allocator: IndexBlockAllocator,
 }
 
@@ -3214,7 +3230,7 @@ fn plan_index_split_io<T: BlockIo + ?Sized>(
     }
     let mut allocator = IndexBlockAllocator::new(io, &attributes, ia, index, dry_run)?;
 
-    let planned = (|| -> Result<(Vec<u8>, CreatedBlocks, RewrittenBlocks), Error> {
+    let planned = (|| -> Result<(Vec<u8>, CreatedBlocks, RewrittenBlocks, Vec<u64>), Error> {
         let mut created = Vec::new();
         let mut rewritten = Vec::new();
 
@@ -3223,6 +3239,9 @@ fn plan_index_split_io<T: BlockIo + ?Sized>(
         order.insert_sorted(&mut node, entry_bytes)?;
         // The separator the root still has to take, if every level split.
         let mut carry = None;
+        // The blocks whose halves were copied to new blocks: free once the
+        // routing to the copies has landed.
+        let mut retired = Vec::new();
         loop {
             if index_io::indx_node_fits(&block, &node)? {
                 let bytes = index_io::write_indx_node(&block, &node, vcn)?;
@@ -3231,17 +3250,21 @@ fn plan_index_split_io<T: BlockIo + ?Sized>(
             }
             let (left, separator, right) = node.split()?;
             let right_vcn = allocator.new_block(io)?;
-            let left_bytes = index_io::write_indx_node(&block, &left, vcn)?;
+            let left_vcn = allocator.new_block(io)?;
+            created.push((
+                left_vcn,
+                index_io::write_indx_node(&block, &left, left_vcn)?,
+            ));
             created.push((
                 right_vcn,
                 index_io::write_indx_node(&block, &right, right_vcn)?,
             ));
-            rewritten.push((vcn, left_bytes, block));
-            let split = (separator.key, vcn, right_vcn);
+            retired.push(vcn);
+            let split = (separator.key, vcn, right_vcn, left_vcn);
             match path.pop() {
                 Some((parent_vcn, parent_block)) => {
                     node = index_io::parse_indx_node_of(&parent_block, keys)?;
-                    node.route_split(split.0, split.1, split.2)?;
+                    node.route_split_copying(split.0, split.1, split.3, split.2)?;
                     vcn = parent_vcn;
                     block = parent_block;
                 }
@@ -3253,14 +3276,14 @@ fn plan_index_split_io<T: BlockIo + ?Sized>(
         }
 
         let mut root = index_io::parse_index_root_node_of(&record, index, keys)?;
-        if let Some((separator, left, right)) = carry {
-            root.route_split(separator, left, right)?;
+        if let Some((separator, old, right, left)) = carry {
+            root.route_split_copying(separator, old, left, right)?;
         }
         let mut out = record.clone();
         let fitted = index_io::write_index_root_node_of(&mut out, index, &root)
             .and_then(|()| allocator.finish_record(&mut out));
         match fitted {
-            Ok(()) => return Ok((out, created, rewritten)),
+            Ok(()) => return Ok((out, created, rewritten, retired)),
             Err(e) if e.contains("exceeds record capacity") => {}
             Err(e) => return Err(e),
         }
@@ -3299,22 +3322,40 @@ fn plan_index_split_io<T: BlockIo + ?Sized>(
         let mut out = record.clone();
         index_io::write_index_root_node_of(&mut out, index, &root)?;
         allocator.finish_record(&mut out)?;
-        Ok((out, created, rewritten))
+        Ok((out, created, rewritten, retired))
     })();
 
     match planned {
-        Ok((record, created, rewritten)) => {
+        Ok((record, created, rewritten, retired)) => {
             for (_, bytes, _) in &mut extensions {
                 if let Err(e) = allocator.finish_record(bytes) {
                     allocator.release(io)?;
                     return Err(e);
                 }
             }
+            // The same records with the replaced blocks free.
+            let mut final_record = record.clone();
+            let mut final_extensions: Vec<Vec<u8>> =
+                extensions.iter().map(|(_, b, _)| b.clone()).collect();
+            for vcn in retired {
+                allocator.retire(vcn);
+            }
+            let finished = allocator.finish_record(&mut final_record).and_then(|()| {
+                final_extensions
+                    .iter_mut()
+                    .try_for_each(|b| allocator.finish_record(b))
+            });
+            if let Err(e) = finished {
+                allocator.release(io)?;
+                return Err(e);
+            }
             Ok(IndexSplitPlan {
                 record,
                 created,
                 rewritten,
                 extensions,
+                final_record,
+                final_extensions,
                 allocator,
             })
         }
@@ -3325,10 +3366,18 @@ fn plan_index_split_io<T: BlockIo + ?Sized>(
     }
 }
 
-/// Write a planned split: the new blocks first, since nothing routes to
-/// them until the record does, then the rewritten blocks, then the record.
-/// A failure puts the rewritten blocks back and, once they are back, frees
-/// the clusters the split took.
+/// Write a planned split so that a power cut at any point leaves every name
+/// listed once. Both halves of a split block go to NEW blocks, so the old block
+/// is never half-rewritten: the new blocks first, then the records that
+/// allocate them, then the one block (or the root) that routes to them, and
+/// last the records that free the blocks the split replaced. Each step is
+/// flushed before the next. Until the routing lands the old tree is whole; once
+/// it has, the new one is. A cut before the last step leaks the replaced blocks
+/// as allocated until fsck, and loses and duplicates nothing.
+///
+/// A failure puts the grown block and the records back and, once they are
+/// back, frees the clusters the split took. The replaced blocks were never
+/// changed.
 fn commit_index_split_io<T: BlockIo + ?Sized>(
     io: &mut T,
     parent_rec: u64,
@@ -3339,6 +3388,8 @@ fn commit_index_split_io<T: BlockIo + ?Sized>(
         created,
         rewritten,
         extensions,
+        final_record,
+        final_extensions,
         allocator,
     } = plan;
     let ia = &allocator.ia;
@@ -3351,16 +3402,51 @@ fn commit_index_split_io<T: BlockIo + ?Sized>(
         return Err(e.context("write new INDX block"));
     }
 
-    let committed = rewritten
+    let old_record = match crate::mft_io::read_mft_record_io(io, parent_rec) {
+        Ok((_, bytes)) => bytes,
+        Err(e) => {
+            allocator.release(io)?;
+            return Err(e);
+        }
+    };
+    // With no block to route through, the directory's record is the routing, and
+    // it frees the replaced blocks in the same write: one write publishes the
+    // new tree and retires the old one, so no cut leaves both.
+    let publishes_in_record = rewritten.is_empty();
+    let (first_extensions, first_record) = if publishes_in_record {
+        (&final_extensions, &final_record)
+    } else {
+        (
+            &extensions.iter().map(|(_, b, _)| b.clone()).collect(),
+            &record,
+        )
+    };
+    let committed = extensions
         .iter()
-        .try_for_each(|(vcn, block, _)| idx_block::write_indx_block_io(io, ia, *vcn, block))
+        .zip(first_extensions.iter())
+        .try_for_each(|((number, _, _), bytes)| {
+            crate::mft_io::restore_mft_record_io(io, *number, bytes)
+        })
+        .and_then(|()| crate::mft_io::restore_mft_record_io(io, parent_rec, first_record))
         .and_then(|()| Ok(io.sync()?))
         .and_then(|()| {
-            extensions.iter().try_for_each(|(number, bytes, _)| {
-                crate::mft_io::restore_mft_record_io(io, *number, bytes)
-            })
+            rewritten
+                .iter()
+                .try_for_each(|(vcn, block, _)| idx_block::write_indx_block_io(io, ia, *vcn, block))
         })
-        .and_then(|()| crate::mft_io::restore_mft_record_io(io, parent_rec, &record));
+        .and_then(|()| Ok(io.sync()?))
+        .and_then(|()| {
+            if publishes_in_record {
+                return Ok(());
+            }
+            extensions
+                .iter()
+                .zip(&final_extensions)
+                .try_for_each(|((number, _, _), bytes)| {
+                    crate::mft_io::restore_mft_record_io(io, *number, bytes)
+                })
+                .and_then(|()| crate::mft_io::restore_mft_record_io(io, parent_rec, &final_record))
+        });
     let Err(e) = committed else {
         return Ok(());
     };
@@ -3372,6 +3458,7 @@ fn commit_index_split_io<T: BlockIo + ?Sized>(
                 crate::mft_io::restore_mft_record_io(io, *number, old)
             })
         })
+        .and_then(|()| crate::mft_io::restore_mft_record_io(io, parent_rec, &old_record))
         .and_then(|()| Ok(io.sync()?));
     if rollback.is_ok() {
         allocator.release(io)?;
