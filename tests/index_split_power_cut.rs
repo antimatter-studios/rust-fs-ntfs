@@ -868,3 +868,55 @@ fn salvage_drops_a_dead_name_whose_record_has_been_reused() {
         &gone[..5]
     );
 }
+
+// ---- the preflight counts each free run once ------------------------------
+
+/// Allocate free clusters until exactly one is left.
+fn leave_one_free_cluster(io: &mut CutMem) {
+    use fs_ntfs::bitmap;
+    let bm = bitmap::locate_bitmap_io(io).expect("bitmap");
+    loop {
+        let first = bitmap::find_free_run_io(io, &bm, 1, 0)
+            .expect("search")
+            .expect("a free cluster");
+        // Searching on from the next cluster wraps round: it finds `first` again
+        // only when nothing else is free.
+        let other = bitmap::find_free_run_io(io, &bm, 1, first + 1)
+            .expect("search")
+            .expect("a free cluster");
+        if other == first {
+            return;
+        }
+        bitmap::allocate_io(io, &bm, other, 1).expect("allocate");
+    }
+}
+
+/// A split takes two new blocks. With one free cluster on the volume the create
+/// is refused for want of space, and nothing is written: the preflight, which
+/// finds clusters without taking them, must not count the one free run twice,
+/// or the file's MFT record is written before the split fails.
+#[test]
+fn a_split_that_needs_two_blocks_is_refused_before_anything_is_written_when_one_cluster_is_free() {
+    let (mut base, _dir) = fresh_with_dir();
+    // The create that splits the first leaf (create #8 in the sweeps above).
+    for i in 0..8 {
+        write::create_file_io(&mut base, "/d", &name(i)).expect("create");
+    }
+    let mut probe = base.clone();
+    probe.writes = 0;
+    write::create_file_io(&mut probe, "/d", &name(8)).expect("the split create");
+    assert!(probe.writes >= 7, "create #8 is the one that splits");
+    leave_one_free_cluster(&mut base);
+    let before = base.bytes.clone();
+    let result = write::create_file_io(&mut base, "/d", &name(8));
+    let err = result.expect_err("a split with one free cluster cannot be made");
+    assert!(
+        err.to_string().contains("no") && err.to_string().to_lowercase().contains("space")
+            || err.to_string().contains("index capacity"),
+        "refused for want of space: {err}"
+    );
+    assert!(
+        base.bytes == before,
+        "a create refused for want of space changed the volume"
+    );
+}
