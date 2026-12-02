@@ -836,6 +836,34 @@ fn unordered<T: BlockIo + ?Sized>(io: &T, doing: &str) -> Option<Error> {
     })
 }
 
+/// Every MFT record the log names has to be where this volume's `$MFT` has it, as
+/// the replay leaves it (the log may grow `$MFT` and then fill the new records):
+/// the records it changes, and those it names and finds already written, whose
+/// `$MFTMirr` copy is then made from the volume's own copy. A log that is not this
+/// volume's must not be replayed onto it. Checked before anything is written.
+fn check_record_places<T: FsckIo>(
+    io: &mut T,
+    params: &crate::mft_io::BootParams,
+    writes: &std::collections::BTreeMap<u64, Vec<u8>>,
+    records: impl Iterator<Item = (u64, u64)>,
+) -> Result<(), Error> {
+    for (record, at) in records {
+        let mut replayed = Replayed {
+            io: &mut *io,
+            writes,
+        };
+        let here = crate::mft_io::mft_record_offset_io(&mut replayed, params, record)?;
+        if here != at {
+            return Err(Error::io(format!(
+                "$LogFile puts MFT record {record} at byte {at:#x}, where this volume's $MFT \
+                 has it at {here:#x}: the log is not this volume's, and nothing was written \
+                 (rust-fs-ntfs#137)"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Redo every change `$LogFile` holds that may not have reached the
 /// volume, then empty the log, which the volume no longer needs (#137).
 ///
@@ -890,17 +918,12 @@ fn plan_replay_io<T: FsckIo>(io: &mut T) -> Result<PlannedReplay, Error> {
     // MFT record the log names has to be where this volume's $MFT has it,
     // as the replay leaves it -- the log may grow $MFT and then fill the new
     // records, and Windows' restart writes both.
-    let mut replayed = Replayed::new(&mut *io, &plan.writes);
-    for &(record, at) in &plan.mft_records {
-        let here = crate::mft_io::mft_record_offset_io(&mut replayed, &params, record)?;
-        if here != at {
-            return Err(Error::io(format!(
-                "$LogFile puts MFT record {record} at byte {at:#x}, where this volume's $MFT \
-                 has it at {here:#x}: the log is not this volume's, and nothing was written \
-                 (rust-fs-ntfs#137)"
-            )));
-        }
-    }
+    check_record_places(
+        io,
+        &params,
+        &plan.writes,
+        plan.mft_records.iter().chain(&plan.mirror_records).copied(),
+    )?;
     let log_end = log_offset + log_size;
     for (&at, bytes) in &plan.writes {
         if at < log_end && log_offset < at + bytes.len() as u64 {
@@ -931,7 +954,7 @@ fn write_replay_io<T: FsckIo>(io: &mut T, planned: PlannedReplay) -> Result<Repl
         io.write_all_at(at, bytes)
             .map_err(|e| format!("replay $LogFile: write byte {at:#x}: {e}"))?;
     }
-    for &record in &plan.mirror_records {
+    for &(record, _) in &plan.mirror_records {
         crate::mft_io::sync_mftmirr_record_io(io, record)?;
     }
     io.sync()
@@ -2544,6 +2567,36 @@ mod tests {
         fn size(&self) -> u64 {
             self.buf.len() as u64
         }
+    }
+
+    /// A record the log names in a block it finds already written has to be where
+    /// this volume has it too, or the log is not this volume's.
+    #[test]
+    fn a_named_record_at_the_wrong_place_refuses_the_replay_before_anything_is_written() {
+        const SIZE: u64 = 8 * 1024 * 1024;
+        let mut dev = MemDev {
+            buf: vec![0u8; SIZE as usize],
+        };
+        format_filesystem(
+            &mut dev as &mut dyn BlockIo,
+            SIZE,
+            4096,
+            1024,
+            None,
+            Some(1),
+        )
+        .expect("format_filesystem");
+        let params = crate::mft_io::read_boot_params_io(&mut dev).expect("boot parameters");
+        let writes = std::collections::BTreeMap::new();
+        let here = crate::mft_io::mft_record_offset_io(&mut dev, &params, 3).expect("record 3");
+        check_record_places(&mut dev, &params, &writes, [(3, here)].into_iter())
+            .expect("the right place passes");
+        let err = check_record_places(&mut dev, &params, &writes, [(3, here + 4096)].into_iter())
+            .expect_err("a log that puts record 3 elsewhere is not this volume's");
+        assert!(
+            err.to_string().contains("the log is not this volume's"),
+            "{err}"
+        );
     }
 
     #[test]
