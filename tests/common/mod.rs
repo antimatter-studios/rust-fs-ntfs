@@ -25,8 +25,11 @@ mod patched_image;
 #[allow(unused_imports)]
 pub use patched_image::PatchedImage;
 mod small_file;
+mod unsynced;
 #[allow(unused_imports)]
 pub use small_file::{read_repair_file, read_small_file, IMAGE_CHUNK_SIZE, MAX_REPAIR_FILE_BYTES};
+#[allow(unused_imports)]
+pub use unsynced::UnsyncedIo;
 
 use ntfs::indexes::NtfsFileNameIndex;
 use ntfs::structured_values::NtfsFileNamespace;
