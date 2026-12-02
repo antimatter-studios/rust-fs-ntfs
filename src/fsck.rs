@@ -566,22 +566,28 @@ pub fn fsck_io_with<'cb, T: FsckIo>(
     //
     // NOTHING AT ALL ON A VOLUME WINDOWS IS HIBERNATED ON. It resumes from
     // what it cached, and would not see the replay or the cleared flag.
-    refuse_if_hibernated(io, "fsck")?;
+    let seen = refuse_if_hibernated(io, "fsck")?;
     let mut emit = |phase: &str, done: u64, total: u64| {
         if let Some(cb) = progress.as_deref_mut() {
             cb(phase, done, total);
         }
     };
     emit("check_logfile", 0, 1);
-    let mut logfile = logfile_state_io(io)?;
+    let (mut logfile, seen) = match (logfile_state_io(io), seen) {
+        (Ok(state @ LogfileState::Pending(_)), seen) => (state, seen),
+        (_, Some(unreadable)) => return Err(unreadable),
+        (state, None) => (state?, None),
+    };
     emit("check_logfile", 1, 1);
     if let LogfileState::Pending(why) = &logfile {
         emit("replay_logfile", 0, 1);
-        replay_logfile_io(io).map_err(|e| {
+        let refused = |e| {
             Error::io(format!(
                 "{why}; {e}; fsck will not clear the dirty flag or rewrite the log over them"
             ))
-        })?;
+        };
+        let planned = plan_unhibernated(io, "fsck", seen, refused)?;
+        write_replay_io(io, planned).map_err(refused)?;
         emit("replay_logfile", 1, 1);
         logfile = logfile_state_io(io)?;
     }
@@ -817,6 +823,21 @@ fn unordered<T: BlockIo + ?Sized>(io: &T, doing: &str) -> Option<Error> {
 /// the same changes: every MFT record and index block carries the LSN of
 /// the last change it holds, and is skipped once it holds it.
 pub fn replay_logfile_io<T: FsckIo>(io: &mut T) -> Result<ReplayReport, Error> {
+    let planned = plan_replay_io(io)?;
+    write_replay_io(io, planned)
+}
+
+/// A replay of `$LogFile`, planned in full and not yet written.
+struct PlannedReplay {
+    plan: crate::logfile_replay::Plan,
+    log: Vec<u8>,
+    log_offset: u64,
+    cluster_size: u64,
+}
+
+/// Plan the replay [`replay_logfile_io`] does, refused as it refuses. Writes
+/// nothing.
+fn plan_replay_io<T: FsckIo>(io: &mut T) -> Result<PlannedReplay, Error> {
     if let Some(refused) = unordered(io, "replaying $LogFile") {
         return Err(refused);
     }
@@ -858,6 +879,22 @@ pub fn replay_logfile_io<T: FsckIo>(io: &mut T) -> Result<ReplayReport, Error> {
         }
     }
     keep_dirty_through_replay(io, &mut plan.writes)?;
+    Ok(PlannedReplay {
+        plan,
+        log,
+        log_offset,
+        cluster_size: params.cluster_size,
+    })
+}
+
+/// Write a planned replay, then empty the log.
+fn write_replay_io<T: FsckIo>(io: &mut T, planned: PlannedReplay) -> Result<ReplayReport, Error> {
+    let PlannedReplay {
+        plan,
+        log,
+        log_offset,
+        cluster_size,
+    } = planned;
     for (&at, bytes) in &plan.writes {
         io.write_all_at(at, bytes)
             .map_err(|e| format!("replay $LogFile: write byte {at:#x}: {e}"))?;
@@ -867,7 +904,7 @@ pub fn replay_logfile_io<T: FsckIo>(io: &mut T) -> Result<ReplayReport, Error> {
     }
     io.sync()
         .map_err(|e| format!("replay $LogFile: sync: {e}"))?;
-    empty_replayed_log_io(io, &log, log_offset, plan.last_lsn, params.cluster_size)?;
+    empty_replayed_log_io(io, &log, log_offset, plan.last_lsn, cluster_size)?;
     log::info!(
         target: "fs_ntfs::fsck",
         "$LogFile replayed: {} records, {} redo operations, {} blocks written",
@@ -933,21 +970,50 @@ pub fn hibernation_io<T: FsckIo>(io: &mut T) -> Result<Option<String>, Error> {
 
 /// Refuse to write to a volume Windows is hibernated on, before anything
 /// is written: see [`hibernation_io`]. `doing` names what was refused.
-fn refuse_if_hibernated<T: FsckIo>(io: &mut T, doing: &str) -> Result<(), Error> {
-    let why = hibernation_io(io).map_err(|e| {
-        Error::refused(format!(
-            "{doing} refused: hiberfil.sys could not be read ({e}), so Windows may be \
-             hibernated on this volume"
-        ))
-    })?;
-    match why {
-        None => Ok(()),
-        Some(why) => Err(Error::refused(format!(
+///
+/// `Ok(Some(refusal))` when `hiberfil.sys` cannot be looked up or read. The
+/// caller returns it, unless the log holds work: a replay cut short can leave
+/// a block of the root folder unreadable that the log still holds, and
+/// [`plan_unhibernated`] looks again on the volume as the replay leaves it.
+fn refuse_if_hibernated<T: FsckIo>(io: &mut T, doing: &str) -> Result<Option<Error>, Error> {
+    match hibernation_io(io) {
+        Ok(None) => Ok(None),
+        Ok(Some(why)) => Err(Error::refused(format!(
             "{doing} refused: Windows is hibernated on this NTFS volume ({why}). It resumes \
              from the state it saved there, NTFS's cached metadata included, and would not \
              see anything written now. Start Windows and shut it down fully, with Fast \
              Startup off, then try again"
         ))),
+        Err(e) => Ok(Some(Error::refused(format!(
+            "{doing} refused: hiberfil.sys could not be read ({e}), so Windows may be \
+             hibernated on this volume"
+        )))),
+    }
+}
+
+/// Plan the replay of a log that holds work, on a volume that as it is does
+/// not read as one Windows is hibernated on, or whose `hiberfil.sys` could
+/// not be read (`unreadable`). Refused, and nothing written, when the replay
+/// cannot be planned in full, or the volume as the replay leaves it reads as
+/// hibernated or its `hiberfil.sys` cannot be read: an entry for it, or a
+/// block the look-up needs, may be in the log alone.
+fn plan_unhibernated<T: FsckIo>(
+    io: &mut T,
+    doing: &str,
+    unreadable: Option<Error>,
+    refused: impl Fn(Error) -> Error,
+) -> Result<PlannedReplay, Error> {
+    let planned = plan_replay_io(io).map_err(|e| match unreadable {
+        Some(unreadable) => Error::refused(format!("{unreadable}; {e}")),
+        None => refused(e),
+    })?;
+    let mut replayed = Replayed {
+        io,
+        writes: &planned.plan.writes,
+    };
+    match refuse_if_hibernated(&mut replayed, doing)? {
+        None => Ok(planned),
+        Some(unreadable) => Err(unreadable),
     }
 }
 
@@ -998,13 +1064,20 @@ fn prepare_rw_mount_as<T: FsckIo>(io: &mut T, replay: bool) -> Result<Option<Rep
              volume to be checked (chkdsk on Windows, or fsck.ntfs) before it is written",
         ));
     }
-    refuse_if_hibernated(io, "read-write mount")?;
-    let state = logfile_state_io(io).map_err(|e| {
-        Error::refused(format!(
-            "read-write mount refused: $LogFile could not be read ({e}), so it may hold \
-             transactions that have not reached the volume"
-        ))
-    })?;
+    let seen = refuse_if_hibernated(io, "read-write mount")?;
+    let (state, seen) = match (logfile_state_io(io), seen) {
+        (Ok(state @ LogfileState::Pending(_)), seen) if replay => (state, seen),
+        (_, Some(unreadable)) => return Err(unreadable),
+        (state, None) => {
+            let state = state.map_err(|e| {
+                Error::refused(format!(
+                    "read-write mount refused: $LogFile could not be read ({e}), so it may hold \
+                     transactions that have not reached the volume"
+                ))
+            })?;
+            (state, None)
+        }
+    };
     let LogfileState::Pending(why) = &state else {
         return Ok(None);
     };
@@ -1019,8 +1092,9 @@ fn prepare_rw_mount_as<T: FsckIo>(io: &mut T, replay: bool) -> Result<Option<Rep
              _replaying_log C ABI mounts)"
         )));
     }
-    let report = replay_logfile_io(io)
-        .map_err(|e| Error::refused(format!("read-write mount refused: {why}; {e}")))?;
+    let refused = |e| Error::refused(format!("read-write mount refused: {why}; {e}"));
+    let planned = plan_unhibernated(io, "read-write mount", seen, refused)?;
+    let report = write_replay_io(io, planned).map_err(refused)?;
     log::info!(
         target: "fs_ntfs::fsck",
         "read-write mount replayed $LogFile first: {} redo operations from checkpoint LSN \
