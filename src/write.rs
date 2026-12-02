@@ -534,7 +534,7 @@ fn set_entry_readonly_io<T: BlockIo + ?Sized>(
         });
     }
     let ia = idx_block::load_for_directory_io(io, parent)?;
-    for vcn in ia.allocated_block_vcns() {
+    for vcn in ia.tree_block_vcns(io)? {
         let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
         if index_io::find_entry_in_indx_block(&block, name, Some(upcase))?.is_some() {
             return idx_block::update_indx_block_io(io, &ia, vcn, |node| {
@@ -1719,7 +1719,7 @@ fn rename_same_length_unstamped_io<T: BlockIo + ?Sized>(
         }
         if ir_flags & index_io::IH_FLAG_HAS_SUBNODES != 0 {
             let ia = idx_block::load_for_directory_io(io, parent_rec)?;
-            for vcn in ia.allocated_block_vcns() {
+            for vcn in ia.tree_block_vcns(io)? {
                 let blk = idx_block::read_indx_block_io(io, &ia, vcn)?;
                 let own_here =
                     index_io::find_entry_in_indx_block(&blk, &current_basename, Some(&upcase))?;
@@ -1795,7 +1795,7 @@ fn rename_same_length_unstamped_io<T: BlockIo + ?Sized>(
         // Linear scan of allocated INDX blocks.
         let ia = idx_block::load_for_directory_io(io, parent_rec)?;
         let mut patched = false;
-        for vcn in ia.allocated_block_vcns() {
+        for vcn in ia.tree_block_vcns(io)? {
             let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
             if let Some(entry) =
                 index_io::find_entry_in_indx_block(&block, &current_basename, Some(&upcase))?
@@ -1926,7 +1926,7 @@ fn fold_listed_directory_index_io<T: BlockIo + ?Sized>(
     if !retain(root)? {
         return Ok(false);
     }
-    for vcn in ia.allocated_block_vcns() {
+    for vcn in ia.tree_block_vcns(io)? {
         let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
         if !retain(index_io::parse_indx_node_of(
             &block,
@@ -2001,7 +2001,7 @@ fn undo_index_rename_same_length<T: BlockIo + ?Sized>(
         )));
     }
     let ia = idx_block::load_for_directory_io(io, parent_rec)?;
-    for vcn in ia.allocated_block_vcns() {
+    for vcn in ia.tree_block_vcns(io)? {
         let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
         if index_io::find_entry_in_indx_block(&block, from, Some(upcase))?.is_some() {
             return idx_block::update_indx_block_io(io, &ia, vcn, |block| {
@@ -2039,7 +2039,7 @@ fn rename_keeps_index_slot_io<T: BlockIo + ?Sized>(
     index_io::collect_index_root_entries(parent_record_bytes, &mut entries)?;
     if ir_flags & index_io::IH_FLAG_HAS_SUBNODES != 0 {
         let ia = idx_block::load_for_directory_io(io, parent_rec)?;
-        for vcn in ia.allocated_block_vcns() {
+        for vcn in ia.tree_block_vcns(io)? {
             let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
             index_io::collect_indx_block_entries(&block, &mut entries)?;
         }
@@ -2214,7 +2214,7 @@ fn index_entry_io<T: BlockIo + ?Sized>(
         None if ir_flags & index_io::IH_FLAG_HAS_SUBNODES != 0 => {
             let ia = idx_block::load_for_directory_io(io, parent_rec)?;
             let mut found = None;
-            for vcn in ia.allocated_block_vcns() {
+            for vcn in ia.tree_block_vcns(io)? {
                 let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
                 if let Some(entry) = index_io::find_entry_in_indx_block(&block, name, Some(upcase))?
                 {
@@ -2607,7 +2607,7 @@ fn create_file_unstamped_io<T: BlockIo + ?Sized>(
     }
     if parent_has_overflow {
         let ia = idx_block::load_for_directory_io(io, parent_rec)?;
-        for vcn in ia.allocated_block_vcns() {
+        for vcn in ia.tree_block_vcns(io)? {
             let blk = idx_block::read_indx_block_io(io, &ia, vcn)?;
             if index_io::find_entry_in_indx_block(&blk, basename, Some(&upcase))?.is_some() {
                 return Err(Error::exists(format!(
@@ -3688,7 +3688,7 @@ fn mkdir_unstamped_io<T: BlockIo + ?Sized>(
     }
     if parent_has_overflow {
         let ia = idx_block::load_for_directory_io(io, parent_rec)?;
-        for vcn in ia.allocated_block_vcns() {
+        for vcn in ia.tree_block_vcns(io)? {
             let blk = idx_block::read_indx_block_io(io, &ia, vcn)?;
             if index_io::find_entry_in_indx_block(&blk, basename, Some(&upcase))?.is_some() {
                 return Err(Error::exists(format!(
@@ -4941,7 +4941,7 @@ where
         return Ok(());
     }
     let ia = idx_block::load_for_directory_io(io, parent)?;
-    for vcn in ia.allocated_block_vcns() {
+    for vcn in ia.tree_block_vcns(io)? {
         let mut block = idx_block::read_indx_block_io(io, &ia, vcn)?;
         if let Some(entry) = index_io::find_entry_in_indx_block(&block, name, Some(upcase))? {
             if entry.file_record_number != rec || !patch(&mut block, &entry)? {
@@ -5609,7 +5609,7 @@ fn refresh_entry_sizes_io<T: BlockIo + ?Sized>(
         return Ok(());
     }
     let ia = idx_block::load_for_directory_io(io, parent_rec)?;
-    for vcn in ia.allocated_block_vcns() {
+    for vcn in ia.tree_block_vcns(io)? {
         let mut block = idx_block::read_indx_block_io(io, &ia, vcn)?;
         if let Some(entry) = index_io::find_entry_in_indx_block(&block, name, Some(upcase))? {
             if entry.file_record_number != rec
@@ -6320,7 +6320,7 @@ fn link_unstamped_io<T: BlockIo + ?Sized>(
     }
     if parent_has_overflow {
         let ia = idx_block::load_for_directory_io(io, new_parent_rec)?;
-        for vcn in ia.allocated_block_vcns() {
+        for vcn in ia.tree_block_vcns(io)? {
             let blk = idx_block::read_indx_block_io(io, &ia, vcn)?;
             if index_io::find_entry_in_indx_block(&blk, new_basename, Some(&upcase))?.is_some() {
                 return Err(Error::exists(format!(
@@ -8289,7 +8289,7 @@ fn remove_parent_index_entry_io<T: BlockIo + ?Sized>(
     } else if ir_flags & index_io::IH_FLAG_HAS_SUBNODES != 0 {
         let ia = idx_block::load_for_directory_io(io, parent_rec)?;
         let mut removed = false;
-        for vcn in ia.allocated_block_vcns() {
+        for vcn in ia.tree_block_vcns(io)? {
             let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
             if let Some(entry) =
                 index_io::find_entry_in_indx_block(&block, basename, Some(&upcase))?
@@ -8810,7 +8810,7 @@ fn remove_dir_record_io<T: BlockIo + ?Sized>(
     let mut index_runs: Vec<(u64, u64)> = Vec::new();
     if ir_flags & index_io::IH_FLAG_HAS_SUBNODES != 0 {
         let ia = idx_block::load_for_directory_io(io, dir_rec)?;
-        for vcn in ia.allocated_block_vcns() {
+        for vcn in ia.tree_block_vcns(io)? {
             let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
             let mut entries = Vec::new();
             index_io::collect_indx_block_entries(&block, &mut entries)?;
@@ -9409,7 +9409,7 @@ fn find_existing_entry_record_io<T: BlockIo + ?Sized>(
         .ok_or_else(|| missing_index_root(&parent_record_bytes, "add a name to a directory"))?;
     if ir_flags & index_io::IH_FLAG_HAS_SUBNODES != 0 {
         let ia = idx_block::load_for_directory_io(io, parent_rec)?;
-        for vcn in ia.allocated_block_vcns() {
+        for vcn in ia.tree_block_vcns(io)? {
             let blk = idx_block::read_indx_block_io(io, &ia, vcn)?;
             if let Some(e) = index_io::find_entry_in_indx_block(&blk, name, Some(&upcase))? {
                 return Ok(Some(e.file_record_number));

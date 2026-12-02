@@ -33,6 +33,9 @@ pub struct IndexAllocation {
     pub bitmap: Vec<u8>,
     /// Total bytes in `$INDEX_ALLOCATION:$I30`.
     pub data_length: u64,
+    /// The blocks the directory's `$INDEX_ROOT` routes to, for a file-name
+    /// index; `None` for any other index, which has no tree walk.
+    pub root_children: Option<Vec<u64>>,
 }
 
 impl IndexAllocation {
@@ -71,6 +74,33 @@ impl IndexAllocation {
             )));
         }
         Ok(())
+    }
+
+    /// The VCNs of the allocated blocks that the index's tree reaches from its
+    /// root, in ascending order. A block a power cut left allocated but replaced
+    /// (a split writes its halves to new blocks and frees the old one last) is
+    /// not reached, so it is neither listed nor found for removal. For an index
+    /// with no tree walk this is every allocated block, as
+    /// [`IndexAllocation::allocated_block_vcns`]. Salvage readers, which want
+    /// the unreachable names too, use that one.
+    pub fn tree_block_vcns<T: BlockIo + ?Sized>(&self, io: &mut T) -> Result<Vec<u64>, Error> {
+        let Some(roots) = &self.root_children else {
+            return Ok(self.allocated_block_vcns());
+        };
+        let allocated = self.allocated_block_vcns();
+        let mut pending = roots.clone();
+        let mut reached = std::collections::BTreeSet::new();
+        while let Some(vcn) = pending.pop() {
+            if allocated.binary_search(&vcn).is_err() || !reached.insert(vcn) {
+                continue;
+            }
+            let block = read_indx_block_io(io, self, vcn)?;
+            let node =
+                crate::index_io::parse_indx_node_of(&block, crate::index_io::NodeKeys::FileNames)?;
+            pending.extend(node.entries.iter().filter_map(|e| e.child));
+            pending.extend(node.last_child);
+        }
+        Ok(reached.into_iter().collect())
     }
 
     /// Returns VCNs of allocated INDX blocks.
@@ -206,12 +236,30 @@ pub(crate) fn load_index_io<T: BlockIo + ?Sized>(
         .map_err(|e| e.context(format!("reading a non-resident $Bitmap:{index_name}")))?
     };
 
+    let root_children = (index_name == stream::I30)
+        .then(|| {
+            crate::index_io::parse_index_root_node_of(
+                &record,
+                index_name,
+                crate::index_io::NodeKeys::FileNames,
+            )
+            .ok()
+        })
+        .flatten()
+        .map(|root| {
+            root.entries
+                .iter()
+                .filter_map(|e| e.child)
+                .chain(root.last_child)
+                .collect()
+        });
     Ok(IndexAllocation {
         params,
         block_size,
         runs,
         bitmap,
         data_length,
+        root_children,
     })
 }
 
@@ -598,6 +646,7 @@ mod tests {
         data_length: u64,
     ) -> IndexAllocation {
         IndexAllocation {
+            root_children: None,
             params: BootParams {
                 bytes_per_sector: 512,
                 sectors_per_cluster: cluster_size / 512,
