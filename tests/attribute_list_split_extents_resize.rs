@@ -38,7 +38,7 @@ fn volume_with_a_listed_file(tag: &str) -> (String, u64) {
     let f = File::create(&img).expect("create image");
     f.set_len(VOL_SIZE).expect("set_len");
     drop(f);
-    let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
+    let mut io = common::UnsyncedIo::open_rw(Path::new(&img)).expect("open_rw");
     format_filesystem(&mut io, VOL_SIZE, CLUSTER, RECORD_SIZE, None, Some(1))
         .expect("format_filesystem");
     let rec = write::create_file_io(&mut io, "/", "f").expect("create /f");
@@ -48,7 +48,7 @@ fn volume_with_a_listed_file(tag: &str) -> (String, u64) {
         write::write_named_stream_io(&mut io, "/f", &format!("s{i}"), &[b'a' + i as u8; 120])
             .unwrap_or_else(|e| panic!("write /f:s{i}: {e}"));
     }
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    io.sync_now(1);
     assert!(
         read::read_attribute_value_if_present(&mut io, rec, AttrType::AttributeList, None)
             .expect("read /f's list")
@@ -249,17 +249,17 @@ fn a_split_stream_keeps_its_extents_true_through_writes_and_truncates() {
     fragment_free_space(&img);
     let cluster = CLUSTER as usize;
     let mut expected = pattern(STREAM_CLUSTERS * cluster - 100);
-    let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
+    let mut io = common::UnsyncedIo::open_rw(Path::new(&img)).expect("open_rw");
     write::write_file_contents_io(&mut io, "/f", &expected)
         .unwrap_or_else(|e| panic!("write {} bytes to /f: {e}", expected.len()));
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    io.sync_now(1);
     drop(io);
     let extents = file_is_true(&img, rec, &expected, "the first write");
     assert!(extents > 1, "the stream is in {extents} extent, not split");
 
     // The one-cluster files left between the holes go too, so a stream as
     // long again finds room, still one cluster at a time.
-    let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
+    let mut io = common::UnsyncedIo::open_rw(Path::new(&img)).expect("open_rw");
     for i in (0..2 * HOLES).step_by(2) {
         write::unlink_io(&mut io, &format!("/c{i}")).expect("unlink a one-cluster file");
     }
@@ -269,7 +269,7 @@ fn a_split_stream_keeps_its_extents_true_through_writes_and_truncates() {
     let at = expected.len() + cluster;
     write::write_at_io(&mut io, "/f", at as u64, &tail)
         .unwrap_or_else(|e| panic!("write {} bytes at {at} of the split /f: {e}", tail.len()));
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    io.sync_now(1);
     drop(io);
     expected.resize(at, 0);
     expected.extend_from_slice(&tail);
@@ -280,43 +280,43 @@ fn a_split_stream_keeps_its_extents_true_through_writes_and_truncates() {
     );
 
     // A write inside it changes those bytes alone.
-    let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
+    let mut io = common::UnsyncedIo::open_rw(Path::new(&img)).expect("open_rw");
     let patch = vec![0xA5u8; 3 * cluster];
     let at = 150 * cluster + 7;
     write::write_at_io(&mut io, "/f", at as u64, &patch)
         .unwrap_or_else(|e| panic!("write {} bytes at {at} of /f: {e}", patch.len()));
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    io.sync_now(1);
     drop(io);
     expected[at..at + patch.len()].copy_from_slice(&patch);
     file_is_true(&img, rec, &expected, "a write inside it");
 
     // A whole rewrite of the same length.
-    let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
+    let mut io = common::UnsyncedIo::open_rw(Path::new(&img)).expect("open_rw");
     expected = expected.iter().map(|b| b ^ 0x5A).collect();
     write::write_file_contents_io(&mut io, "/f", &expected)
         .unwrap_or_else(|e| panic!("rewrite /f: {e}"));
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    io.sync_now(1);
     drop(io);
     file_is_true(&img, rec, &expected, "a rewrite");
 
     // Cut short to two clusters: one extent, the rest gone with their
     // entries.
-    let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
+    let mut io = common::UnsyncedIo::open_rw(Path::new(&img)).expect("open_rw");
     let short = 2 * cluster - 9;
     write::truncate_io(&mut io, "/f", short as u64)
         .unwrap_or_else(|e| panic!("truncate /f to {short}: {e}"));
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    io.sync_now(1);
     drop(io);
     expected.truncate(short);
     let extents = file_is_true(&img, rec, &expected, "cutting it short");
     assert_eq!(extents, 1, "a two-cluster stream is in {extents} extents");
 
     // Extended again with zeros.
-    let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
+    let mut io = common::UnsyncedIo::open_rw(Path::new(&img)).expect("open_rw");
     let long = 300 * cluster;
     write::truncate_io(&mut io, "/f", long as u64)
         .unwrap_or_else(|e| panic!("extend /f to {long}: {e}"));
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    io.sync_now(1);
     drop(io);
     expected.resize(long, 0);
     file_is_true(&img, rec, &expected, "extending it");
@@ -341,10 +341,10 @@ fn a_split_stream_is_written_with_less_free_space_than_it_holds() {
     fragment_free_space(&img);
     let cluster = CLUSTER as usize;
     let mut expected = pattern(STREAM_CLUSTERS * cluster - 100);
-    let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
+    let mut io = common::UnsyncedIo::open_rw(Path::new(&img)).expect("open_rw");
     write::write_file_contents_io(&mut io, "/f", &expected)
         .unwrap_or_else(|e| panic!("write {} bytes to /f: {e}", expected.len()));
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    io.sync_now(1);
     drop(io);
     let extents = file_is_true(&img, rec, &expected, "the first write");
     assert!(extents > 1, "the stream is in {extents} extent, not split");
@@ -355,12 +355,12 @@ fn a_split_stream_is_written_with_less_free_space_than_it_holds() {
     );
 
     // A write inside it takes no clusters.
-    let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
+    let mut io = common::UnsyncedIo::open_rw(Path::new(&img)).expect("open_rw");
     let patch = vec![0xA5u8; 3 * cluster];
     let at = 150 * cluster + 7;
     write::write_at_io(&mut io, "/f", at as u64, &patch)
         .unwrap_or_else(|e| panic!("write {} bytes at {at} of /f: {e}", patch.len()));
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    io.sync_now(1);
     drop(io);
     expected[at..at + patch.len()].copy_from_slice(&patch);
     let extents = file_is_true(&img, rec, &expected, "a write inside it");
@@ -372,14 +372,14 @@ fn a_split_stream_is_written_with_less_free_space_than_it_holds() {
     );
 
     // A whole rewrite three clusters shorter gives those three back.
-    let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
+    let mut io = common::UnsyncedIo::open_rw(Path::new(&img)).expect("open_rw");
     expected = pattern(expected.len() - 3 * cluster)
         .iter()
         .map(|b| b ^ 0x5A)
         .collect();
     write::write_file_contents_io(&mut io, "/f", &expected)
         .unwrap_or_else(|e| panic!("rewrite /f: {e}"));
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    io.sync_now(1);
     drop(io);
     let extents = file_is_true(&img, rec, &expected, "a shorter rewrite");
     assert!(extents > 1, "the rewritten stream is in {extents} extent");
@@ -391,19 +391,19 @@ fn a_split_stream_is_written_with_less_free_space_than_it_holds() {
 
     // Cut to half, then extended past where it was: the extension asks
     // only for the clusters it adds.
-    let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
+    let mut io = common::UnsyncedIo::open_rw(Path::new(&img)).expect("open_rw");
     let half = STREAM_CLUSTERS / 2 * cluster + 100;
     write::truncate_io(&mut io, "/f", half as u64)
         .unwrap_or_else(|e| panic!("truncate /f to {half}: {e}"));
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    io.sync_now(1);
     drop(io);
     expected.truncate(half);
     file_is_true(&img, rec, &expected, "cutting it to half");
-    let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
+    let mut io = common::UnsyncedIo::open_rw(Path::new(&img)).expect("open_rw");
     let long = (STREAM_CLUSTERS + 2) * cluster;
     write::truncate_io(&mut io, "/f", long as u64)
         .unwrap_or_else(|e| panic!("extend /f to {long}: {e}"));
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    io.sync_now(1);
     drop(io);
     expected.resize(long, 0);
     let extents = file_is_true(&img, rec, &expected, "extending it past its first length");

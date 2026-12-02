@@ -42,7 +42,7 @@ fn volume_with_a_listed_file(tag: &str) -> (String, u64) {
     let f = File::create(&img).expect("create image");
     f.set_len(VOL_SIZE).expect("set_len");
     drop(f);
-    let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
+    let mut io = common::UnsyncedIo::open_rw(Path::new(&img)).expect("open_rw");
     format_filesystem(&mut io, VOL_SIZE, CLUSTER, RECORD_SIZE, None, Some(1))
         .expect("format_filesystem");
     let rec = write::create_file_io(&mut io, "/", "f").expect("create /f");
@@ -52,7 +52,7 @@ fn volume_with_a_listed_file(tag: &str) -> (String, u64) {
         write::write_named_stream_io(&mut io, "/f", &format!("s{i}"), &[b'a' + i as u8; 120])
             .unwrap_or_else(|e| panic!("write /f:s{i}: {e}"));
     }
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    io.sync_now(1);
     assert!(
         read::read_attribute_value_if_present(&mut io, rec, AttrType::AttributeList, None)
             .expect("read /f's list")
@@ -274,10 +274,10 @@ fn stream_is_true(img: &str, rec: u64, expected: &[u8], what: &str) -> usize {
 }
 
 fn rewrite(img: &str, data: &[u8], what: &str) {
-    let mut io = PathIo::open_rw(Path::new(img)).expect("open_rw");
+    let mut io = common::UnsyncedIo::open_rw(Path::new(img)).expect("open_rw");
     write::write_named_stream_io(&mut io, "/f", STREAM, data)
         .unwrap_or_else(|e| panic!("{what}: write {} bytes to /f:big: {e}", data.len()));
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    io.sync_now(1);
 }
 
 /// A split named stream grows, takes a change inside it, is rewritten
@@ -296,11 +296,11 @@ fn a_split_named_stream_keeps_its_extents_true_through_rewrites() {
 
     // The one-cluster files left between the holes go too, so a stream as
     // long again finds room, still one cluster at a time.
-    let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
+    let mut io = common::UnsyncedIo::open_rw(Path::new(&img)).expect("open_rw");
     for i in (0..2 * HOLES).step_by(2) {
         write::unlink_io(&mut io, &format!("/c{i}")).expect("unlink a one-cluster file");
     }
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    io.sync_now(1);
     drop(io);
 
     // Grown past its end.

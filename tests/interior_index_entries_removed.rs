@@ -15,7 +15,6 @@
 
 use crate::common;
 
-use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::mkfs::format_filesystem;
 use fs_ntfs::{read, write};
 use std::collections::BTreeSet;
@@ -52,7 +51,13 @@ fn names(rng: &mut Lcg) -> Vec<String> {
     out.into_iter().collect()
 }
 
-fn check(img: &str, io: &mut PathIo, live: &BTreeSet<String>, gone: &[String], after: &str) {
+fn check(
+    img: &str,
+    io: &mut common::UnsyncedIo,
+    live: &BTreeSet<String>,
+    gone: &[String],
+    after: &str,
+) {
     for name in live {
         read::resolve_path(io, &format!("/d/{name}"))
             .unwrap_or_else(|e| panic!("after {after}, /d/{name} is not found: {e}"));
@@ -63,7 +68,6 @@ fn check(img: &str, io: &mut PathIo, live: &BTreeSet<String>, gone: &[String], a
             "after {after}, the unlinked /d/{name} is still found"
         );
     }
-    <PathIo as BlockIo>::sync(io).expect("sync");
     let (ntfs, mut reader) = common::open(img);
     let listed: BTreeSet<String> = common::list_names(&ntfs, &mut reader, "/d")
         .into_iter()
@@ -83,7 +87,7 @@ fn a_directory_past_one_index_level_is_emptied_and_removed() {
     let f = File::create(&img).expect("create image");
     f.set_len(VOL_SIZE).expect("set_len");
     drop(f);
-    let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
+    let mut io = common::UnsyncedIo::open_rw(Path::new(&img)).expect("open_rw");
     format_filesystem(&mut io, VOL_SIZE, 4096, 4096, None, Some(1)).expect("format_filesystem");
     write::mkdir_io(&mut io, "/", "d").expect("mkdir /d");
 
@@ -123,7 +127,8 @@ fn a_directory_past_one_index_level_is_emptied_and_removed() {
         read::resolve_path(&mut io, "/d").is_err(),
         "/d is still found"
     );
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    // A create and an unlink a name: a sync each at least.
+    io.finish(2 * FILES as u64);
     let (ntfs, mut reader) = common::open(&img);
     assert!(
         !common::list_names(&ntfs, &mut reader, "/")

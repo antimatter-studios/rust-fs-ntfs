@@ -118,14 +118,20 @@ fn is_full_volume_refusal(err: &str) -> bool {
 fn fill_until_full(img: &str, dir: &str, prefix: &str) -> (usize, String) {
     let dir_path = format!("/{dir}");
     let mut created = 0usize;
+    let mut err = String::new();
+    let mut io = common::UnsyncedIo::open_rw(Path::new(img)).expect("open_rw");
     for i in 0..FILL_LIMIT {
         let name = format!("{prefix}{i:04}.txt");
-        match write::create_file(Path::new(img), &dir_path, &name) {
+        match write::create_file_io(&mut io, &dir_path, &name) {
             Ok(_) => created += 1,
-            Err(e) => return (created, e.into()),
+            Err(e) => {
+                err = e.into();
+                break;
+            }
         }
     }
-    (created, String::new())
+    io.finish(created as u64);
+    (created, err)
 }
 
 #[test]
@@ -324,9 +330,10 @@ fn root_dir_fills_gracefully_at_capacity() {
     let img = fill_vol("root_ceiling");
     let mut created = 0usize;
     let mut err = String::new();
+    let mut io = common::UnsyncedIo::open_rw(Path::new(&img)).expect("open_rw");
     for i in 0..FILL_LIMIT {
         let name = format!("r_{i:04}.txt");
-        match write::create_file(Path::new(&img), "/", &name) {
+        match write::create_file_io(&mut io, "/", &name) {
             Ok(_) => created += 1,
             Err(e) => {
                 err = e.into();
@@ -334,6 +341,7 @@ fn root_dir_fills_gracefully_at_capacity() {
             }
         }
     }
+    io.finish(created as u64);
     assert!(created >= 1, "must create at least one root entry");
     // The refusal must preserve the names already committed.
     assert!(
@@ -364,12 +372,14 @@ fn root_dir_fills_gracefully_at_capacity() {
 fn directory_takes_every_name(tag: &str, order: &[usize]) {
     let img = fresh_vol_with_records(tag, WINDOWS_MFT_RECORD);
     write::mkdir(Path::new(&img), "/", "d").expect("mkdir");
+    let mut io = common::UnsyncedIo::open_rw(Path::new(&img)).expect("open_rw");
     for (done, &i) in order.iter().enumerate() {
         let name = format!("f_{i:04}.txt");
-        write::create_file(Path::new(&img), "/d", &name).unwrap_or_else(|e| {
+        write::create_file_io(&mut io, "/d", &name).unwrap_or_else(|e| {
             panic!("create {name} after {done} names already in the directory: {e}")
         });
     }
+    io.finish(order.len() as u64);
 
     let names = list_subdir(&img, "d");
     assert_eq!(names.len(), order.len(), "independent parser lost entries");

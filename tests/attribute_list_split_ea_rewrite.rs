@@ -46,7 +46,7 @@ fn volume_with_a_listed_file(tag: &str) -> (String, u64) {
     let f = File::create(&img).expect("create image");
     f.set_len(VOL_SIZE).expect("set_len");
     drop(f);
-    let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
+    let mut io = common::UnsyncedIo::open_rw(Path::new(&img)).expect("open_rw");
     format_filesystem(&mut io, VOL_SIZE, CLUSTER, RECORD_SIZE, None, Some(1))
         .expect("format_filesystem");
     let rec = write::create_file_io(&mut io, "/", "f").expect("create /f");
@@ -91,7 +91,7 @@ fn volume_with_a_listed_file(tag: &str) -> (String, u64) {
         write::delete_named_stream_io(&mut io, "/f", &name)
             .unwrap_or_else(|e| panic!("delete /f:{name}: {e}"));
     }
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    io.sync_now(1);
     (img, rec)
 }
 
@@ -517,7 +517,7 @@ fn eas_are_true(img: &str, rec: u64, expected: &[(&[u8], Vec<u8>)], what: &str) 
 }
 
 fn write_ea(img: &str, name: &[u8], value: &[u8], what: &str) {
-    let mut io = PathIo::open_rw(Path::new(img)).expect("open_rw");
+    let mut io = common::UnsyncedIo::open_rw(Path::new(img)).expect("open_rw");
     write::write_ea_io(&mut io, "/f", name, value, 0).unwrap_or_else(|e| {
         panic!(
             "{what}: write EA {} of {} bytes on /f: {e}",
@@ -525,18 +525,18 @@ fn write_ea(img: &str, name: &[u8], value: &[u8], what: &str) {
             value.len()
         )
     });
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    io.sync_now(1);
 }
 
 fn remove_ea(img: &str, name: &[u8], what: &str) {
-    let mut io = PathIo::open_rw(Path::new(img)).expect("open_rw");
+    let mut io = common::UnsyncedIo::open_rw(Path::new(img)).expect("open_rw");
     write::remove_ea_io(&mut io, "/f", name).unwrap_or_else(|e| {
         panic!(
             "{what}: remove EA {} from /f: {e}",
             String::from_utf8_lossy(name)
         )
     });
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    io.sync_now(1);
 }
 
 /// Split `/f`'s `$EA` by hand and check the split is true before the
