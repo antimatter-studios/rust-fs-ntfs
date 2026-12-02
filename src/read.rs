@@ -2219,6 +2219,25 @@ pub fn read_dir_entries<T: BlockIo + ?Sized>(
     io: &mut T,
     dir_record: u64,
 ) -> Result<Vec<DirEntry>, Error> {
+    read_dir_entries_with(io, dir_record, false)
+}
+
+/// As [`read_dir_entries`], reading every allocated index block instead of the
+/// ones the tree reaches. A block a power cut left allocated after its names
+/// moved elsewhere is listed too. That is for salvage, where unreachable names
+/// are the point; a driver listing a directory uses [`read_dir_entries`].
+pub fn read_dir_entries_every_block<T: BlockIo + ?Sized>(
+    io: &mut T,
+    dir_record: u64,
+) -> Result<Vec<DirEntry>, Error> {
+    read_dir_entries_with(io, dir_record, true)
+}
+
+fn read_dir_entries_with<T: BlockIo + ?Sized>(
+    io: &mut T,
+    dir_record: u64,
+    every_block: bool,
+) -> Result<Vec<DirEntry>, Error> {
     let (_, dir_bytes) = read_directory_record_io(io, dir_record)?;
     if record_flags(&dir_bytes) & MFT_FLAG_DIRECTORY == 0 {
         return Err(Error::not_directory(format!(
@@ -2253,7 +2272,12 @@ pub fn read_dir_entries<T: BlockIo + ?Sized>(
     })?;
     if ir_flags & IH_FLAG_HAS_SUBNODES != 0 {
         let ia = idx_block::load_for_directory_io(io, dir_record)?;
-        for vcn in ia.allocated_block_vcns() {
+        let vcns = if every_block {
+            ia.allocated_block_vcns()
+        } else {
+            ia.tree_block_vcns(io)?
+        };
+        for vcn in vcns {
             let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
             index_io::collect_indx_block_entries(&block, &mut raw)?;
         }
