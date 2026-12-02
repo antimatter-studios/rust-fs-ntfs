@@ -10,6 +10,8 @@
 //! holds: `hiberfil.sys`, in a root folder block or in a log record added at
 //! the log's end. Nothing here was run on Windows.
 
+mod common;
+
 use fs_ntfs::block_io::BlockIo;
 use fs_ntfs::fsck;
 use std::collections::BTreeMap;
@@ -541,5 +543,49 @@ fn a_mount_that_does_not_replay_still_refuses() {
         let mut tried = disk.clone();
         fsck::prepare_rw_mount_io(&mut tried).expect_err("a log holding work");
         assert!(tried.writes.is_empty() && tried.blocks == disk.blocks);
+    }
+}
+
+/// The command-line `fsck.ntfs -y`, over the same volumes in a file.
+#[cfg(feature = "cli")]
+#[test]
+fn the_command_line_fsck_refuses_a_hibernated_volume_and_replays_a_cut_one() {
+    let capture = Capture::new();
+    let target = target(&capture.whole, "f0000064.bin");
+    let mut on_disk = capture.metadata_landed(false);
+    with_header(&mut on_disk, &target, b"hibr");
+    add_on_disk(&mut on_disk, &target);
+    let mut in_log = capture.metadata_landed(true);
+    with_header(&mut in_log, &target, b"hibr");
+    add_in_log(&mut in_log, &capture.whole, &target);
+    for (case, disk, writes) in [
+        ("hibernated on disk", on_disk, false),
+        ("hibernated in the log", in_log, false),
+        ("cut", capture.metadata_landed(true), true),
+    ] {
+        let img = common::temp_image_path("replay_hibernation_order");
+        let mut bytes = vec![0u8; disk.size as usize];
+        for (at, block) in &disk.blocks {
+            bytes[*at as usize..][..block.len()].copy_from_slice(block);
+        }
+        std::fs::write(&img, &bytes).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_rust-fs-ntfs"))
+            .args(["fsck", "-y", &img])
+            .output()
+            .expect("run fsck");
+        let said = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        let after = std::fs::read(&img).unwrap();
+        std::fs::remove_file(&img).unwrap();
+        if writes {
+            assert!(
+                after != bytes && out.status.code() == Some(1),
+                "{case}: {said}"
+            );
+        } else {
+            assert!(after == bytes, "{case}: fsck -y wrote: {said}");
+            assert!(said.contains("hibernated on this"), "{case}: {said}");
+            assert_eq!(out.status.code(), Some(4), "{case}: {said}");
+        }
     }
 }
