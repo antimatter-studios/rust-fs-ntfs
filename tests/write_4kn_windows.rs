@@ -11,11 +11,13 @@
 //! compares Windows' own listing and hashes with that report.
 #![cfg(windows)]
 
-use fs_core::FileDevice;
+use fs_core::{BlockDevice, BlockRead, FileDevice};
 use fs_ntfs::file::NtfsFileAPI;
-use fs_ntfs::volume::{NtfsVolumeAPI, Volume};
+use fs_ntfs::volume::Volume;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 const SOURCE: &str = "test-disks/ntfs-4kn-read.img";
 const HASHES: &str = "test-disks/ntfs-4kn-read.sha256.tsv";
@@ -297,18 +299,82 @@ fn change_windows_entries<V: NtfsFileAPI>(volume: &V, expected: &mut Expected) {
     expected.holds(&cut, &bytes);
 }
 
+/// The image, with the driver's flushes counted and not made: thousands of them
+/// are nearly all of this test's time on a busy disk. Nothing reads the image
+/// before [`Unsynced::flush_for_real`].
+struct Unsynced {
+    file: FileDevice,
+    requested: AtomicU64,
+    unflushed: AtomicU64,
+}
+
+impl Unsynced {
+    fn open(path: &str) -> Arc<Self> {
+        Arc::new(Self {
+            file: FileDevice::open_rw(path).unwrap(),
+            requested: AtomicU64::new(0),
+            unflushed: AtomicU64::new(0),
+        })
+    }
+
+    /// The driver asked for at least `at_least` flushes, the last of them after
+    /// its last write; then the one real flush.
+    fn flush_for_real(&self, at_least: u64) {
+        let requested = self.requested.load(Ordering::SeqCst);
+        assert!(
+            requested >= at_least,
+            "the driver asked for {requested} flushes, not at least {at_least}"
+        );
+        assert_eq!(
+            self.unflushed.load(Ordering::SeqCst),
+            0,
+            "writes the driver never asked to flush"
+        );
+        self.file.flush().unwrap();
+    }
+}
+
+impl BlockRead for Unsynced {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> fs_core::Result<()> {
+        self.file.read_at(offset, buf)
+    }
+
+    fn size_bytes(&self) -> u64 {
+        self.file.size_bytes()
+    }
+}
+
+impl BlockDevice for Unsynced {
+    fn write_at(&self, offset: u64, buf: &[u8]) -> fs_core::Result<()> {
+        self.unflushed.fetch_add(1, Ordering::SeqCst);
+        self.file.write_at(offset, buf)
+    }
+
+    fn flush(&self) -> fs_core::Result<()> {
+        self.requested.fetch_add(1, Ordering::SeqCst);
+        self.unflushed.store(0, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn is_writable(&self) -> bool {
+        self.file.is_writable()
+    }
+}
+
 #[test]
 fn files_and_directories_are_changed_for_windows_to_grade() {
     std::fs::copy(SOURCE, IMAGE).unwrap_or_else(|e| panic!("{SOURCE}: {e}; {PROVIDER} builds it"));
     let mut expected = Expected::from_windows();
 
-    let volume = Volume::open_writable(FileDevice::open_rw(IMAGE).unwrap()).unwrap();
+    let device = Unsynced::open(IMAGE);
+    let volume = Volume::open_writable(device.clone()).unwrap();
     assert_eq!(volume.boot().bytes_per_sector, 4096);
     assert_eq!(volume.boot().file_record_size, 1024);
     change_new_entries(&volume, &mut expected);
     change_windows_entries(&volume, &mut expected);
-    volume.flush().unwrap();
     drop(volume);
+    device.flush_for_real(3_800);
+    drop(device);
 
     // This crate's own reading of what it wrote; Windows' is the verdict.
     let volume = Volume::open(FileDevice::open(IMAGE).unwrap()).unwrap();
