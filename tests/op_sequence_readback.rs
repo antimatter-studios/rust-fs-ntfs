@@ -161,9 +161,9 @@ fn sequence(seed: u64) {
     // is more than the 90 seconds this sequence is given. Each step is read
     // back through a fresh descriptor on the same host file, which sees the
     // same bytes either way; nothing here is about what survives a crash.
-    // Every request is still counted and checked below, and the volume is
-    // synced for real once, before the retained samples are handed to
-    // Windows chkdsk or ntfs-3g.
+    // The driver's requests are still counted and checked below, and the volume
+    // is synced for real once, before ntfs-3g reads it. Windows chkdsk does not
+    // read these images: its retained samples come from `harness`, which syncs.
     let mut io = common::UnsyncedIo::open_rw(Path::new(&image)).expect("open writer");
     let mut asked = 0u64;
     mkfs::format_filesystem(&mut io, SIZE, 4096, 1024, Some("OPSEQ"), Some(seed)).expect("format");
@@ -234,8 +234,9 @@ fn sequence(seed: u64) {
                 Err(error) => panic!("write_at must succeed or hit the known W2.1 limit: {error}"),
             }
         }
-        io.sync().expect("sync");
+        // Counted before the loop's own sync, which the driver did not ask for.
         asked += io.requested();
+        io.sync().expect("sync");
         drop(io);
         verify(&image, &model, &initialized);
         io = common::UnsyncedIo::open_rw(Path::new(&image)).expect("reopen writer");
@@ -248,10 +249,10 @@ fn sequence(seed: u64) {
     trace.flush().unwrap();
     let refusal = write::create_file_io(&mut io, "/", "a").expect_err("duplicate must refuse");
     io.sync().expect("sync refusal");
-    asked += io.requested();
+    let changes = (STEPS - capacity_refusals) as u64;
     assert!(
-        asked >= STEPS as u64,
-        "the sequence asked for {asked} syncs over {STEPS} steps"
+        asked >= changes,
+        "the driver asked for {asked} syncs over {changes} successful steps"
     );
     // The one real sync, before anything outside this process reads the image.
     io.finish(0);
