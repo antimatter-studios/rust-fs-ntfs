@@ -280,6 +280,94 @@ fn lookup_in_directory<T: BlockIo + ?Sized>(
     }
 }
 
+/// Look for `name`, an ASCII name in any letter case, among every entry of
+/// the root folder. `Ok(None)` only when the whole folder was read and no
+/// entry has it: every node of the index tree, and every other block the
+/// index's bitmap has in use. Neither `$UpCase` nor the order of the entries
+/// is relied on, which a search that compares names needs (#137).
+pub(crate) fn find_in_whole_root<T: BlockIo + ?Sized>(
+    io: &mut T,
+    name: &str,
+) -> Result<Option<u64>, Error> {
+    let (_, dir_bytes) = read_directory_record_io(io, ROOT_RECORD_NUMBER)?;
+    if record_flags(&dir_bytes) & MFT_FLAG_DIRECTORY == 0 {
+        return Err(Error::io("the root folder's record is not a folder's"));
+    }
+    let mut found = None;
+    let mut visit = |entry: &[u16], reference: u64| {
+        let same = entry.len() == name.len()
+            && entry.iter().zip(name.bytes()).all(|(&unit, byte)| {
+                u8::try_from(unit).is_ok_and(|unit| unit.eq_ignore_ascii_case(&byte))
+            });
+        if same {
+            found = Some(reference);
+        }
+    };
+    let mut pending = index_io::walk_index_root_node(&dir_bytes, &mut visit)?;
+    let blocks = attr_io::find_attribute(&dir_bytes, AttrType::IndexAllocation, Some("$I30"));
+    if !pending.is_empty() || blocks.is_some() {
+        let ia = idx_block::load_for_directory_io(io, ROOT_RECORD_NUMBER)?;
+        let in_use = ia.allocated_block_vcns();
+        pending.extend(&in_use);
+        let mut visited = HashSet::new();
+        while let Some(vcn) = pending.pop() {
+            if in_use.binary_search(&vcn).is_err() {
+                return Err(Error::io(format!(
+                    "the root folder's index names VCN {vcn}, which is not in use"
+                )));
+            }
+            if visited.insert(vcn) {
+                let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
+                pending.extend(index_io::walk_indx_node(&block, &mut visit)?);
+            }
+        }
+    }
+    let Some(reference) = found else {
+        return Ok(None);
+    };
+    let record_number = reference & 0x0000_FFFF_FFFF_FFFF;
+    let (_, record) = read_mft_record_io(io, record_number)?;
+    refuse_if_stale(&record, record_number, (reference >> 48) as u16, name)?;
+    Ok(Some(record_number))
+}
+
+/// The first `len` bytes of a file's unnamed `$DATA`, as they are on disk:
+/// fewer when it is shorter. Refused when they are compressed, encrypted or
+/// in a hole, where the bytes read would not be the file's.
+pub(crate) fn plain_start_of_data<T: BlockIo + ?Sized>(
+    io: &mut T,
+    record_number: u64,
+    len: usize,
+) -> Result<Vec<u8>, Error> {
+    let (params, _, record, loc) = locate_attribute(io, record_number, AttrType::Data, None)?
+        .ok_or_else(|| Error::io(format!("record {record_number} has no unnamed $DATA")))?;
+    let flags = attr_io::attribute_flags(&record, &loc)
+        .ok_or_else(|| Error::io("a $DATA attribute too short to hold its flags"))?;
+    let transform = attr_io::describe_transform_flags(flags);
+    if !transform.is_empty() {
+        return Err(Error::io(format!("its data is {transform}")));
+    }
+    if !loc.is_resident {
+        let runs = loc
+            .non_resident_mapping_pairs_offset
+            .and_then(|mpo| {
+                record.get(loc.attr_offset + mpo as usize..loc.attr_offset + loc.attr_length)
+            })
+            .ok_or_else(|| Error::io("its run list is out of bounds"))
+            .and_then(data_runs::decode_runs)?;
+        let clusters = (len as u64).div_ceil(params.cluster_size);
+        for vcn in 0..clusters {
+            let past_end = runs
+                .last()
+                .is_none_or(|run| vcn >= run.starting_vcn + run.length);
+            if !past_end && data_runs::vcn_to_lcn(&runs, vcn).is_none() {
+                return Err(Error::io("its data begins in a hole"));
+            }
+        }
+    }
+    read_attribute_range(io, record_number, AttrType::Data, None, 0, len)
+}
+
 /// Read an attribute's full value bytes natively (no upstream `ntfs` crate).
 ///
 /// Handles resident values, non-resident values (walking the data runs via

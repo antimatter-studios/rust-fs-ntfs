@@ -330,6 +330,101 @@ pub(crate) fn lookup_indx_node(
     )
 }
 
+/// Visit every entry of an index node, in the order they are stored:
+/// `visit(name, file reference)` for each one that names a file, and the
+/// child VCNs are returned. An entry that does not parse, or a node that does
+/// not end with its last entry, is an error: a caller that saw no name in a
+/// node this accepted has seen all of it.
+fn walk_node(
+    buf: &[u8],
+    ih_start: usize,
+    limit: usize,
+    visit: &mut dyn FnMut(&[u16], u64),
+) -> Result<Vec<u64>, Error> {
+    if ih_start.saturating_add(INDEX_HEADER_SIZE) > limit || limit > buf.len() {
+        return Err(Error::io("index node is too short for an index header"));
+    }
+    let field = |at| read_u32_le(buf, ih_start + at).ok_or(Error::io("index node is too short"));
+    let first = field(IH_FIRST_ENTRY_OFFSET)? as usize;
+    let end = ih_start
+        .checked_add(field(IH_TOTAL_SIZE_OF_ENTRIES)? as usize)
+        .filter(|&end| end <= limit)
+        .ok_or_else(|| Error::io("index node entries run past their container"))?;
+    if first < INDEX_HEADER_SIZE || !first.is_multiple_of(8) {
+        return Err(Error::io("index node's first entry is not at a boundary"));
+    }
+    let mut children = Vec::new();
+    let mut cursor = ih_start + first;
+    while cursor < end {
+        if cursor.saturating_add(IE_KEY_START) > end {
+            return Err(Error::io(format!(
+                "index entry header at {cursor} runs past the node"
+            )));
+        }
+        let u16_at = |at| usize::from(u16::from_le_bytes([buf[at], buf[at + 1]]));
+        let length = u16_at(cursor + IE_LENGTH);
+        let key_length = u16_at(cursor + IE_KEY_LENGTH);
+        let flags = u16_at(cursor + IE_FLAGS) as u16;
+        let entry_end = cursor
+            .checked_add(length)
+            .filter(|&entry_end| length >= IE_KEY_START && entry_end <= end)
+            .ok_or_else(|| Error::io(format!("malformed index entry at {cursor}")))?;
+        if flags & IE_FLAG_HAS_SUBNODE != 0 {
+            if length < IE_KEY_START + 8 {
+                return Err(Error::io(format!(
+                    "index entry at {cursor} is too short for its child VCN"
+                )));
+            }
+            children.push(u64::from_le_bytes(
+                buf[entry_end - 8..entry_end].try_into().unwrap(),
+            ));
+        }
+        if flags & IE_FLAG_LAST != 0 {
+            if entry_end != end {
+                return Err(Error::io("index node holds entries past its last one"));
+            }
+            return Ok(children);
+        }
+        if key_length < FN_NAME_OFFSET || cursor + IE_KEY_START + key_length > entry_end {
+            return Err(Error::io(format!(
+                "malformed $FILE_NAME key in index entry at {cursor}"
+            )));
+        }
+        let at = cursor + IE_FILE_REFERENCE;
+        let reference = u64::from_le_bytes(buf[at..at + 8].try_into().unwrap());
+        visit(&entry_name(buf, cursor, length)?, reference);
+        cursor = entry_end;
+    }
+    Err(Error::io("index node has no LAST entry"))
+}
+
+/// [`walk_node`] over a directory record's `$INDEX_ROOT:$I30`.
+pub(crate) fn walk_index_root_node(
+    record: &[u8],
+    visit: &mut dyn FnMut(&[u16], u64),
+) -> Result<Vec<u64>, Error> {
+    let ir = attr_io::find_attribute(record, AttrType::IndexRoot, Some(stream::I30))
+        .filter(|ir| ir.is_resident)
+        .ok_or_else(|| Error::io("no resident $INDEX_ROOT:$I30"))?;
+    let value_offset = ir
+        .resident_value_offset
+        .ok_or(Error::io("no value_offset"))? as usize;
+    let ih_start = ir.attr_offset + value_offset + IR_INDEX_HEADER_OFFSET;
+    walk_node(record, ih_start, index_root_value_end(record, &ir)?, visit)
+}
+
+/// [`walk_node`] over a clean (post-fixup) INDX block.
+pub(crate) fn walk_indx_node(
+    block: &[u8],
+    visit: &mut dyn FnMut(&[u16], u64),
+) -> Result<Vec<u64>, Error> {
+    if block.len() < 4 || &block[..4] != b"INDX" {
+        return Err(Error::io("not an INDX block (fixup missing?)"));
+    }
+    let start = crate::idx_block::INDX_INDEX_HEADER_OFFSET;
+    walk_node(block, start, block.len(), visit)
+}
+
 /// One located index entry inside an `$INDEX_ROOT`.
 ///
 /// `#[non_exhaustive]`: this type is returned, not built, by anyone

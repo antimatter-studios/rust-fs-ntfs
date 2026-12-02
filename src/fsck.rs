@@ -943,38 +943,33 @@ const HIBERFIL_HEADER_BYTES: usize = 4096;
 /// next write lands on metadata that no longer matches what it cached. The
 /// log cannot tell this from a crash, so a replay is no answer either.
 ///
-/// The test is ntfs-3g's, which refuses a read-write mount on it: a header
-/// beginning `hibr`, or `HIBR` from Windows 8, or a file too short to hold
-/// a header at all. A header of zeros is not hibernated. A `hiberfil.sys`
-/// that cannot be read is an error, which a caller about to write refuses.
+/// Not hibernated only when that is shown: the whole root folder was read and
+/// has no `hiberfil.sys`, or its header is all zeros, or begins `wake`, which
+/// Windows writes once it has resumed. Any other header is (`hibr`, `HIBR`, a
+/// resume in progress, one not known), as is a file too short to hold one. A
+/// folder or a `hiberfil.sys` that cannot be read is an error, which a caller
+/// about to write refuses.
 pub fn hibernation_io<T: FsckIo>(io: &mut T) -> Result<Option<String>, Error> {
-    let record = match crate::read::resolve_path(io, "/hiberfil.sys") {
-        Ok(record) => record,
-        Err(e) if e.kind() == Kind::NotFound => return Ok(None),
-        Err(e) => return Err(e.context("look up hiberfil.sys")),
+    let Some(record) = crate::read::find_in_whole_root(io, "hiberfil.sys")
+        .map_err(|e| e.context("look up hiberfil.sys"))?
+    else {
+        return Ok(None);
     };
-    let header = crate::read::read_attribute_range(
-        io,
-        record,
-        AttrType::Data,
-        None,
-        0,
-        HIBERFIL_HEADER_BYTES,
-    )
-    .map_err(|e| e.context("read hiberfil.sys's header"))?;
+    let header = crate::read::plain_start_of_data(io, record, HIBERFIL_HEADER_BYTES)
+        .map_err(|e| e.context("read hiberfil.sys's header"))?;
     if header.len() < HIBERFIL_HEADER_BYTES {
         return Ok(Some(format!(
             "hiberfil.sys is {} bytes, too short to hold its {HIBERFIL_HEADER_BYTES}-byte header",
             header.len()
         )));
     }
-    match &header[..4] {
-        b"hibr" | b"HIBR" => Ok(Some(format!(
-            "hiberfil.sys's header begins {:?}",
-            String::from_utf8_lossy(&header[..4])
-        ))),
-        _ => Ok(None),
+    if header.iter().all(|&b| b == 0) || header[..4].eq_ignore_ascii_case(b"wake") {
+        return Ok(None);
     }
+    Ok(Some(format!(
+        "hiberfil.sys's header begins {:?}",
+        String::from_utf8_lossy(&header[..4])
+    )))
 }
 
 /// Refuse to write to a volume Windows is hibernated on, before anything

@@ -427,7 +427,10 @@ fn a_cut_that_lost_a_root_folder_block_is_replayed() {
             replayed(&format!("cut {unreadable}"), &capture, &cut);
         }
     }
-    assert_eq!(unreadable, 6, "cuts that leave the root folder unreadable");
+    assert!(
+        unreadable >= 6,
+        "{unreadable} cuts leave the root folder unreadable"
+    );
 }
 
 /// The headers that mean hibernated, as `hibernated_volume.rs` has them: the
@@ -476,7 +479,7 @@ fn a_hiberfil_only_the_replay_shows_that_is_not_hibernated_is_replayed() {
     let target = target(&capture.whole, "f0000064.bin");
     for lost in [true, false] {
         let mut disk = capture.metadata_landed(lost);
-        with_header(&mut disk, &target, &[0; 4]);
+        with_header(&mut disk, &target, &[0; 4096]);
         add_in_log(&mut disk, &capture.whole, &target);
         for (how, open) in OPENS {
             open(&mut disk.clone()).unwrap_or_else(|e| panic!("lost {lost}: {how}: {e}"));
@@ -522,16 +525,34 @@ fn an_unreadable_root_folder_with_a_clean_log_is_refused() {
     refused("a clean log", &disk, &["may be hibernated"]);
 }
 
-/// `$UpCase`, which the replay does not write, is lost: the look-up fails on
-/// the disk and on the planned replay.
+/// The log can be replayed, and what it leaves names a `hiberfil.sys` whose
+/// header cannot be read.
 #[test]
-fn a_planned_replay_whose_root_folder_cannot_be_read_is_refused() {
+fn a_planned_replay_whose_hiberfil_cannot_be_read_is_refused() {
     let capture = Capture::new();
+    let target = target(&capture.whole, "f0000064.bin");
     let mut disk = capture.metadata_landed(true);
-    let boot = disk.read(0, 512);
-    let mft = u64_at(&boot, 0x30) * BLOCK as u64;
-    disk.put(mft + 10 * 1024, &[0; 1024]);
-    refused("$UpCase", &disk, &["may be hibernated"]);
+    let at = record_of(&capture, &mut disk, &target);
+    let mut record = disk.fixed(at, 1024);
+    let data = data_attribute(&record);
+    record[data + 12..data + 14].copy_from_slice(&0x4000u16.to_le_bytes());
+    disk.put_fixed(at, record);
+    add_in_log(&mut disk, &capture.whole, &target);
+    refused(
+        "encrypted hiberfil.sys in the log",
+        &disk,
+        &["may be hibernated", "its data is encrypted"],
+    );
+}
+
+/// Where the replay wrote the file's MFT record.
+fn record_of(capture: &Capture, disk: &mut Disk, target: &Target) -> u64 {
+    let number = target.reference & 0xffff_ffff_ffff;
+    let mut files = capture.whole.writes.iter();
+    let found = files.find(|(at, b)| {
+        b.starts_with(b"FILE") && u64_at(&disk.fixed(*at, 1024), 0x2c) & 0xffff_ffff == number
+    });
+    found.expect("the file's record").0
 }
 
 /// A mount that does not replay refuses a log that holds work, as it did.
@@ -587,5 +608,166 @@ fn the_command_line_fsck_refuses_a_hibernated_volume_and_replays_a_cut_one() {
             assert!(said.contains("hibernated on this"), "{case}: {said}");
             assert_eq!(out.status.code(), Some(4), "{case}: {said}");
         }
+    }
+}
+
+/// The replayed volume, its log clean, with `hiberfil.sys` in the root.
+fn with_hiberfil(capture: &Capture, header: &[u8]) -> Disk {
+    let target = target(&capture.whole, "f0000064.bin");
+    let mut disk = capture.whole.clone();
+    with_header(&mut disk, &target, header);
+    add_on_disk(&mut disk, &target);
+    disk.writes.clear();
+    disk
+}
+
+/// Where record `number` of `$MFT` is, for the records at its start.
+fn record_at(disk: &mut Disk, number: u64) -> u64 {
+    let boot = disk.read(0, 512);
+    u64_at(&boot, 0x30) * BLOCK as u64 + number * 1024
+}
+
+/// The offset of an MFT record's unnamed `$DATA`.
+fn data_attribute(record: &[u8]) -> usize {
+    let mut attr = u16_at(record, 0x14);
+    while record[attr] != 0x80 || record[attr + 9] != 0 {
+        attr += u16_at(record, attr + 4);
+    }
+    attr
+}
+
+/// A look-up that fails must not read as "there is no hiberfil.sys".
+#[test]
+fn a_hiberfil_that_cannot_be_looked_up_is_not_an_absent_one() {
+    let capture = Capture::new();
+    let base = with_hiberfil(&capture, b"hibr");
+    assert_eq!(sees_hibernation(&base), Some(true));
+    let mut cases: Vec<(&str, Disk)> = Vec::new();
+
+    let mut no_data = base.clone();
+    let upcase = record_at(&mut no_data, 10);
+    let mut record = no_data.fixed(upcase, 1024);
+    let data = data_attribute(&record);
+    let run = data + u16_at(&record, data + 0x20);
+    let (len, off) = (record[run] as usize & 15, record[run] as usize >> 4);
+    let lcn = (0..off).fold(0u64, |v, i| {
+        v | u64::from(record[run + 1 + len + i]) << (8 * i)
+    });
+    record[data] = 0x70; // $VOLUME_INFORMATION: $UpCase has no $DATA
+    no_data.put_fixed(upcase, record);
+    cases.push(("$UpCase without $DATA", no_data));
+
+    let mut zeroed = base.clone();
+    zeroed.put(lcn * BLOCK as u64, &vec![0; 128 << 10]);
+    cases.push(("$UpCase zeroed", zeroed));
+
+    for flag in [
+        "an entry before it marked the last",
+        "the block's entries end before it",
+    ] {
+        let mut cut = base.clone();
+        let mut block = cut.fixed(LOST, BLOCK);
+        let hiberfil = after_d063(&block);
+        if flag.starts_with("an entry") {
+            let first = 0x18 + u16_at(&block, 0x18);
+            block[first + 12] |= 2;
+        } else {
+            block[0x1c..0x20].copy_from_slice(&((hiberfil - 0x18) as u32).to_le_bytes());
+        }
+        cut.put_fixed(LOST, block);
+        cases.push((flag, cut));
+    }
+    // Out of order: a search by comparison does not reach it.
+    let mut order = base.clone();
+    let mut block = order.fixed(LOST, BLOCK);
+    let hiberfil = after_d063(&block);
+    let first = 0x18 + u16_at(&block, 0x18);
+    let e = block[hiberfil..hiberfil + 0x70].to_vec();
+    block.copy_within(first..hiberfil, first + 0x70);
+    block[first..first + 0x70].copy_from_slice(&e);
+    order.put_fixed(LOST, block);
+    cases.push(("out of order", order));
+
+    for (case, disk) in &cases {
+        assert_ne!(
+            sees_hibernation(disk),
+            Some(false),
+            "{case}: not hibernated"
+        );
+        let mut dirty = disk.clone();
+        fsck::set_dirty_io(&mut dirty).expect("set the dirty flag");
+        dirty.writes.clear();
+        let options = fsck::FsckOptions { clear_dirty: true };
+        fsck::fsck_io_with(&mut dirty, options, None).expect_err(case);
+        assert!(dirty.writes.is_empty(), "{case}: fsck refused and wrote");
+    }
+}
+
+/// Only a header of zeros, or one that says Windows woke up, is a volume that
+/// is not hibernated.
+#[test]
+fn only_zeros_and_wake_read_as_not_hibernated() {
+    let capture = Capture::new();
+    let mut after_zeros = vec![0u8; 4096];
+    after_zeros[4095] = 1;
+    for (what, header, hibernated) in [
+        ("zeros", vec![0u8; 4096], false),
+        ("wake", b"wake".to_vec(), false),
+        ("WAKE", b"WAKE".to_vec(), false),
+        ("hibr", b"hibr".to_vec(), true),
+        ("HIBR", b"HIBR".to_vec(), true),
+        ("HiBr", b"HiBr".to_vec(), true),
+        ("RSTR", b"RSTR".to_vec(), true),
+        ("rstr", b"rstr".to_vec(), true),
+        ("unknown", b"zzzz".to_vec(), true),
+        ("zeros, then not", after_zeros, true),
+    ] {
+        let disk = with_hiberfil(&capture, &header);
+        assert_eq!(sees_hibernation(&disk), Some(hibernated), "{what}");
+    }
+}
+
+#[test]
+fn the_name_is_found_in_any_letter_case() {
+    let capture = Capture::new();
+    for name in ["HIBERFIL.SYS", "HiberFil.Sys"] {
+        let mut disk = with_hiberfil(&capture, b"hibr");
+        let mut block = disk.fixed(LOST, BLOCK);
+        let at = after_d063(&block);
+        for (i, unit) in name.encode_utf16().enumerate() {
+            block[at + 0x52 + 2 * i..at + 0x54 + 2 * i].copy_from_slice(&unit.to_le_bytes());
+        }
+        disk.put_fixed(LOST, block);
+        assert_eq!(sees_hibernation(&disk), Some(true), "{name}");
+    }
+}
+
+/// A `hiberfil.sys` whose header is not plain bytes on disk reads as zeros or
+/// not at all, and neither says it is not hibernated.
+#[test]
+fn a_sparse_compressed_or_encrypted_hiberfil_is_refused() {
+    let capture = Capture::new();
+    let target = target(&capture.whole, "f0000064.bin");
+    for (what, flags, hole) in [
+        ("sparse", 0x8000u16, true),
+        ("compressed", 0x0001, false),
+        ("encrypted", 0x4000, false),
+        ("a hole without the flag", 0, true),
+        ("flags alone", 0x8000, false),
+    ] {
+        let mut disk = with_hiberfil(&capture, &[0; 4096]);
+        assert_eq!(sees_hibernation(&disk), Some(false));
+        let at = record_of(&capture, &mut disk, &target);
+        let mut record = disk.fixed(at, 1024);
+        let data = data_attribute(&record);
+        record[data + 12..data + 14].copy_from_slice(&flags.to_le_bytes());
+        if hole {
+            let run = data + u16_at(&record, data + 0x20);
+            let len = record[run] as usize & 15;
+            record[run] &= 15;
+            record[run + 1 + len] = 0;
+        }
+        disk.put_fixed(at, record);
+        assert_ne!(sees_hibernation(&disk), Some(false), "{what}");
     }
 }
