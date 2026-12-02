@@ -16,6 +16,7 @@ use fs_ntfs::file::NtfsFileAPI;
 use fs_ntfs::volume::Volume;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -321,6 +322,11 @@ impl Unsynced {
     /// its last write; then the one real flush.
     fn flush_for_real(&self, at_least: u64) {
         let requested = self.requested.load(Ordering::SeqCst);
+        // Past the test's capture, so that the job's log has it.
+        let _ = writeln!(
+            std::io::stderr(),
+            "the driver asked for {requested} flushes; one is made"
+        );
         assert!(
             requested >= at_least,
             "the driver asked for {requested} flushes, not at least {at_least}"
