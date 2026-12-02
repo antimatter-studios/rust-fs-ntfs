@@ -514,6 +514,7 @@ pub fn count_free_io<T: BlockIo + ?Sized>(io: &mut T, bm: &MftBitmap) -> Result<
 /// Mark MFT record `n` as allocated (set bit = 1).
 pub fn allocate(image: &Path, bm: &MftBitmap, n: u64) -> Result<(), Error> {
     let mut io = PathIo::open_rw(image)?;
+    crate::fsck::refuse_hibernated_io(&mut io, "a write to the volume")?;
     allocate_io(&mut io, bm, n)
 }
 
@@ -524,6 +525,7 @@ pub fn allocate_io<T: BlockIo + ?Sized>(io: &mut T, bm: &MftBitmap, n: u64) -> R
 /// Mark MFT record `n` as free (set bit = 0).
 pub fn free(image: &Path, bm: &MftBitmap, n: u64) -> Result<(), Error> {
     let mut io = PathIo::open_rw(image)?;
+    crate::fsck::refuse_hibernated_io(&mut io, "a write to the volume")?;
     free_io(&mut io, bm, n)
 }
 

@@ -3994,6 +3994,10 @@ fn repair_in_place(
             ));
             return -1;
         }
+        if let Err(e) = crate::repair_journal::refuse_hibernated(&saved, &mut io) {
+            set_einval(&format!("{func}: {name}: nothing written: {e}"));
+            return -1;
+        }
         if let Err(e) = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
