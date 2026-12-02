@@ -624,6 +624,21 @@ mod tests {
 
     // --- allocated_block_vcns ---------------------------------------------
 
+    /// Blocks smaller than a cluster are numbered in 512-byte units.
+    #[test]
+    fn a_block_smaller_than_a_cluster_is_found_by_its_512_byte_units() {
+        let run = DataRun {
+            starting_vcn: 0,
+            length: 1,
+            lcn: Some(10),
+        };
+        let ia = make_ia(4096, 65536, vec![run], vec![0b101], 3 * 4096);
+        assert_eq!(ia.allocated_block_vcns(), vec![0, 16]);
+        assert!(ia.block_in_use(16) && !ia.block_in_use(8) && !ia.block_in_use(1));
+        let at = vcn_to_disk_offset(&ia, 16, u64::MAX).unwrap();
+        assert_eq!(at, 10 * 65536 + 8192);
+    }
+
     #[test]
     fn allocated_block_vcns_empty_bitmap_yields_empty() {
         let ia = make_ia(4096, 4096, vec![], vec![0u8; 4], 0);

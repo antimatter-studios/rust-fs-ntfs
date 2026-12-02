@@ -299,12 +299,30 @@ fn cmp_ascii_name(name: &str, entry: &[u16]) -> std::cmp::Ordering {
 /// entries before the name before it, and the rest after, so that there is
 /// nowhere else for it to be. Blocks not on the way prove nothing and are not
 /// read. `$UpCase` is not needed (#137).
+///
+/// Where a block on the way cannot be read, `Ok(None)` if `$MFT`, read whole,
+/// has no such file.
 pub(crate) fn find_in_root<T: BlockIo + ?Sized>(
     io: &mut T,
     name: &str,
 ) -> Result<Option<u64>, Error> {
-    let found = find_in_root_index(io, name)
-        .map_err(|e| e.context("the root folder is damaged on the way to it"))?;
+    let found = match find_in_root_index(io, name) {
+        Ok(found) => found,
+        Err(e) => match mft_proves_not_in_root(io, name) {
+            Ok(true) => None,
+            Ok(false) => {
+                return Err(
+                    e.context("the root folder is damaged on the way to it, and $MFT has the file")
+                )
+            }
+            Err(mft) => {
+                return Err(e.context(format!(
+                    "the root folder is damaged on the way to it, and $MFT does not show \
+                     there is none ({mft})"
+                )))
+            }
+        },
+    };
     let Some(reference) = found else {
         return Ok(None);
     };
@@ -357,6 +375,86 @@ fn find_in_root_index<T: BlockIo + ?Sized>(io: &mut T, name: &str) -> Result<Opt
             )));
         }
         node = index_io::walk_indx_node(&idx_block::read_indx_block_io(io, ia, vcn)?)?;
+    }
+}
+
+/// Whether `$MFT`, read whole, shows that no file is `name`, an ASCII name in
+/// any letter case, in the root folder. An error when it does not read whole:
+/// a record that is damaged, or does not parse to its end, may be the file's.
+pub(crate) fn mft_proves_not_in_root<T: BlockIo + ?Sized>(
+    io: &mut T,
+    name: &str,
+) -> Result<bool, Error> {
+    let records = crate::mft_bitmap::locate_io(io)?.mft_records();
+    let params = crate::mft_io::read_boot_params_io(io)?;
+    let bitmap_len = usize::try_from(records.div_ceil(8))
+        .map_err(|_| Error::io("$MFT's bitmap does not fit in memory"))?;
+    // A bitmap shorter than $MFT has nothing in use past its end.
+    let bitmap = read_attribute_range(io, 0, AttrType::Bitmap, None, 0, bitmap_len)?;
+    let mut record = vec![0u8; params.file_record_size as usize];
+    for number in 0..records {
+        let at = crate::mft_io::mft_record_offset_io(io, &params, number)?;
+        io.read_exact_at(at, &mut record)
+            .map_err(|e| Error::io(format!("read MFT record {number}: {e}")))?;
+        let allocated = bitmap
+            .get((number / 8) as usize)
+            .is_some_and(|byte| byte & (1 << (number % 8)) != 0);
+        if !allocated && record.iter().all(|&b| b == 0) {
+            continue;
+        }
+        let damaged = |what: &str| Error::io(format!("MFT record {number} {what}"));
+        crate::mft_io::apply_fixup_on_read(&mut record, params.bytes_per_sector)
+            .map_err(|e| e.context(format!("MFT record {number} is damaged")))?;
+        if record_flags(&record) & 1 == 0 && !allocated {
+            continue;
+        }
+        let names = strict_names(&record).ok_or_else(|| damaged("does not parse"))?;
+        if names.iter().any(|(parent, units)| {
+            *parent == ROOT_RECORD_NUMBER && cmp_ascii_name(name, units).is_eq()
+        }) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The parent record and name of every `$FILE_NAME` in an MFT record, or
+/// `None` when its attributes do not parse to the end mark.
+fn strict_names(record: &[u8]) -> Option<Vec<(u64, Vec<u16>)>> {
+    let u16_at = |at: usize| Some(u16::from_le_bytes(record.get(at..at + 2)?.try_into().ok()?));
+    let u32_at = |at: usize| Some(u32::from_le_bytes(record.get(at..at + 4)?.try_into().ok()?));
+    if record.get(..4)? != b"FILE" {
+        return None;
+    }
+    let mut names = Vec::new();
+    let mut at = u16_at(0x14)? as usize;
+    loop {
+        let kind = u32_at(at)?;
+        if kind == u32::MAX {
+            return Some(names);
+        }
+        let length = u32_at(at + 4)? as usize;
+        if length < 0x18 || !length.is_multiple_of(8) || at + length > record.len() {
+            return None;
+        }
+        if kind == AttrType::FileName as u32 {
+            if record[at + 8] != 0 {
+                return None;
+            }
+            let (value, size) = (u16_at(at + 0x14)? as usize, u32_at(at + 0x10)? as usize);
+            let value = record[at..at + length].get(value..value.checked_add(size)?)?;
+            let units = value.get(0x42..0x42 + 2 * *value.get(0x40)? as usize)?;
+            let mut parent = [0u8; 8];
+            parent[..6].copy_from_slice(value.get(..6)?);
+            names.push((
+                u64::from_le_bytes(parent),
+                units
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect(),
+            ));
+        }
+        at += length;
     }
 }
 

@@ -96,6 +96,11 @@ impl MftBitmap {
         self.total_bits().min(self.records)
     }
 
+    /// Every record `$MFT` holds, whatever its bitmap describes.
+    pub(crate) fn mft_records(&self) -> u64 {
+        self.records
+    }
+
     /// The bit count `$MFT:$Bitmap` declares, unbounded by the volume.
     fn declared_bits(&self) -> u64 {
         match &self.layout {

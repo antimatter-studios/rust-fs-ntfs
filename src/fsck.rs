@@ -1006,7 +1006,7 @@ fn header_says_hibernated<T: FsckIo + ?Sized>(
 
 /// What a look at a volume that is not refused outright showed.
 #[must_use]
-enum Seen {
+pub(crate) enum Seen {
     NotHibernated,
     /// `hiberfil.sys` could not be looked up or read: the refusal to give,
     /// unless more is known.
@@ -1015,13 +1015,18 @@ enum Seen {
 
 /// Refuse to write to a volume Windows is hibernated on, before anything
 /// is written: see [`hibernation_io`]. `doing` names what was refused.
-fn refuse_if_hibernated<T: FsckIo + ?Sized>(io: &mut T, doing: &str) -> Result<Seen, Error> {
+pub(crate) fn refuse_if_hibernated<T: FsckIo + ?Sized>(
+    io: &mut T,
+    doing: &str,
+) -> Result<Seen, Error> {
     match hibernation_io(io) {
         Ok(None) => Ok(Seen::NotHibernated),
         Ok(Some(why)) => Err(hibernated(doing, &why)),
         Err(e) => Ok(Seen::Unreadable(Error::refused(format!(
             "{doing} refused: hiberfil.sys could not be read ({e}), so Windows may be \
-             hibernated on this volume"
+             hibernated on this volume. The volume can be read; to repair it, start Windows \
+             and shut it down fully, or make a copy and repair the copy on a system that \
+             does not resume from it"
         )))),
     }
 }
@@ -1067,6 +1072,45 @@ pub(crate) fn refuse_hibernated_after_io<T: FsckIo + ?Sized>(
 ) -> Result<(), Error> {
     refuse_hibernated_io(io, doing)?;
     refuse_hibernated_io(&mut After::new(io, writes), doing)
+}
+
+/// For a resumed repair whose disk cannot be told ([`Seen::Unreadable`]): not
+/// refused when what is unreadable is only what the repair itself wrote, so
+/// that the volume reads with `undo` laid over it, and with `rest`, and
+/// neither shows hibernation; nor does any MFT record of the file that can be
+/// read.
+///
+/// Cut while writing a unit, `undo` is that unit's after-images and `rest` the
+/// whole plan's. Cut between units, `undo` is the before-images of those
+/// applied, the last first, which is the volume as the repair began, and
+/// `rest` what is left to write.
+#[cfg(feature = "plan-file")]
+pub(crate) fn refuse_hibernated_resume_io<T: FsckIo + ?Sized>(
+    io: &mut T,
+    undo: &[(u64, &[u8])],
+    rest: &[(u64, &[u8])],
+    refusal: &Error,
+    doing: &str,
+) -> Result<(), Error> {
+    refuse_known_record_io(io, refusal, doing)?;
+    refuse_hibernated_io(&mut After::new(&mut *io, undo), doing)?;
+    refuse_hibernated_io(&mut After::new(io, rest), doing)
+}
+
+/// Refuse when the file's own MFT record can be found, where the root folder
+/// cannot be searched, unless its header shows it is not hibernated.
+fn refuse_known_record_io<T: FsckIo + ?Sized>(
+    io: &mut T,
+    refusal: &Error,
+    doing: &str,
+) -> Result<(), Error> {
+    let own = |e: Error| Error::refused(format!("{refusal}; {e}"));
+    for record in crate::read::records_named_in_root(io, "hiberfil.sys").map_err(own)? {
+        if let Some(why) = header_says_hibernated(io, record).map_err(own)? {
+            return Err(hibernated(doing, &why));
+        }
+    }
+    Ok(())
 }
 
 /// The volume with writes laid over it in order, for reading only.
@@ -1146,13 +1190,7 @@ fn plan_unhibernated<T: FsckIo>(
         }
     };
     if let Seen::Unreadable(refusal) = seen {
-        let own = |e: Error| Error::refused(format!("{refusal}; {e}"));
-        let records = crate::read::records_named_in_root(io, "hiberfil.sys").map_err(own)?;
-        for record in records {
-            if let Some(why) = header_says_hibernated(io, record).map_err(own)? {
-                return Err(hibernated(doing, &why));
-            }
-        }
+        refuse_known_record_io(io, &refusal, doing)?;
     }
     refuse_hibernated_io(&mut Replayed::new(io, &planned.plan.writes), doing)?;
     Ok(planned)
