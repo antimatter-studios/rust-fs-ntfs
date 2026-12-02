@@ -697,30 +697,25 @@ fn the_command_line_fsck_refuses_a_hibernated_volume_and_replays_a_cut_one() {
         ("hibernated in the log", in_log, false),
         ("cut", capture.metadata_landed(true), true),
     ] {
-        let img = common::temp_image_path("replay_hibernation_order");
-        let mut bytes = vec![0u8; disk.size as usize];
-        for (at, block) in &disk.blocks {
-            bytes[*at as usize..][..block.len()].copy_from_slice(block);
-        }
-        std::fs::write(&img, &bytes).unwrap();
+        let (img, before) = to_file(&disk);
         let out = Command::new(env!("CARGO_BIN_EXE_rust-fs-ntfs"))
             .args(["fsck", "-y", &img])
             .output()
             .expect("run fsck");
         let said = String::from_utf8_lossy(&out.stdout).into_owned()
             + &String::from_utf8_lossy(&out.stderr);
-        let after = std::fs::read(&img).unwrap();
+        let after = common::image_digest(&img).unwrap();
         std::fs::remove_file(&img).unwrap();
         // Said before a replay, whatever comes of it: the case it cannot see.
         let notice = String::from_utf8_lossy(&out.stderr).contains("on another drive");
         assert!(notice, "{case}: the notice: {said}");
         if writes {
             assert!(
-                after != bytes && out.status.code() == Some(1),
+                after != before && out.status.code() == Some(1),
                 "{case}: {said}"
             );
         } else {
-            assert!(after == bytes, "{case}: fsck -y wrote: {said}");
+            assert!(after == before, "{case}: fsck -y wrote: {said}");
             assert!(said.contains("hibernated on this"), "{case}: {said}");
             assert_eq!(out.status.code(), Some(4), "{case}: {said}");
         }
@@ -912,15 +907,19 @@ fn a_sparse_compressed_or_encrypted_hiberfil_is_refused() {
     }
 }
 
-/// A disk's bytes in a file of its own.
-fn to_file(disk: &Disk) -> (String, Vec<u8>) {
+/// A disk's bytes in a file of its own, and the file's digest.
+fn to_file(disk: &Disk) -> (String, [u8; 32]) {
+    use std::io::{Seek, SeekFrom, Write};
     let img = common::temp_image_path("replay_hibernation_order");
-    let mut bytes = vec![0u8; disk.size as usize];
+    let mut file = std::fs::File::create(&img).unwrap();
+    file.set_len(disk.size).unwrap();
     for (at, block) in &disk.blocks {
-        bytes[*at as usize..][..block.len()].copy_from_slice(block);
+        file.seek(SeekFrom::Start(*at)).unwrap();
+        file.write_all(block).unwrap();
     }
-    std::fs::write(&img, &bytes).unwrap();
-    (img, bytes)
+    drop(file);
+    let digest = common::image_digest(&img).unwrap();
+    (img, digest)
 }
 
 #[cfg(feature = "plan-file")]
@@ -1318,7 +1317,7 @@ fn every_path_based_write_refuses_a_hibernated_volume() {
         for (how, write) in &writes {
             let (img, before) = to_file(&disk);
             let result = write(&img);
-            let after = std::fs::read(&img).unwrap();
+            let after = common::image_digest(&img).unwrap();
             std::fs::remove_file(&img).unwrap();
             let refused = result
                 .as_ref()
@@ -1368,7 +1367,7 @@ fn the_command_line_set_dirty_refuses_a_hibernated_volume() {
             continue;
         };
         let out = out.expect("run");
-        let after = std::fs::read(&img).unwrap();
+        let after = common::image_digest(&img).unwrap();
         std::fs::remove_file(&img).unwrap();
         let said = String::from_utf8_lossy(&out.stdout).into_owned()
             + &String::from_utf8_lossy(&out.stderr);
@@ -1397,7 +1396,7 @@ fn the_notice_is_given_only_before_a_replay() {
             .arg(&img)
             .output()
             .expect("run fsck");
-        let after = std::fs::read(&img).unwrap();
+        let after = common::image_digest(&img).unwrap();
         std::fs::remove_file(&img).unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(!err.contains("on another drive"), "{case}: {err}");
