@@ -891,27 +891,20 @@ mod saved_plan {
         std::fs::remove_file(path).unwrap();
     }
 
+    /// Not applied where the disk cannot be searched, though the plan would
+    /// repair that: `fsck` with a replay plans it again and looks at more.
     #[test]
-    fn a_plan_that_repairs_a_lost_root_folder_block_is_applied_and_resumed() {
+    fn a_plan_is_not_applied_to_an_unreadable_root_folder() {
         let capture = Capture::new();
         let cut = capture.metadata_landed(true);
         let plan = plan(&cut);
-        for stop in [false, true] {
-            let mut disk = cut.clone();
-            let (path, mut journal) = journal();
-            if stop {
-                let mut stop = StopAfterOne(0);
-                apply_in_place_observed(&plan, [0; 32], &mut disk, &mut journal, &mut stop)
-                    .expect_err("stopped");
-                drop(journal);
-                journal = PathIo::open_rw(std::path::Path::new(&path)).unwrap();
-                resume_in_place(&plan, [0; 32], &mut disk, &mut journal).expect("resume");
-            } else {
-                apply_in_place(&plan, [0; 32], &mut disk, &mut journal).expect("apply");
-            }
-            assert_eq!(sees_hibernation(&disk), Some(false));
-            std::fs::remove_file(path).unwrap();
-        }
+        let mut disk = cut.clone();
+        disk.writes.clear();
+        let (path, mut journal) = journal();
+        let e = apply_in_place(&plan, [0; 32], &mut disk, &mut journal).expect_err("applied");
+        assert!(e.to_string().contains("may be hibernated"), "{e}");
+        assert!(disk.writes.is_empty(), "the apply wrote to the volume");
+        std::fs::remove_file(path).unwrap();
     }
 }
 
@@ -1055,7 +1048,9 @@ fn the_command_line_set_dirty_refuses_a_hibernated_volume() {
             + &String::from_utf8_lossy(&out.stderr);
         assert!(after == before, "{tool} wrote: {said}");
         assert!(said.contains("hibernated on this"), "{tool}: {said}");
-        assert!(!out.status.success(), "{tool}");
+        // As `fs.ntfs` answers for every edit a volume's state refuses before
+        // it is made: 3 is for a key that is never written.
+        assert_eq!(out.status.code(), Some(1), "{tool}");
     }
 }
 
@@ -1082,4 +1077,121 @@ fn the_notice_is_given_only_before_a_replay() {
         assert!(!err.contains("on another drive"), "{case}: {err}");
         assert!(after == before, "{case}: wrote");
     }
+}
+
+/// A block of the root folder's index that is not on the way to
+/// `hiberfil.sys` is damaged: that proves nothing about it.
+#[test]
+fn a_damaged_block_not_on_the_way_is_no_refusal() {
+    let capture = Capture::new();
+    let mut disk = capture.whole.clone();
+    let mut unused = 0;
+    for (at, bytes) in &capture.whole.writes {
+        // d009 to d028: a child of the root that sorts before hiberfil.sys.
+        if bytes.starts_with(b"INDX") && *at == 0x85_8000 {
+            disk.put(*at, &[0; BLOCK]);
+            unused += 1;
+        }
+    }
+    assert_eq!(unused, 1, "the block is there");
+    assert_eq!(sees_hibernation(&disk), Some(false));
+    let mut hibernated = with_hiberfil(&capture, b"hibr");
+    hibernated.put(0x85_8000, &[0; BLOCK]);
+    assert_eq!(sees_hibernation(&hibernated), Some(true));
+}
+
+/// A refusal because the folder is damaged says that it is.
+#[test]
+fn a_damaged_block_on_the_way_is_named() {
+    let capture = Capture::new();
+    let mut disk = capture.whole.clone();
+    disk.put(LOST, &[0; BLOCK]);
+    disk.writes.clear();
+    refused(
+        "a damaged block",
+        &disk,
+        &["may be hibernated", "the root folder is damaged"],
+    );
+}
+
+/// The folder cannot be searched, and the log does not name `hiberfil.sys`,
+/// but the file's own MFT record does.
+#[test]
+fn hibernation_only_the_files_own_record_shows_is_refused() {
+    let capture = Capture::new();
+    let target = target(&capture.whole, "f0000064.bin");
+    for (header, hibernated) in [(b"hibr", true), (b"wake", false)] {
+        let mut disk = capture.metadata_landed(true);
+        with_header(&mut disk, &target, header);
+        let at = record_of(&capture, &mut disk, &target);
+        let mut record = disk.fixed(at, 1024);
+        let mut attr = u16_at(&record, 0x14);
+        while record[attr] != 0x30 {
+            attr += u16_at(&record, attr + 4);
+        }
+        let name = attr + u16_at(&record, attr + 0x14);
+        record[name..name + 8].copy_from_slice(&(5u64 | 5 << 48).to_le_bytes());
+        for (i, unit) in "HiberFil.sys".encode_utf16().enumerate() {
+            record[name + 0x42 + 2 * i..name + 0x44 + 2 * i].copy_from_slice(&unit.to_le_bytes());
+        }
+        disk.put_fixed(at, record);
+        if hibernated {
+            refused("its own record", &disk, &["hibernated on this"]);
+        } else {
+            for (how, open) in OPENS {
+                open(&mut disk.clone()).unwrap_or_else(|e| panic!("{how}: {e}"));
+            }
+        }
+    }
+}
+
+/// A 64 KiB-cluster volume Windows formatted, its root folder grown to
+/// several blocks by ntfs-3g: blocks smaller than a cluster are numbered in
+/// 512-byte units.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_large_cluster_root_of_several_blocks_is_searched() {
+    let img = common::temp_image_path("replay_hibernation_64k");
+    std::fs::copy("test-disks/ntfs-format-64k.img", &img).expect("the Windows 64 KiB fixture");
+    let source = common::temp_image_path("replay_hibernation_64k_source");
+    let put = |name: &str, contents: &[u8]| {
+        std::fs::write(&source, contents).unwrap();
+        let out = Command::new("ntfscp")
+            .env(
+                "PATH",
+                format!("/usr/sbin:/sbin:{}", std::env::var("PATH").unwrap()),
+            )
+            .args(["-q", &img, &source, name])
+            .output()
+            .expect("ntfscp: install ntfs-3g");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    for n in 0..48 {
+        put(&format!("a-rather-long-file-name-{n:05}.txt"), b"x");
+    }
+    for n in 0..12 {
+        put(&format!("z-rather-long-file-name-{n:05}.txt"), b"x");
+    }
+    let mut io = fs_ntfs::fsck::PathIo::open(std::path::Path::new(&img)).unwrap();
+    let blocks = fs_ntfs::idx_block::load_for_directory_io(&mut io, 5).unwrap();
+    assert!(blocks.allocated_block_vcns().len() > 2);
+    assert_eq!(fsck::hibernation_io(&mut io), Ok(None));
+    for n in 0..48 {
+        let path = format!("/a-rather-long-file-name-{n:05}.txt");
+        fs_ntfs::read::resolve_path(&mut io, &path).expect(&path);
+    }
+    let mut hibr = vec![0u8; 8192];
+    hibr[..4].copy_from_slice(b"hibr");
+    put("hiberfil.sys", &hibr);
+    let why = fsck::hibernation_io(&mut io).expect("look up hiberfil.sys");
+    assert!(why.is_some(), "hiberfil.sys was not found");
+    // Growing or changing such a folder is not proven, and stays refused.
+    let e = fs_ntfs::write::create_file_io(&mut io, "/", "a-rather-long-file-name-99999.txt");
+    assert!(e.is_err(), "wrote to a large-cluster root");
+    std::fs::remove_file(&img).unwrap();
+    std::fs::remove_file(&source).unwrap();
 }

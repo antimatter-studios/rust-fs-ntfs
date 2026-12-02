@@ -587,8 +587,8 @@ pub fn fsck_io_with<'cb, T: FsckIo>(
     emit("check_logfile", 0, 1);
     let (mut logfile, seen) = match (logfile_state_io(io), seen) {
         (Ok(state @ LogfileState::Pending(_)), seen) => (state, seen),
-        (_, Some(unreadable)) => return Err(unreadable),
-        (state, None) => (state?, None),
+        (_, Seen::Unreadable(refusal)) => return Err(refusal),
+        (state, seen) => (state?, seen),
     };
     emit("check_logfile", 1, 1);
     if let LogfileState::Pending(why) = &logfile {
@@ -742,13 +742,27 @@ pub fn replay_logfile(path: impl AsRef<Path>) -> Result<ReplayReport, Error> {
 struct Replayed<'a, T: ?Sized> {
     io: &'a mut T,
     writes: &'a std::collections::BTreeMap<u64, Vec<u8>>,
+    /// The length of the longest write: how far before a read one may start.
+    longest: u64,
+}
+
+impl<'a, T: ?Sized> Replayed<'a, T> {
+    fn new(io: &'a mut T, writes: &'a std::collections::BTreeMap<u64, Vec<u8>>) -> Self {
+        let longest = writes.values().map(Vec::len).max().unwrap_or(0) as u64;
+        Self {
+            io,
+            writes,
+            longest,
+        }
+    }
 }
 
 impl<T: BlockIo + ?Sized> BlockIo for Replayed<'_, T> {
     fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
         self.io.read_exact_at(offset, buf)?;
         let end = offset + buf.len() as u64;
-        for (&at, bytes) in self.writes.range(..end) {
+        let first = offset.saturating_sub(self.longest);
+        for (&at, bytes) in self.writes.range(first..end) {
             let (from, to) = (at.max(offset), (at + bytes.len() as u64).min(end));
             if from < to {
                 buf[(from - offset) as usize..(to - offset) as usize]
@@ -786,10 +800,7 @@ fn keep_dirty_through_replay<T: FsckIo>(
     if !is_dirty_io(io)? {
         return Ok(());
     }
-    let (at, flags) = locate_volume_flags_io(&mut Replayed {
-        io: &mut *io,
-        writes: &*writes,
-    })?;
+    let (at, flags) = locate_volume_flags_io(&mut Replayed::new(&mut *io, &*writes))?;
     if flags & VOLUME_IS_DIRTY != 0 {
         return Ok(());
     }
@@ -879,11 +890,8 @@ fn plan_replay_io<T: FsckIo>(io: &mut T) -> Result<PlannedReplay, Error> {
     // MFT record the log names has to be where this volume's $MFT has it,
     // as the replay leaves it -- the log may grow $MFT and then fill the new
     // records, and Windows' restart writes both.
+    let mut replayed = Replayed::new(&mut *io, &plan.writes);
     for &(record, at) in &plan.mft_records {
-        let mut replayed = Replayed {
-            io: &mut *io,
-            writes: &plan.writes,
-        };
         let here = crate::mft_io::mft_record_offset_io(&mut replayed, &params, record)?;
         if here != at {
             return Err(Error::io(format!(
@@ -958,18 +966,27 @@ const HIBERFIL_HEADER_BYTES: usize = 4096;
 /// next write lands on metadata that no longer matches what it cached. The
 /// log cannot tell this from a crash, so a replay is no answer either.
 ///
-/// Not hibernated only when that is shown: the whole root folder was read and
-/// has no `hiberfil.sys`, or its header is all zeros, or begins `wake`, which
+/// Not hibernated only when that is shown: the way to `hiberfil.sys` through the
+/// root folder was read and there is none, or its header is all zeros, or begins `wake`, which
 /// Windows writes once it has resumed. Any other header is (`hibr`, `HIBR`, a
 /// resume in progress, one not known), as is a file too short to hold one. A
 /// folder or a `hiberfil.sys` that cannot be read is an error, which a caller
 /// about to write refuses.
 pub fn hibernation_io<T: FsckIo + ?Sized>(io: &mut T) -> Result<Option<String>, Error> {
-    let Some(record) = crate::read::find_in_whole_root(io, "hiberfil.sys")
+    let Some(record) = crate::read::find_in_root(io, "hiberfil.sys")
         .map_err(|e| e.context("look up hiberfil.sys"))?
     else {
         return Ok(None);
     };
+    header_says_hibernated(io, record)
+}
+
+/// Whether the header of the file at `record`, a `hiberfil.sys`, says that
+/// Windows is hibernated, and what it says.
+fn header_says_hibernated<T: FsckIo + ?Sized>(
+    io: &mut T,
+    record: u64,
+) -> Result<Option<String>, Error> {
     let header = crate::read::plain_start_of_data(io, record, HIBERFIL_HEADER_BYTES)
         .map_err(|e| e.context("read hiberfil.sys's header"))?;
     if header.len() < HIBERFIL_HEADER_BYTES {
@@ -987,29 +1004,46 @@ pub fn hibernation_io<T: FsckIo + ?Sized>(io: &mut T) -> Result<Option<String>, 
     )))
 }
 
+/// What a look at a volume that is not refused outright showed.
+#[must_use]
+enum Seen {
+    NotHibernated,
+    /// `hiberfil.sys` could not be looked up or read: the refusal to give,
+    /// unless more is known.
+    Unreadable(Error),
+}
+
 /// Refuse to write to a volume Windows is hibernated on, before anything
 /// is written: see [`hibernation_io`]. `doing` names what was refused.
-///
-/// `Ok(Some(refusal))` when `hiberfil.sys` cannot be looked up or read. The
-/// caller returns it, unless the log holds work: a replay cut short can leave
-/// a block of the root folder unreadable that the log still holds, and
-/// [`plan_unhibernated`] looks again on the volume as the replay leaves it.
-pub(crate) fn refuse_if_hibernated<T: FsckIo + ?Sized>(
-    io: &mut T,
-    doing: &str,
-) -> Result<Option<Error>, Error> {
+fn refuse_if_hibernated<T: FsckIo + ?Sized>(io: &mut T, doing: &str) -> Result<Seen, Error> {
     match hibernation_io(io) {
-        Ok(None) => Ok(None),
-        Ok(Some(why)) => Err(Error::refused(format!(
-            "{doing} refused: Windows is hibernated on this NTFS volume ({why}). It resumes \
-             from the state it saved there, NTFS's cached metadata included, and would not \
-             see anything written now. Start Windows and shut it down fully, with Fast \
-             Startup off, then try again"
-        ))),
-        Err(e) => Ok(Some(Error::refused(format!(
+        Ok(None) => Ok(Seen::NotHibernated),
+        Ok(Some(why)) => Err(hibernated(doing, &why)),
+        Err(e) => Ok(Seen::Unreadable(Error::refused(format!(
             "{doing} refused: hiberfil.sys could not be read ({e}), so Windows may be \
              hibernated on this volume"
         )))),
+    }
+}
+
+fn hibernated(doing: &str, why: &str) -> Error {
+    Error::refused(format!(
+        "{doing} refused: Windows is hibernated on this NTFS volume ({why}). It resumes \
+         from the state it saved there, NTFS's cached metadata included, and would not \
+         see anything written now. Start Windows and shut it down fully, with Fast \
+         Startup off, then try again"
+    ))
+}
+
+/// Refuse `doing` only where the volume reads as hibernated, not where that
+/// cannot be told: for a target that should be a new copy.
+#[cfg(feature = "plan-file")]
+pub(crate) fn refuse_known_hibernated_io<T: FsckIo + ?Sized>(
+    io: &mut T,
+    doing: &str,
+) -> Result<(), Error> {
+    match refuse_if_hibernated(io, doing)? {
+        Seen::NotHibernated | Seen::Unreadable(_) => Ok(()),
     }
 }
 
@@ -1018,23 +1052,21 @@ pub(crate) fn refuse_if_hibernated<T: FsckIo + ?Sized>(
 /// write with one of this crate's `_io` functions, which do not look.
 pub fn refuse_hibernated_io<T: FsckIo + ?Sized>(io: &mut T, doing: &str) -> Result<(), Error> {
     match refuse_if_hibernated(io, doing)? {
-        None => Ok(()),
-        Some(unreadable) => Err(unreadable),
+        Seen::NotHibernated => Ok(()),
+        Seen::Unreadable(refusal) => Err(refusal),
     }
 }
 
 /// [`refuse_hibernated_io`] for writes planned earlier, in the order they are
-/// made: the volume is looked at as it is and as they leave it. One whose
-/// `hiberfil.sys` cannot be read as it is, is refused only if it cannot be as
-/// they leave it.
+/// made: the volume is looked at as it is and as they leave it.
 #[cfg(feature = "plan-file")]
 pub(crate) fn refuse_hibernated_after_io<T: FsckIo + ?Sized>(
     io: &mut T,
     writes: &[(u64, &[u8])],
     doing: &str,
 ) -> Result<(), Error> {
-    refuse_if_hibernated(io, doing)?;
-    refuse_hibernated_io(&mut After { io, writes }, doing)
+    refuse_hibernated_io(io, doing)?;
+    refuse_hibernated_io(&mut After::new(io, writes), doing)
 }
 
 /// The volume with writes laid over it in order, for reading only.
@@ -1042,6 +1074,24 @@ pub(crate) fn refuse_hibernated_after_io<T: FsckIo + ?Sized>(
 struct After<'a, T: ?Sized> {
     io: &'a mut T,
     writes: &'a [(u64, &'a [u8])],
+    /// For each page of the volume written to, which writes do, in order.
+    pages: std::collections::HashMap<u64, Vec<usize>>,
+}
+
+#[cfg(feature = "plan-file")]
+impl<'a, T: ?Sized> After<'a, T> {
+    const PAGE: u64 = 4096;
+
+    fn new(io: &'a mut T, writes: &'a [(u64, &'a [u8])]) -> Self {
+        let mut pages: std::collections::HashMap<u64, Vec<usize>> = Default::default();
+        for (i, (at, bytes)) in writes.iter().enumerate() {
+            let end = at.saturating_add(bytes.len() as u64);
+            for page in at / Self::PAGE..end.div_ceil(Self::PAGE) {
+                pages.entry(page).or_default().push(i);
+            }
+        }
+        Self { io, writes, pages }
+    }
 }
 
 #[cfg(feature = "plan-file")]
@@ -1049,14 +1099,16 @@ impl<T: BlockIo + ?Sized> BlockIo for After<'_, T> {
     fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
         self.io.read_exact_at(offset, buf)?;
         let end = offset + buf.len() as u64;
-        for &(at, bytes) in self.writes {
-            let (from, to) = (
-                at.max(offset),
-                at.saturating_add(bytes.len() as u64).min(end),
-            );
-            if from < to {
-                buf[(from - offset) as usize..(to - offset) as usize]
-                    .copy_from_slice(&bytes[(from - at) as usize..(to - at) as usize]);
+        for page in offset / Self::PAGE..end.div_ceil(Self::PAGE) {
+            let (start, stop) = (page * Self::PAGE, (page + 1) * Self::PAGE);
+            for &i in self.pages.get(&page).into_iter().flatten() {
+                let (at, bytes) = self.writes[i];
+                let from = at.max(offset).max(start);
+                let to = at.saturating_add(bytes.len() as u64).min(end).min(stop);
+                if from < to {
+                    buf[(from - offset) as usize..(to - offset) as usize]
+                        .copy_from_slice(&bytes[(from - at) as usize..(to - at) as usize]);
+                }
             }
         }
         Ok(())
@@ -1073,28 +1125,37 @@ impl<T: BlockIo + ?Sized> BlockIo for After<'_, T> {
 
 /// Plan the replay of a log that holds work, on a volume that as it is does
 /// not read as one Windows is hibernated on, or whose `hiberfil.sys` could
-/// not be read (`unreadable`). Refused, and nothing written, when the replay
-/// cannot be planned in full, or the volume as the replay leaves it reads as
-/// hibernated or its `hiberfil.sys` cannot be read: an entry for it, or a
-/// block the look-up needs, may be in the log alone.
+/// not be read. Refused, and nothing written, when the replay cannot be
+/// planned in full, or the volume as the replay leaves it reads as hibernated
+/// or its `hiberfil.sys` cannot be read: an entry for it, or a block the
+/// look-up needs, may be in the log alone.
+///
+/// Where it could not be read as it is, the file's own MFT record is looked
+/// for too, and refused unless its header shows it is not hibernated.
 fn plan_unhibernated<T: FsckIo>(
     io: &mut T,
     doing: &str,
-    unreadable: Option<Error>,
+    seen: Seen,
     refused: impl Fn(Error) -> Error,
 ) -> Result<PlannedReplay, Error> {
-    let planned = plan_replay_io(io).map_err(|e| match unreadable {
-        Some(unreadable) => Error::refused(format!("{unreadable}; {e}")),
-        None => refused(e),
-    })?;
-    let mut replayed = Replayed {
-        io,
-        writes: &planned.plan.writes,
+    let planned = match (plan_replay_io(io), &seen) {
+        (Ok(planned), _) => planned,
+        (Err(e), Seen::NotHibernated) => return Err(refused(e)),
+        (Err(e), Seen::Unreadable(refusal)) => {
+            return Err(Error::refused(format!("{refusal}; {e}")))
+        }
     };
-    match refuse_if_hibernated(&mut replayed, doing)? {
-        None => Ok(planned),
-        Some(unreadable) => Err(unreadable),
+    if let Seen::Unreadable(refusal) = seen {
+        let own = |e: Error| Error::refused(format!("{refusal}; {e}"));
+        let records = crate::read::records_named_in_root(io, "hiberfil.sys").map_err(own)?;
+        for record in records {
+            if let Some(why) = header_says_hibernated(io, record).map_err(own)? {
+                return Err(hibernated(doing, &why));
+            }
+        }
     }
+    refuse_hibernated_io(&mut Replayed::new(io, &planned.plan.writes), doing)?;
+    Ok(planned)
 }
 
 /// Check a volume before it is opened for writing, and write nothing.
@@ -1147,15 +1208,15 @@ fn prepare_rw_mount_as<T: FsckIo>(io: &mut T, replay: bool) -> Result<Option<Rep
     let seen = refuse_if_hibernated(io, "read-write mount")?;
     let (state, seen) = match (logfile_state_io(io), seen) {
         (Ok(state @ LogfileState::Pending(_)), seen) if replay => (state, seen),
-        (_, Some(unreadable)) => return Err(unreadable),
-        (state, None) => {
+        (_, Seen::Unreadable(refusal)) => return Err(refusal),
+        (state, seen) => {
             let state = state.map_err(|e| {
                 Error::refused(format!(
                     "read-write mount refused: $LogFile could not be read ({e}), so it may hold \
                      transactions that have not reached the volume"
                 ))
             })?;
-            (state, None)
+            (state, seen)
         }
     };
     let LogfileState::Pending(why) = &state else {

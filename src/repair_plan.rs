@@ -876,7 +876,7 @@ pub fn apply_plan_units<T: BlockIo + ?Sized>(
         ));
     }
     check_device_identity(plan, target).map_err(CopyRepairError::Target)?;
-    if let Err(e) = crate::fsck::refuse_if_hibernated(target, "applying the plan") {
+    if let Err(e) = crate::fsck::refuse_known_hibernated_io(target, "applying the plan") {
         return Err(CopyRepairError::Io(e.to_string()));
     }
     for (u, unit) in plan.units.iter().enumerate() {

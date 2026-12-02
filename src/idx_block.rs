@@ -36,6 +36,43 @@ pub struct IndexAllocation {
 }
 
 impl IndexAllocation {
+    /// The bytes one step of an index block's VCN is. A cluster, unless
+    /// clusters are larger than the blocks: then 512 bytes. ntfs-3g numbers
+    /// the second 4096-byte block of a 64 KiB-cluster volume 8, and Windows'
+    /// formatter declares such blocks as eight units.
+    pub(crate) fn vcn_unit(&self) -> u64 {
+        if self.params.cluster_size > self.block_size {
+            512
+        } else {
+            self.params.cluster_size
+        }
+    }
+
+    /// Whether the block at `vcn` is one the index's bitmap has in use.
+    pub(crate) fn block_in_use(&self, vcn: u64) -> bool {
+        let Some(at) = vcn.checked_mul(self.vcn_unit()) else {
+            return false;
+        };
+        let block = at / self.block_size;
+        at.is_multiple_of(self.block_size)
+            && usize::try_from(block / 8)
+                .ok()
+                .and_then(|byte| self.bitmap.get(byte))
+                .is_some_and(|byte| byte & (1 << (block % 8)) != 0)
+    }
+
+    /// Blocks past the first of a volume whose clusters are larger are read
+    /// and not written: Windows has not been shown to accept one.
+    fn refuse_unproven_write(&self, vcn: u64) -> Result<(), Error> {
+        if vcn != 0 && self.params.cluster_size > self.block_size {
+            return Err(Error::refused(format!(
+                "the index block at VCN {vcn} is smaller than the volume's clusters, and \
+                 writing one past the first is not supported (#704)"
+            )));
+        }
+        Ok(())
+    }
+
     /// Returns VCNs of allocated INDX blocks.
     pub fn allocated_block_vcns(&self) -> Vec<u64> {
         let mut out = Vec::new();
@@ -43,13 +80,10 @@ impl IndexAllocation {
         for (byte_idx, byte) in self.bitmap.iter().enumerate() {
             for bit in 0..8u32 {
                 if byte & (1 << bit) != 0 {
+                    // Each INDX block starts at `block_index * block_size`.
                     let vcn = (byte_idx as u64 * blocks_per_byte as u64 + bit as u64)
                         * self.block_size
-                        / self.params.cluster_size;
-                    // Each INDX block starts at `block_index * block_size`,
-                    // which in VCN units = block_index * (block_size / cluster_size).
-                    // But since block_size can differ from cluster_size, we
-                    // emit block _start_ VCN.
+                        / self.vcn_unit();
                     out.push(vcn);
                 }
             }
@@ -213,6 +247,11 @@ pub(crate) fn load_index_io<T: BlockIo + ?Sized>(
 /// against the volume alone -- the weaker of the two limits it applies.
 pub fn vcn_to_disk_offset(ia: &IndexAllocation, vcn: u64, device_bytes: u64) -> Result<u64, Error> {
     check_declared_block_extent(ia, vcn)?;
+    let start = vcn * ia.vcn_unit();
+    let (vcn, byte_in_cluster) = (
+        start / ia.params.cluster_size,
+        start % ia.params.cluster_size,
+    );
     let run = ia
         .runs
         .iter()
@@ -250,7 +289,7 @@ pub fn vcn_to_disk_offset(ia: &IndexAllocation, vcn: u64, device_bytes: u64) -> 
         &ia.params,
         lcn,
         vcn - run.starting_vcn,
-        0,
+        byte_in_cluster,
         ia.block_size,
         device_bytes,
     )
@@ -265,7 +304,7 @@ struct MappedChunk {
 
 fn check_declared_block_extent(ia: &IndexAllocation, vcn: u64) -> Result<(), Error> {
     let end = vcn
-        .checked_mul(ia.params.cluster_size)
+        .checked_mul(ia.vcn_unit())
         .and_then(|start| start.checked_add(ia.block_size))
         .ok_or_else(|| Error::io(format!("index block at VCN {vcn} has no byte end")))?;
     if end > ia.data_length {
@@ -298,12 +337,15 @@ fn map_indx_block(
     }
     let mut chunks = Vec::new();
     let mut cursor = 0usize;
+    let start = vcn
+        .checked_mul(ia.vcn_unit())
+        .filter(|start| start.checked_add(ia.block_size).is_some())
+        .ok_or_else(|| Error::io(format!("an index block at VCN {vcn} has no end")))?;
 
     while cursor < block_len {
-        let logical_cluster = vcn
-            .checked_add(cursor as u64 / cluster_size)
-            .ok_or_else(|| Error::io(format!("an index block at VCN {vcn} has no end")))?;
-        let byte_in_cluster = cursor as u64 % cluster_size;
+        let at = start + cursor as u64;
+        let logical_cluster = at / cluster_size;
+        let byte_in_cluster = at % cluster_size;
         let run = ia
             .runs
             .iter()
@@ -459,6 +501,7 @@ where
     T: BlockIo + ?Sized,
     F: FnOnce(&mut [u8]) -> Result<(), Error>,
 {
+    ia.refuse_unproven_write(vcn)?;
     let (previous, chunks) = read_raw_indx_block_io(io, ia, vcn)?;
     let mut block = previous.clone();
     apply_fixup_on_read_magic(&mut block, ia.params.bytes_per_sector, b"INDX")?;
@@ -519,6 +562,7 @@ pub(crate) fn write_indx_block_io<T: BlockIo + ?Sized>(
             ia.block_size
         )));
     }
+    ia.refuse_unproven_write(vcn)?;
     let chunks = map_indx_block(ia, vcn, io.size())?;
     let mut block = clean.to_vec();
     apply_fixup_on_write_magic(&mut block, ia.params.bytes_per_sector, b"INDX")?;
