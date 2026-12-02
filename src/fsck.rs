@@ -423,6 +423,9 @@ pub fn set_dirty_io<T: FsckIo>(io: &mut T) -> Result<bool, Error> {
 /// `$VOLUME_INFORMATION` layout in practice, but the `debug_assert!`
 /// below makes the requirement explicit rather than hoping a future
 /// layout change doesn't silently break the guarantee.
+///
+/// Makes no look for hibernation: call [`refuse_hibernated_io`] first on a
+/// volume Windows may resume on.
 pub fn upgrade_volume_version_io<T: FsckIo>(io: &mut T) -> Result<bool, Error> {
     // Discard `locate`'s flag read; we'll re-fetch in a single 4-byte
     // read so version + flags share a snapshot (Greptile review on #36).
@@ -483,6 +486,9 @@ pub fn upgrade_volume_version_io<T: FsckIo>(io: &mut T) -> Result<bool, Error> {
 ///
 /// `Ok(true)` when the flag was set now, `Ok(false)` when there was nothing
 /// to do.
+///
+/// Makes no look for hibernation: call [`refuse_hibernated_io`] first on a
+/// volume Windows may resume on.
 pub fn retire_usn_journal_io<T: FsckIo>(io: &mut T) -> Result<bool, Error> {
     let (flag_disk_offset, current_flags) = locate_volume_flags_io(io)?;
     if current_flags & VOLUME_MOUNTED_ON_NT4 != 0 {
@@ -988,7 +994,7 @@ pub fn hibernation_io<T: FsckIo + ?Sized>(io: &mut T) -> Result<Option<String>, 
 /// caller returns it, unless the log holds work: a replay cut short can leave
 /// a block of the root folder unreadable that the log still holds, and
 /// [`plan_unhibernated`] looks again on the volume as the replay leaves it.
-fn refuse_if_hibernated<T: FsckIo + ?Sized>(
+pub(crate) fn refuse_if_hibernated<T: FsckIo + ?Sized>(
     io: &mut T,
     doing: &str,
 ) -> Result<Option<Error>, Error> {
