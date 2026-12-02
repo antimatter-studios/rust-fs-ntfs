@@ -54,7 +54,16 @@ impl IndexAllocation {
         let mut pending = roots.clone();
         let mut reached = std::collections::BTreeSet::new();
         while let Some(vcn) = pending.pop() {
-            if allocated.binary_search(&vcn).is_err() || !reached.insert(vcn) {
+            if allocated.binary_search(&vcn).is_err() {
+                // A tree that routes to a block the bitmap calls free: a writer would
+                // take that block for a new one, and a reader would show a directory
+                // with names missing. Every caller, writers and rmdir included, stops.
+                return Err(Error::io(format!(
+                    "the directory's index routes to VCN {vcn}, which its bitmap does not \
+                     allocate"
+                )));
+            }
+            if !reached.insert(vcn) {
                 continue;
             }
             let block = read_indx_block_io(io, self, vcn)?;

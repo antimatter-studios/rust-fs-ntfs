@@ -3390,44 +3390,53 @@ fn commit_index_split_io<T: BlockIo + ?Sized>(
             return Err(e);
         }
     };
-    // With no block to route through, the directory's record is the routing, and
-    // it frees the replaced blocks in the same write: one write publishes the
-    // new tree and retires the old one, so no cut leaves both.
-    let publishes_in_record = rewritten.is_empty();
-    let (first_extensions, first_record) = if publishes_in_record {
-        (&final_extensions, &final_record)
+    // The order, each step flushed (a record write syncs itself) before the next:
+    //   1. what allocates the new blocks: the extension records that hold the index
+    //      attributes, with the replaced blocks still in use, then the directory's
+    //      own record, which routes to the new blocks;
+    //   2. the one block, if any, that routes to them (a parent that only gained
+    //      the separator);
+    //   3. what frees the replaced blocks: the extension records again, then the
+    //      directory's record if it differs.
+    // A freed block is never one the tree still reaches: the extension record that
+    // clears its bit is written only after the record or block that stopped routing
+    // to it. When the directory's own record holds the index attributes and is
+    // the router, steps 1 and 3 are one atomic write.
+    let one_write = rewritten.is_empty() && extensions.is_empty();
+    let published_extensions: Vec<Vec<u8>> = extensions.iter().map(|(_, b, _)| b.clone()).collect();
+    let committed = if one_write {
+        crate::mft_io::restore_mft_record_io(io, parent_rec, &final_record)
     } else {
-        (
-            &extensions.iter().map(|(_, b, _)| b.clone()).collect(),
-            &record,
-        )
-    };
-    let committed = extensions
-        .iter()
-        .zip(first_extensions.iter())
-        .try_for_each(|((number, _, _), bytes)| {
-            crate::mft_io::restore_mft_record_io(io, *number, bytes)
-        })
-        .and_then(|()| crate::mft_io::restore_mft_record_io(io, parent_rec, first_record))
-        .and_then(|()| Ok(io.sync()?))
-        .and_then(|()| {
-            rewritten
-                .iter()
-                .try_for_each(|(vcn, block, _)| idx_block::write_indx_block_io(io, ia, *vcn, block))
-        })
-        .and_then(|()| Ok(io.sync()?))
-        .and_then(|()| {
-            if publishes_in_record {
-                return Ok(());
-            }
-            extensions
-                .iter()
-                .zip(&final_extensions)
-                .try_for_each(|((number, _, _), bytes)| {
-                    crate::mft_io::restore_mft_record_io(io, *number, bytes)
+        extensions
+            .iter()
+            .zip(&published_extensions)
+            .try_for_each(|((number, _, _), bytes)| {
+                crate::mft_io::restore_mft_record_io(io, *number, bytes)
+            })
+            .and_then(|()| crate::mft_io::restore_mft_record_io(io, parent_rec, &record))
+            .and_then(|()| Ok(io.sync()?))
+            .and_then(|()| {
+                rewritten.iter().try_for_each(|(vcn, block, _)| {
+                    idx_block::write_indx_block_io(io, ia, *vcn, block)
                 })
-                .and_then(|()| crate::mft_io::restore_mft_record_io(io, parent_rec, &final_record))
-        });
+            })
+            .and_then(|()| Ok(io.sync()?))
+            .and_then(|()| {
+                extensions
+                    .iter()
+                    .zip(&final_extensions)
+                    .try_for_each(|((number, _, _), bytes)| {
+                        crate::mft_io::restore_mft_record_io(io, *number, bytes)
+                    })
+            })
+            .and_then(|()| {
+                if final_record == record {
+                    Ok(())
+                } else {
+                    crate::mft_io::restore_mft_record_io(io, parent_rec, &final_record)
+                }
+            })
+    };
     let Err(e) = committed else {
         return Ok(());
     };
@@ -8801,7 +8810,10 @@ fn remove_dir_record_io<T: BlockIo + ?Sized>(
     let mut index_runs: Vec<(u64, u64)> = Vec::new();
     if ir_flags & index_io::IH_FLAG_HAS_SUBNODES != 0 {
         let ia = idx_block::load_for_directory_io(io, dir_rec)?;
-        for vcn in ia.tree_block_vcns(io)? {
+        // EVERY allocated block, not the ones the tree reaches: a block a cut left
+        // allocated and unreachable may still hold names, and a directory is not
+        // removed over them (fsck gives such a block back).
+        for vcn in ia.allocated_block_vcns() {
             let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
             let mut entries = Vec::new();
             index_io::collect_indx_block_entries(&block, &mut entries)?;
