@@ -192,15 +192,22 @@ fn what_a_cut_split_below_the_root_leaves_behind_is_listed_once_and_removed_for_
 
 /// The same, once the tree is three levels deep. A split below a non-root
 /// block publishes in that block, a separate write from the one that frees the
-/// replaced blocks, and between the two our own flat reader and remover (which
-/// scan every allocated block, not the tree) still see the replaced blocks.
+/// replaced blocks; between the two the replaced blocks are allocated but no
+/// longer reached, and our reader and remover follow the tree, so they are not
+/// seen.
 #[test]
-#[ignore = "known gap: a cut after the interior block publishes and before the replaced blocks are freed"]
 fn what_a_cut_split_in_a_three_level_tree_leaves_behind_is_listed_once() {
-    cut_states_are_clean(CREATES);
+    let orphans = cut_states_are_clean(CREATES);
+    // Salvage reads every allocated block, so it still shows the replaced
+    // blocks' names that the tree no longer reaches.
+    assert!(
+        orphans > 0,
+        "no cut left a replaced block for salvage to read"
+    );
 }
 
-fn cut_states_are_clean(creates: usize) {
+fn cut_states_are_clean(creates: usize) -> usize {
+    let mut orphans = 0usize;
     let (mut base, dir) = fresh_with_dir();
     let mut committed: Vec<String> = Vec::new();
     let mut states = 0usize;
@@ -233,6 +240,12 @@ fn cut_states_are_clean(creates: usize) {
             let ours = our_listing(&mut crashed, dir);
             if !duplicates(&up).is_empty() {
                 note(format!("{tag}: upstream lists {:?} twice", duplicates(&up)));
+            }
+            let every = fs_ntfs::read::read_dir_entries_every_block(&mut crashed, dir)
+                .expect("salvage listing")
+                .len();
+            if every > ours.len() {
+                orphans += 1;
             }
             if !duplicates(&ours).is_empty() {
                 note(format!(
@@ -346,4 +359,5 @@ fn cut_states_are_clean(creates: usize) {
         findings.len(),
         findings.join("\n")
     );
+    orphans
 }
