@@ -361,3 +361,185 @@ fn cut_states_are_clean(creates: usize) -> usize {
     );
     orphans
 }
+
+/// A device with a volatile write cache. A write is visible to reads at once and
+/// is durable only once `sync` returns. At a power cut each write since the last
+/// flush is kept or lost on its own, and the kept ones land in any order.
+#[derive(Clone)]
+struct VolatileMem {
+    live: Vec<u8>,
+    durable: Vec<u8>,
+    pending: Vec<(usize, Vec<u8>)>,
+    writes: usize,
+    accept: usize,
+}
+
+impl VolatileMem {
+    fn flushed(bytes: Vec<u8>) -> Self {
+        Self {
+            durable: bytes.clone(),
+            live: bytes,
+            pending: Vec::new(),
+            writes: 0,
+            accept: usize::MAX,
+        }
+    }
+
+    fn flush(&mut self) {
+        for (at, data) in self.pending.drain(..) {
+            self.durable[at..at + data.len()].copy_from_slice(&data);
+        }
+    }
+
+    /// What the disk holds after the power goes, for `seed`.
+    fn after_power_cut(&self, seed: u64) -> Vec<u8> {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut kept: Vec<&(usize, Vec<u8>)> = self
+            .pending
+            .iter()
+            .filter(|_| (next() >> 33) & 1 == 0)
+            .collect();
+        for i in (1..kept.len()).rev() {
+            kept.swap(i, ((next() >> 20) % (i as u64 + 1)) as usize);
+        }
+        let mut image = self.durable.clone();
+        for (at, data) in kept {
+            image[*at..*at + data.len()].copy_from_slice(data);
+        }
+        image
+    }
+}
+
+impl BlockIo for VolatileMem {
+    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
+        let o = offset as usize;
+        buf.copy_from_slice(self.live.get(o..o + buf.len()).ok_or("read past the end")?);
+        Ok(())
+    }
+    fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), String> {
+        self.writes += 1;
+        if self.writes > self.accept {
+            return Err(format!("power cut after write #{}", self.accept));
+        }
+        let o = offset as usize;
+        self.live
+            .get_mut(o..o + buf.len())
+            .ok_or("write past the end")?
+            .copy_from_slice(buf);
+        self.pending.push((o, buf.to_vec()));
+        Ok(())
+    }
+    fn size(&self) -> u64 {
+        self.live.len() as u64
+    }
+    fn sync(&mut self) -> Result<(), String> {
+        if self.writes >= self.accept {
+            return Err("power cut".into());
+        }
+        self.flush();
+        Ok(())
+    }
+}
+
+const SEEDS: u64 = 6;
+
+fn volatile_sweep(creates: usize) -> usize {
+    let (plain, dir) = fresh_with_dir();
+    let mut base = VolatileMem::flushed(plain.bytes);
+    let mut committed: Vec<String> = Vec::new();
+    let mut losses: Vec<String> = Vec::new();
+    let mut crashes = 0usize;
+    for i in 0..creates {
+        let n = name(i);
+        let mut whole = base.clone();
+        write::create_file_io(&mut whole, "/d", &n).expect("create");
+        let total = whole.writes;
+        // The power goes just after write `cut` reached the cache, before
+        // whatever flush follows it.
+        for cut in 0..total {
+            for seed in 0..SEEDS {
+                let mut crashed = base.clone();
+                crashed.writes = 0;
+                crashed.accept = cut;
+                let _ = write::create_file_io(&mut crashed, "/d", &n);
+                let image = crashed.after_power_cut(seed * 1000 + cut as u64);
+                crashes += 1;
+                let seen = listed(&image, "d");
+                // Our own reader honours the allocation bitmap, as the next
+                // insert does when it reuses a freed block: both must agree
+                // with the tree, and a block freed must no longer be routed to.
+                let mut reopened = VolatileMem::flushed(image.clone());
+                let ours = fs_ntfs::read::read_dir_entries(&mut reopened, dir)
+                    .expect("our listing")
+                    .into_iter()
+                    .map(|e| e.name)
+                    .collect::<Vec<_>>();
+                if let Some(lost) = committed.iter().find(|c| !ours.contains(c)) {
+                    losses.push(format!(
+                        "create #{i}, cut {cut}/{total}, seed {seed}: our reader lost {}",
+                        &lost[..5]
+                    ));
+                    continue;
+                }
+                if !duplicates(&ours).is_empty() {
+                    losses.push(format!(
+                        "create #{i}, cut {cut}/{total}, seed {seed}: our reader lists {:?} twice",
+                        duplicates(&ours)
+                    ));
+                    continue;
+                }
+                // A later insert reuses freed blocks: it must not overwrite
+                // one the tree still reaches.
+                let mut next = reopened.clone();
+                if write::create_file_io(&mut next, "/d", &name(900 + i)).is_ok() {
+                    let after = listed(&next.live, "d");
+                    if let Some(lost) = committed.iter().find(|c| !after.contains(c)) {
+                        losses.push(format!(
+                            "create #{i}, cut {cut}/{total}, seed {seed}: the next create lost {}",
+                            &lost[..5]
+                        ));
+                        continue;
+                    }
+                }
+                if let Some(lost) = committed.iter().find(|c| !seen.contains(c)) {
+                    losses.push(format!(
+                        "create #{i}, cut {cut}/{total}, seed {seed}: lost {}",
+                        &lost[..5]
+                    ));
+                } else if !duplicates(&seen).is_empty() {
+                    losses.push(format!(
+                        "create #{i}, cut {cut}/{total}, seed {seed}: {:?} listed twice",
+                        duplicates(&seen)
+                    ));
+                }
+            }
+        }
+        whole.flush();
+        whole.writes = 0;
+        base = whole;
+        committed.push(n);
+    }
+    assert!(
+        losses.is_empty(),
+        "{} of {crashes} cache losses hid or doubled a name:\n{}",
+        losses.len(),
+        losses.join("\n")
+    );
+    crashes
+}
+
+#[test]
+fn a_cache_that_loses_or_reorders_unflushed_writes_never_hides_a_name_below_the_root() {
+    assert!(volatile_sweep(16) > 100);
+}
+
+#[test]
+fn a_cache_that_loses_or_reorders_unflushed_writes_never_hides_a_name_in_a_three_level_tree() {
+    assert!(volatile_sweep(CREATES) > 1000);
+}
