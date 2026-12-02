@@ -857,6 +857,12 @@ const COPY_CHUNK: usize = 1 << 20;
 /// A target whose [`BlockIo::can_sync`] is false is refused before any
 /// write or flush, because the unit boundaries require ordered writes
 /// (#518). This also applies to an empty plan.
+///
+/// FOR A NEW COPY ONLY, as [`copy_repair`] makes one. It cannot tell a copy
+/// from the volume itself, and keeps no journal to resume from: repair a
+/// volume in place with `repair_journal::apply_in_place`. A target that
+/// reads as a volume Windows is hibernated on is refused before any write;
+/// one that cannot be searched for that is not, unlike there.
 #[cfg(feature = "plan-file")]
 pub fn apply_plan_units<T: BlockIo + ?Sized>(
     plan: &SavedPlan,
@@ -870,6 +876,9 @@ pub fn apply_plan_units<T: BlockIo + ?Sized>(
         ));
     }
     check_device_identity(plan, target).map_err(CopyRepairError::Target)?;
+    if let Err(e) = crate::fsck::refuse_if_hibernated(target, "applying the plan") {
+        return Err(CopyRepairError::Io(e.to_string()));
+    }
     for (u, unit) in plan.units.iter().enumerate() {
         check_unit_on_device(plan, u, target).map_err(CopyRepairError::Target)?;
         for (w, write) in unit.writes.iter().enumerate() {

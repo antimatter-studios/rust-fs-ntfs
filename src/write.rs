@@ -6,6 +6,9 @@
 //! goes through `mft_io::update_mft_record` which handles USA fixup
 //! and `fsync`. The mutator closures here use [`attr_io`] to locate
 //! attributes without touching upstream.
+//!
+//! The functions that take a path check the volume first. The `_io` functions
+//! do not: call [`crate::fsck::refuse_hibernated_io`] or mount first.
 
 use crate::attr_io::{self, AttrType};
 use crate::bitmap;

@@ -851,6 +851,20 @@ mod saved_plan {
         std::fs::remove_file(path).unwrap();
     }
 
+    /// A copy-repair's target is a new copy, which the plan's source was not
+    /// hibernated on. `apply_plan_units` cannot tell one, but refuses a
+    /// volume that reads as hibernated.
+    #[test]
+    fn a_copys_plan_is_not_applied_to_a_hibernated_volume() {
+        let capture = Capture::new();
+        let plan = plan(&capture.whole);
+        let mut disk = capture.whole.clone();
+        hibernate(&mut disk, &capture);
+        let e = fs_ntfs::repair_plan::apply_plan_units(&plan, &mut disk).expect_err("applied");
+        assert!(e.to_string().contains("hibernated on this"), "{e}");
+        assert!(disk.writes.is_empty(), "the apply wrote to the volume");
+    }
+
     #[test]
     fn a_plan_is_not_resumed_once_windows_is_hibernated() {
         let capture = Capture::new();
@@ -916,7 +930,20 @@ fn every_path_based_write_refuses_a_hibernated_volume() {
         let e = unsafe { std::ffi::CStr::from_ptr(fs_ntfs::fs_ntfs_last_error()) };
         Err(e.to_string_lossy().into_owned())
     }
-    let writes: [(&str, Write); 12] = [
+    let writes: [(&str, Write); 13] = [
+        ("update_indx_block", |p| {
+            let mut io = fs_ntfs::block_io::PathIo::open_ro(Path::new(p)).unwrap();
+            let ia = fs_ntfs::idx_block::load_for_directory_io(&mut io, 5).unwrap();
+            said(fs_ntfs::idx_block::update_indx_block(
+                Path::new(p),
+                &ia,
+                0,
+                |block| {
+                    block[0xff0] ^= 1;
+                    Ok(())
+                },
+            ))
+        }),
         ("set_dirty", |p| said(fsck::set_dirty(p))),
         ("clear_dirty", |p| said(fsck::clear_dirty(p))),
         ("reset_logfile", |p| said(fsck::reset_logfile(p))),
