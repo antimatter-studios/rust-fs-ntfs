@@ -3,7 +3,7 @@
 #
 # Without `timeout-minutes` a job inherits GitHub's six hours. The Windows
 # jobs drive the runner through SSH to itself (scripts/run-matrix.sh
-# --vm-host=runneradmin@localhost), and a session that stops answering
+# --vm-host="$USERNAME@localhost", the runner's own account), and a session that stops answering
 # prints nothing: on 2026-09-30 one sat 66 minutes after its last line in a
 # step that takes 4, holding the PR BLOCKED with nothing in the log to say
 # why. A bound turns that into a failure naming the job.
