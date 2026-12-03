@@ -3214,13 +3214,16 @@ jobs:
     runs-on: ${{ needs.kernel-gate.outputs.runner }}
     timeout-minutes: 45
     env:
-      # The shared guest's size. Harness v0.8.0 and later size it by a host
-      # resource profile, which on a GitHub-hosted runner is 2G and 2 CPUs;
-      # with that size test binaries were SIGKILLed in the guest in
-      # rust-fs-xfs and rust-fs-bcachefs (fs-linux-test-harness #290). 4G and
-      # 4 CPUs is the size those suites and rust-fs-btrfs's run on.
-      FLTH_SHARED_MEMORY: 4G
-      FLTH_SHARED_CPUS: "4"
+      # A fixed size for the shared guest. Without it the harness uses
+      # a resource profile, which on a runner can be the 8G one (it was when
+      # #1476 dropped this setting). The boot is refused unless the host has
+      # this, 384 MiB for QEMU and 2048 MiB to spare: 3968 MiB here, where the
+      # runners have had as little as 4581 MiB free. The tests use 64 MiB
+      # volumes on the guest's disk, one at a time.
+      # tests/scripts/linux-harness-profile.sh holds these values.
+      FLTH_SHARED_MEMORY: 1536M
+      FLTH_SHARED_CPUS: "2"
+      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v4
       - name: C toolchain for the gated runner
