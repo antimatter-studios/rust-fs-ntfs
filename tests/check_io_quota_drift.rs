@@ -21,9 +21,7 @@ mod common;
 use fs_ntfs::block_io::PathIo;
 use fs_ntfs::fsck::{self, CheckFinding};
 use fs_ntfs::{mft_io, write};
-use std::fs::File;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 const TRACKED: &str = "windows-interrupted-quota.recovered";
 const SPILLED: &str = "windows-interrupted-quota-spilled.recovered";
@@ -41,13 +39,8 @@ const SI_QUOTA_CHARGED: usize = 0x38;
 
 fn unpack(name: &str, tag: &str) -> String {
     let path = common::temp_image_path(format!("check_quota_{tag}"));
-    let out = File::create(&path).expect("create image copy");
-    let status = Command::new("gzip")
-        .args(["-dc", &format!("test-disks/{name}.img.gz")])
-        .stdout(Stdio::from(out))
-        .status()
-        .expect("run gzip");
-    assert!(status.success(), "decompress test-disks/{name}.img.gz");
+    common::unpack_gzip_sparse(format!("test-disks/{name}.img.gz"), &path)
+        .unwrap_or_else(|error| panic!("decompress test-disks/{name}.img.gz: {error}"));
     path
 }
 

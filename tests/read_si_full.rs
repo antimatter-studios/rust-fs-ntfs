@@ -11,7 +11,7 @@ const BASIC_IMG: &str = "test-disks/ntfs-basic.img";
 
 fn working_copy(tag: &str) -> (String, &'static str) {
     let dst = common::temp_image_path(format!("rsf_{tag}"));
-    std::fs::copy(BASIC_IMG, &dst).expect("copy");
+    common::copy_sparse(BASIC_IMG, &dst).expect("copy");
     create_file(Path::new(&dst), "/", "runtime.bin").expect("runtime create_file");
     (dst, "/runtime.bin")
 }

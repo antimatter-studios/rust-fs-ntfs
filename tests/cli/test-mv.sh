@@ -75,7 +75,7 @@ check "fsck.ntfs finds the volume clean after the renames" test $? -eq 0
 
 # A name onto itself is a rename that changes nothing: it succeeds and
 # writes nothing, as Windows' MoveFile does.
-cp "$img" "$SANDBOX/before.img"
+copy_image "$img" "$SANDBOX/before.img"
 fs.ntfs "$img" mv /S.TXT /S.TXT >"$SANDBOX/self.json" 2>"$SANDBOX/self.err"
 rc=$?
 check "mv of a name onto itself exits 0 (got $rc: $(cat "$SANDBOX/self.err"))" test "$rc" -eq 0
@@ -103,7 +103,7 @@ check "mv through --offset wrote nothing before the volume" \
 refused() {
     local status="$1" pattern="$2"
     shift 2
-    cp "$img" "$SANDBOX/before.img"
+    copy_image "$img" "$SANDBOX/before.img"
     fs.ntfs "$img" mv "$@" >"$SANDBOX/x.out" 2>"$SANDBOX/x.err"
     local rc=$?
     check "mv $* exits $status (got $rc: $(cat "$SANDBOX/x.err"))" test "$rc" -eq "$status"
@@ -150,7 +150,7 @@ check "ls / lists docs2 and not docs after mv /docs/ /docs2/" \
     test "$(names / | grep -xE 'docs2?' | tr '\n' ' ')" = "docs2 "
 
 # The usage errors: exit 2, nothing on stdout.
-cp "$img" "$SANDBOX/before.img"
+copy_image "$img" "$SANDBOX/before.img"
 fs.ntfs "$img" mv /S.TXT >"$SANDBOX/u.out" 2>/dev/null
 check "mv without PATH is a usage error" test $? -eq 2
 check "mv without PATH prints nothing on stdout" test ! -s "$SANDBOX/u.out"

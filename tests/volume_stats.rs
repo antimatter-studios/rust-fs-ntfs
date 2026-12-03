@@ -54,7 +54,7 @@ fn free_clusters_decreases_after_allocation() {
     // Copy the fixture and write a multi-cluster file. The free count
     // should drop by the number of clusters the file consumes.
     let dst = common::temp_image_path("volstats_alloc");
-    std::fs::copy(BASIC_IMG, &dst).unwrap();
+    common::copy_sparse(BASIC_IMG, &dst).unwrap();
     let fs = Filesystem::mount(&dst).unwrap();
     let before = fs.volume_stats().unwrap().free_clusters;
     // Promote hello.txt with a payload that forces clustering.

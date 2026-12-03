@@ -6,19 +6,12 @@ mod common;
 use fs_ntfs::facade::Filesystem;
 use fs_ntfs::idx_block::load_for_directory;
 use std::collections::BTreeSet;
-use std::fs::File;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 fn fixture_copy() -> String {
     let path = common::temp_image_path("fragmented_indx");
-    let output = File::create(&path).expect("create image copy");
-    let status = Command::new("gzip")
-        .args(["-dc", "test-disks/ntfs-fragmented-indx.img.gz"])
-        .stdout(Stdio::from(output))
-        .status()
-        .expect("run gzip");
-    assert!(status.success(), "decompress fragmented INDX fixture");
+    common::unpack_gzip_sparse("test-disks/ntfs-fragmented-indx.img.gz", &path)
+        .expect("decompress fragmented INDX fixture");
     path
 }
 

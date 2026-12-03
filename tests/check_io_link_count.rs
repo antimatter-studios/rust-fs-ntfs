@@ -19,7 +19,6 @@ use fs_ntfs::mkfs::format_filesystem;
 use fs_ntfs::{mft_io, write};
 use std::fs::File;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 const VOL_SIZE: u64 = 16 * 1024 * 1024;
 const LINK_COUNT: usize = 0x12;
@@ -138,13 +137,8 @@ fn volumes_windows_wrote_have_no_link_count_drift() {
     );
     for name in &recovered {
         let img = common::temp_image_path(format!("checklinks_{}", name.replace('.', "_")));
-        let out = File::create(&img).expect("create image copy");
-        let status = Command::new("gzip")
-            .args(["-dc", &format!("test-disks/{name}")])
-            .stdout(Stdio::from(out))
-            .status()
-            .expect("run gzip");
-        assert!(status.success(), "decompress test-disks/{name}");
+        common::unpack_gzip_sparse(format!("test-disks/{name}"), &img)
+            .unwrap_or_else(|error| panic!("decompress test-disks/{name}: {error}"));
         no_link_count_drift(&img, name);
         std::fs::remove_file(&img).ok();
     }

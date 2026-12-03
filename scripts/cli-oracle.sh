@@ -170,6 +170,8 @@ set -euo pipefail
 export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=scripts/test-image-io.sh
+source "$REPO/scripts/test-image-io.sh"
 BIN="${RUST_FS_NTFS:-$REPO/target/test-opt/rust-fs-ntfs}"
 
 die() {
@@ -242,7 +244,7 @@ windows_listing() {
 # and fsck.ntfs must see its log holding work.
 unpack_interrupted() {
     mkdir -p "$(dirname "$image")"
-    gzip -dc "$REPO/test-disks/windows-interrupted-$1.img.gz" >"$image" ||
+    unpack_image "$REPO/test-disks/windows-interrupted-$1.img.gz" "$image" ||
         die "no test-disks/windows-interrupted-$1.img.gz"
     run fsck "$image"
     [ "$status" -eq 4 ] || die "fsck.ntfs on the volume Windows left mid-write exited $status, not 4: $out"
@@ -1160,7 +1162,7 @@ case "$step" in
         [ $# -eq 1 ] || die "security-id IMAGE SNAPSHOT"
         need_harness
         mkdir -p "$(dirname "$image")"
-        gzip -dc "$REPO/test-disks/windows-interrupted-$1.recovered.img.gz" >"$image" ||
+        unpack_image "$REPO/test-disks/windows-interrupted-$1.recovered.img.gz" "$image" ||
             die "no test-disks/windows-interrupted-$1.recovered.img.gz"
         windows_listing "$1"
         work="$(mktemp -d)"
@@ -1487,7 +1489,7 @@ case "$step" in
     grow-mft)
         [ $# -eq 1 ] || die "grow-mft IMAGE SNAPSHOT"
         mkdir -p "$(dirname "$image")"
-        gzip -dc "$REPO/test-disks/windows-interrupted-$1.recovered.img.gz" >"$image" ||
+        unpack_image "$REPO/test-disks/windows-interrupted-$1.recovered.img.gz" "$image" ||
             die "no test-disks/windows-interrupted-$1.recovered.img.gz"
         windows_listing "$1"
         work="$(mktemp -d)"

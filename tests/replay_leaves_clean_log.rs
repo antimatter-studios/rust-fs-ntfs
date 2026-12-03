@@ -23,20 +23,14 @@ use fs_ntfs::fsck;
 use ntfs::{KnownNtfsFileRecordNumber, Ntfs, NtfsAttributeType};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::process::{Command, Stdio};
 
 const RESTART_VOLUME_IS_CLEAN: u16 = 0x0002;
 const CLIENT_RESTART: u32 = 2;
 
 fn unpack(name: &str) -> String {
     let path = common::temp_image_path(format!("replay_clean_log_{}", name.replace('-', "_")));
-    let out = File::create(&path).expect("create image copy");
-    let status = Command::new("gzip")
-        .args(["-dc", &format!("test-disks/{name}.img.gz")])
-        .stdout(Stdio::from(out))
-        .status()
-        .expect("run gzip");
-    assert!(status.success(), "decompress test-disks/{name}.img.gz");
+    common::unpack_gzip_sparse(format!("test-disks/{name}.img.gz"), &path)
+        .unwrap_or_else(|error| panic!("decompress test-disks/{name}.img.gz: {error}"));
     path
 }
 

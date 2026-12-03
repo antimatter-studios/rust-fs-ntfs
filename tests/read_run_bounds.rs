@@ -21,6 +21,10 @@
 
 mod common;
 
+#[path = "common/counted_saves.rs"]
+mod counted_saves;
+
+use counted_saves::UnsyncedIo;
 use fs_ntfs::attr_io::{self, attr_off, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::data_runs;
@@ -53,12 +57,12 @@ fn volume_with_a_file(tag: &str) -> String {
     f.set_len(DEVICE_SIZE).expect("set_len");
     drop(f);
 
-    let mut io = PathIo::open_rw(Path::new(&dst)).expect("open_rw");
+    let mut io = UnsyncedIo::open_scratch(Path::new(&dst)).expect("open_rw");
     format_filesystem(&mut io, VOL_SIZE, CLUSTER, CLUSTER, Some("RUNB"), Some(1))
         .expect("format_filesystem");
     let marker = vec![OFF_VOLUME_FILL; (DEVICE_SIZE - VOL_SIZE) as usize];
     io.write_all_at(VOL_SIZE, &marker).expect("mark the tail");
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    <UnsyncedIo as BlockIo>::sync(&mut io).expect("sync");
     drop(io);
 
     let fs = Filesystem::mount_rw(&dst).expect("mount_rw");
@@ -74,7 +78,7 @@ fn volume_with_a_file(tag: &str) -> String {
 /// is rebuilt rather than patched in place because a far LCN needs a
 /// wider mapping pair than the one it replaces.
 fn repoint_data_run(img: &str, lcn: u64) {
-    let mut io = PathIo::open_rw(Path::new(img)).expect("open_rw");
+    let mut io = UnsyncedIo::open_scratch(Path::new(img)).expect("open_rw");
     let record_number = read::resolve_path(&mut io, "/victim.bin").expect("resolve_path");
 
     mft_io::update_mft_record_io(&mut io, record_number, |record| {
@@ -150,7 +154,7 @@ fn repoint_data_run(img: &str, lcn: u64) {
 /// only compressed-read test is a happy path against a Windows-built
 /// image that self-skips when absent.
 fn mark_data_compressed(img: &str) {
-    let mut io = PathIo::open_rw(Path::new(img)).expect("open_rw");
+    let mut io = UnsyncedIo::open_scratch(Path::new(img)).expect("open_rw");
     let record_number = read::resolve_path(&mut io, "/victim.bin").expect("resolve_path");
     mft_io::update_mft_record_io(&mut io, record_number, |record| {
         let loc = attr_io::find_attribute(record, AttrType::Data, None)
@@ -166,7 +170,7 @@ fn mark_data_compressed(img: &str) {
         Ok(())
     })
     .expect("set the compression flag");
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    <UnsyncedIo as BlockIo>::sync(&mut io).expect("sync");
 
     // The flag has to survive the write, or this test silently measures
     // the ordinary non-resident path instead of the compressed one.

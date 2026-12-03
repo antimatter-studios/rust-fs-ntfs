@@ -93,7 +93,7 @@ check "export help has an example" grep -q '^Examples:' <<<"$(fs.ntfs "$img" exp
 # readable, so the failure exercises source data I/O and staging cleanup.
 fs.ntfs "$img" stat /random.bin >"$SANDBOX/stat" 2>"$SANDBOX/err"
 check "fault target metadata is readable" test $? -eq 0
-cp "$img" "$SANDBOX/damaged.img"
+copy_image "$img" "$SANDBOX/damaged.img"
 python3 - "$SANDBOX/damaged.img" "$(jq -r .inode "$SANDBOX/stat")" <<'PY'
 import os
 import struct
