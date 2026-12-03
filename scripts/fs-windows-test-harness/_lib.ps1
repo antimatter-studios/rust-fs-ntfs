@@ -77,6 +77,17 @@ function Get-VhdPathFor {
     return [System.IO.Path]::ChangeExtension($ImagePath, ".vhd")
 }
 
+# The exit code of a finished `Start-Process -PassThru` process. Windows
+# PowerShell 5.1 leaves it empty unless the caller read the process's Handle
+# while it ran, so each caller does that right after the start. An empty code
+# says nothing about success: it is an error, never a zero.
+function Get-FinishedExitCode($Process, [string]$What) {
+    $Process.WaitForExit()
+    $code = $Process.ExitCode
+    if ($null -eq $code) { throw "$What finished, but its exit code is missing" }
+    [int]$code
+}
+
 # Detach a scratch VHD with diskpart, run as its own process with its own
 # deadline, its output kept in a file and its duration logged. The detach
 # outlasted a 30 s cleanup deadline on a different fixture in each of runs
@@ -94,16 +105,18 @@ function Dismount-ScratchVhd {
         $p = Start-Process -FilePath "$env:SystemRoot\System32\diskpart.exe" `
             -ArgumentList '/s', "`"$stem.txt`"" -NoNewWindow -PassThru `
             -RedirectStandardOutput "$stem.out" -RedirectStandardError "$stem.err"
+        # Keeps the exit code: see Get-FinishedExitCode.
+        $null = $p.Handle
         if (-not $p.WaitForExit($TimeoutSeconds * 1000)) {
             $p.Kill()
             $null = $p.WaitForExit(5000)
             throw ("diskpart detach vdisk did not exit within $TimeoutSeconds s: " +
                 (Get-Content -Raw -LiteralPath "$stem.out" -ErrorAction SilentlyContinue))
         }
-        $p.WaitForExit()
+        $code = Get-FinishedExitCode $p 'diskpart detach vdisk'
         $out = Get-Content -Raw -LiteralPath "$stem.out" -ErrorAction SilentlyContinue
-        Write-Host ("diskpart detach exited {0} after {1} ms" -f $p.ExitCode, [int]$watch.Elapsed.TotalMilliseconds)
-        if ($p.ExitCode -ne 0) { throw "diskpart detach vdisk exited $($p.ExitCode): $out" }
+        Write-Host ("diskpart detach exited {0} after {1} ms" -f $code, [int]$watch.Elapsed.TotalMilliseconds)
+        if ($code -ne 0) { throw "diskpart detach vdisk exited ${code}: $out" }
     } finally {
         Remove-Item -LiteralPath "$stem.txt", "$stem.out", "$stem.err" -Force -ErrorAction SilentlyContinue
     }
@@ -159,17 +172,17 @@ function Dismount-VhdWithLimit {
             $p = Start-Process -FilePath $exe -NoNewWindow -PassThru `
                 -ArgumentList '-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded `
                 -RedirectStandardOutput "$stem.out" -RedirectStandardError "$stem.err"
-            # Windows PowerShell loses the exit code unless the handle is read.
+            # Keeps the exit code: see Get-FinishedExitCode.
             $null = $p.Handle
             if ($p.WaitForExit($limit * 1000)) {
-                $p.WaitForExit()
-                if ($p.ExitCode -eq 0) {
+                $code = Get-FinishedExitCode $p "${Phase}: detach attempt $attempt of $Vhd"
+                if ($code -eq 0) {
                     Write-Host ("{0}: detach attempt {1} finished after {2} ms" -f `
                         $Phase, $attempt, [int]$watch.Elapsed.TotalMilliseconds)
                     return
                 }
                 $detail = "$(Get-Content -Raw -LiteralPath "$stem.err" -ErrorAction SilentlyContinue)".Trim()
-                throw "${Phase}: detach attempt $attempt of $Vhd exited $($p.ExitCode): $detail"
+                throw "${Phase}: detach attempt $attempt of $Vhd exited ${code}: $detail"
             }
             Write-Warning "${Phase}: detach attempt $attempt of $Vhd did not finish within $limit s"
             try { $p.Kill() } catch { }
