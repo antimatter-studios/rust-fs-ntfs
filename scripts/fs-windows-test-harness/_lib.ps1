@@ -77,6 +77,28 @@ function Get-VhdPathFor {
     return [System.IO.Path]::ChangeExtension($ImagePath, ".vhd")
 }
 
+function Get-FixedVhdPartitionHash {
+    param([string]$Vhd, [long]$Offset, [long]$Length)
+
+    $stream = [IO.File]::OpenRead($Vhd)
+    try {
+        $hash = [Security.Cryptography.IncrementalHash]::CreateHash(
+            [Security.Cryptography.HashAlgorithmName]::SHA256)
+        try {
+            $stream.Position = $Offset
+            $buffer = [byte[]]::new(1MB)
+            $remaining = $Length
+            while ($remaining -gt 0) {
+                $count = $stream.Read($buffer, 0, [int][Math]::Min($buffer.Length, $remaining))
+                if ($count -eq 0) { throw "Get-FixedVhdPartitionHash: short read from $Vhd" }
+                $hash.AppendData($buffer, 0, $count)
+                $remaining -= $count
+            }
+            [Convert]::ToHexString($hash.GetHashAndReset())
+        } finally { $hash.Dispose() }
+    } finally { $stream.Dispose() }
+}
+
 # Wrap an .img into a fixed VHD, mount, GPT-init, partition, and stream
 # the .img bytes into the partition's offset. Returns @{ Vhd; Disk; }
 # (the caller passes Vhd through to Mount-VhdAndGetLetter and Disk
@@ -89,14 +111,24 @@ function Get-VhdPathFor {
 function Initialize-VhdFromImg {
     param(
         [Parameter(Mandatory=$true)] [string]$ImagePath,
-        [Parameter(Mandatory=$true)] [string]$Diag
+        [Parameter(Mandatory=$true)] [string]$Diag,
+        [string]$ScratchVhd,
+        [string]$ExpectedImageSha256
     )
 
     if (-not (Test-Path $ImagePath)) {
         throw "image not found on VM: $ImagePath"
     }
 
-    $Vhd = Get-VhdPathFor -ImagePath $ImagePath
+    # An explicit scratch path belongs to a single check. Never reuse a
+    # wrapper that Windows has already mounted or may have changed.
+    if ($ExpectedImageSha256 -and -not $ScratchVhd) {
+        throw '-ExpectedImageSha256 requires a fresh -ScratchVhd'
+    }
+    $Vhd = if ($ScratchVhd) { $ScratchVhd } else { Get-VhdPathFor -ImagePath $ImagePath }
+    if ($ScratchVhd -and (Test-Path -LiteralPath $Vhd)) {
+        throw "Disposable VHD already exists: $Vhd"
+    }
 
     # Belt-and-braces: tear down any orphaned mount of this Vhd path
     # before we look at the file. A crashed prior run could leave the
@@ -213,6 +245,12 @@ function Initialize-VhdFromImg {
     # remounts it so ntfs.sys re-recognises the populated partition and
     # assigns a drive letter.
     Dismount-DiskImage -ImagePath $Vhd | Out-Null
+
+    # Check the embedded image before Windows mounts the volume for capture.
+    if ($ExpectedImageSha256 -and
+        (Get-FixedVhdPartitionHash -Vhd $Vhd -Offset $part.Offset -Length $rawSize) -ne $ExpectedImageSha256) {
+        throw "VHD partition differs from source image: $ImagePath"
+    }
 
     return @{ Vhd = $Vhd; Disk = $disk }
 }
@@ -375,15 +413,18 @@ function Sync-VhdToImg {
 # op was strictly read-only (no volume metadata updates, no
 # last-access timestamps) can pass `$false` to skip the sync IO, but
 # the default is safe-and-redundant rather than fast-and-wrong.
+# **`PreserveSource`** discards a disposable wrapper and leaves the
+# original image untouched, including any mount-time metadata changes.
 function Dismount-VhdAndCleanup {
     param(
         [Parameter(Mandatory=$true)] [string]$Vhd,
         [Parameter(Mandatory=$true)] [string]$ImagePath,
         [bool]$KeepImage = $false,
-        [bool]$SyncBack = $true
+        [bool]$SyncBack = $true,
+        [bool]$PreserveSource = $false
     )
 
-    if ($SyncBack) {
+    if ($SyncBack -and -not $PreserveSource) {
         try {
             Sync-VhdToImg -Vhd $Vhd -ImagePath $ImagePath
         } catch {
@@ -409,8 +450,10 @@ function Dismount-VhdAndCleanup {
     if (Test-Path -LiteralPath $Vhd) {
         Write-Warning "Failed to remove VHD wrapper: $Vhd"
     }
-    Remove-Item -LiteralPath $ImagePath -Force -EA SilentlyContinue
-    if (Test-Path -LiteralPath $ImagePath) {
-        Write-Warning "Failed to remove shipped image: $ImagePath"
+    if (-not $PreserveSource) {
+        Remove-Item -LiteralPath $ImagePath -Force -EA SilentlyContinue
+        if (Test-Path -LiteralPath $ImagePath) {
+            Write-Warning "Failed to remove shipped image: $ImagePath"
+        }
     }
 }

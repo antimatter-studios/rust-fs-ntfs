@@ -51,7 +51,8 @@ param(
     [string]$WriterImages,
     [string]$LabSource,
     [string]$SlateWrites,
-    [string]$SlateWriteImages
+    [string]$SlateWriteImages,
+    [switch]$MoveWriterInputs
 )
 
 $ErrorActionPreference = 'Stop'
@@ -81,6 +82,16 @@ New-Item -ItemType Directory -Force -Path $images, $scratch, $manifests, $alloca
 
 function Get-Sha256([string]$Path) {
     (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant()
+}
+
+# CI downloads the writer artifact on the same volume as the output.
+# Moving the disposable inputs into evidence keeps just one raw image.
+function Save-WriterImage([string]$Source, [string]$Destination) {
+    if ($MoveWriterInputs) {
+        Move-Item -LiteralPath $Source -Destination $Destination -Force
+    } else {
+        Copy-Item -LiteralPath $Source -Destination $Destination -Force
+    }
 }
 
 # The bytes the boot sector says the volume spans: total sectors plus the
@@ -164,8 +175,8 @@ if ($WriterCases) {
             throw "Writer capture $($capture.case) is not the SHA-256 exported by the matrix recipe"
         }
         $image = Join-Path $images $capture.image
-        Copy-Item -LiteralPath $source -Destination $image -Force
-        if ((Get-Sha256 $image) -ne $capture.sha256) { throw "Copy changed writer capture $($capture.case)" }
+        Save-WriterImage $source $image
+        if ((Get-Sha256 $image) -ne $capture.sha256) { throw "Staged image differs for writer capture $($capture.case)" }
         $cases += @{ Name = $capture.case; Origin = "writer:$($capture.scenario)" }
     }
     Copy-Item -LiteralPath $WriterCases -Destination (Join-Path $out 'writer-captures.tsv') -Force
@@ -185,8 +196,8 @@ if ($LabSource) {
         throw 'LabSource does not match its original capture and preparation receipt'
     }
     $labImage = Join-Path $images 'slate-write-lab-source.img'
-    Copy-Item -LiteralPath $LabSource -Destination $labImage
-    if ((Get-Sha256 $labImage) -ne $receipt.lab_source_sha256) { throw 'Copy changed LabSource' }
+    Save-WriterImage $LabSource $labImage
+    if ((Get-Sha256 $labImage) -ne $receipt.lab_source_sha256) { throw 'Staged image differs for LabSource' }
     Copy-Item -LiteralPath "$LabSource.json" -Destination (Join-Path $out 'lab-source.json')
     $cases += @{ Name = 'slate-write-lab-source'; Origin = 'ntfscp-lab:cli-write-at-win-verify-chkdsk' }
 }
@@ -224,13 +235,12 @@ $rows = @("case`torigin`timage`tsha256`twindows_verdict`twindows_exit")
 foreach ($case in $cases) {
     $image = Join-Path $images "$($case.Name).img"
     $digest = Get-Sha256 $image
-    $copy = Join-Path $scratch "$($case.Name).img"
-    Copy-Item -LiteralPath $image -Destination $copy -Force
+    $gradeVhd = Join-Path $scratch "$($case.Name)-chkdsk.vhd"
     $diag = Join-Path $out "chkdsk\$($case.Name)"
 
     # A child process: win-chkdsk ends with `exit`, and its status is the
     # verdict under -VerdictShape Clean.
-    & pwsh -NoProfile -File $winChkdsk -ImagePath $copy -Modes readonly -Diag $diag
+    & pwsh -NoProfile -File $winChkdsk -ImagePath $image -ScratchVhd $gradeVhd -Modes readonly -Diag $diag
     $passed = ($LASTEXITCODE -eq 0)
     $exitFile = Join-Path $diag 'chkdsk-readonly-exit.txt'
     if (-not (Test-Path -LiteralPath $exitFile)) {
@@ -243,8 +253,7 @@ foreach ($case in $cases) {
     if (-not $case.Slate -or $passed) {
         # Windows reads a separate wrapper. Never sync its mount-time changes
         # into the original image that Slate will inspect (#856).
-        $readCopy = Join-Path $scratch "$($case.Name)-read.img"
-        $readVhd = [IO.Path]::ChangeExtension($readCopy, '.vhd')
+        $readVhd = Join-Path $scratch "$($case.Name)-read.vhd"
         $manifestPath = Join-Path $manifests "$($case.Name).json"
         $allocationPath = Join-Path $allocations "$($case.Name).json"
         $aclPath = Join-Path $acls "$($case.Name).json"
@@ -253,13 +262,12 @@ foreach ($case in $cases) {
             (Test-Path -LiteralPath $readVhd)) {
             throw "Stale Windows read capture for $($case.Name); use a fresh OutDir"
         }
-        Copy-Item -LiteralPath $image -Destination $readCopy -Force
-        if ((Get-Sha256 $readCopy) -ne $digest) { throw "Read copy differs for $($case.Name)" }
         try {
             $capture = Invoke-FixturePhase "$($case.Name)-windows-read" -PhaseTimeoutSeconds 600 {
                 $readDiag = Join-Path $out "windows-read-diag\$($case.Name)"
                 New-Item -ItemType Directory -Force -Path $readDiag | Out-Null
-                $state = Initialize-VhdFromImg -ImagePath $readCopy -Diag $readDiag
+                $state = Initialize-VhdFromImg -ImagePath $image -Diag $readDiag `
+                    -ScratchVhd $readVhd -ExpectedImageSha256 $digest
                 $letter = Mount-VhdAndGetLetter -Vhd $state.Vhd
                 # One mount, so the names, clusters and descriptors are the same state (#875, #876).
                 @{
@@ -281,7 +289,6 @@ foreach ($case in $cases) {
                     }
                     Remove-Item -LiteralPath $readVhd -Force -ErrorAction Stop
                 }
-                Remove-Item -LiteralPath $readCopy -Force -ErrorAction Stop
             }
         }
         if ((Get-Sha256 $image) -ne $digest) { throw "$($case.Name) changed during Windows read capture" }

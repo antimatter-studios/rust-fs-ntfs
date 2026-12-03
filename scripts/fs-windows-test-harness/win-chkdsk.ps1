@@ -26,6 +26,8 @@
 #                Default `false` matches the single-win-op recipe shape.
 #                The final win-* op in a multi-op recipe must omit
 #                this flag (or pass `false`) so cleanup runs.
+#   -ScratchVhd  Fresh VHD path for grading a retained .img in readonly
+#                mode. Cleanup discards only this wrapper.
 #   -Diag        Directory to write diag artefacts into:
 #                  chkdsk-<mode>.txt        - chkdsk's stdout (an
 #                                             offline stand-in for a /scan
@@ -52,7 +54,8 @@ param(
     [string]$Modes = "readonly",
     [Parameter(Mandatory=$true)] [string]$Diag,
     [string]$VerdictShape = 'Clean',
-    [string]$KeepImage = 'false'
+    [string]$KeepImage = 'false',
+    [string]$ScratchVhd
 )
 
 $ErrorActionPreference = 'Stop'
@@ -77,14 +80,23 @@ if ($KeepImage -and $KeepImage.Trim() -ne '') {
     if ($KeepImage -match '^(?i:true|1|yes)$') { $KeepImageBool = $true }
 }
 
+if ($ScratchVhd) {
+    if ($Modes.Trim() -ne 'readonly' -or $KeepImageBool) {
+        throw '-ScratchVhd requires readonly mode without -KeepImage'
+    }
+    if (Test-Path -LiteralPath $ScratchVhd) {
+        throw "Disposable VHD already exists: $ScratchVhd"
+    }
+}
+
 New-Item -ItemType Directory -Path $Diag -Force | Out-Null
 
 $startTime = Get-Date
 $state = $null
-$Vhd = Get-VhdPathFor -ImagePath $ImagePath
+$Vhd = if ($ScratchVhd) { $ScratchVhd } else { Get-VhdPathFor -ImagePath $ImagePath }
 
 try {
-    $state = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag
+    $state = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag -ScratchVhd $ScratchVhd
     $letter = Mount-VhdAndGetLetter -Vhd $state.Vhd
 
     # ── chkdsk passes ─────────────────────────────────────────────
@@ -169,5 +181,6 @@ try {
     if ($passed) { exit 0 } else { exit 1 }
 
 } finally {
-    Dismount-VhdAndCleanup -Vhd $Vhd -ImagePath $ImagePath -KeepImage $KeepImageBool
+    Dismount-VhdAndCleanup -Vhd $Vhd -ImagePath $ImagePath -KeepImage $KeepImageBool `
+        -PreserveSource:([bool]$ScratchVhd)
 }
