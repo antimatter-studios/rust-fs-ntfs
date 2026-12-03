@@ -32,11 +32,14 @@ assert unsupported_arch.returncode != 0 and "unsupported architecture" in unsupp
 assert '"linux-image-$FLTH_KERNEL_RELEASE=6.12.95-1~bpo12+1"' in prepare.read_text()
 assert "apt-get" not in (root / "scripts/vm-setup.sh").read_text()
 chores = yaml.safe_load((root / "chores.yml").read_text())
-assert chores["vars"]["LINUX_HARNESS_REF"] == "v0.11.1"
+assert chores["vars"]["LINUX_HARNESS_REF"] == "v0.12.0"
 jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_text())["jobs"]
 for job in ("kernel", "box-cache"):
     assert any(step.get("run") == "../fs-linux-test-harness/scripts/ci-setup-linux.sh"
                for step in jobs[job]["steps"]), f"{job} needs virtiofsd from harness host setup"
+    # The action and the checkout are pinned apart; a move of one must move both.
+    actions = [step["uses"] for step in jobs[job]["steps"] if "/install-virtiofsd@" in step.get("uses", "")]
+    assert len(actions) == 1 and actions[0].endswith("@" + chores["vars"]["LINUX_HARNESS_REF"]), f"{job} installs virtiofsd from another harness release: {actions}"
 cleanup = [step for step in jobs["kernel"]["steps"] if step.get("run") == "chore linux:down"]
 assert len(cleanup) == 1 and "always()" in cleanup[0]["if"]
 assert not any("! chore linux:status" in step.get("run", "") for step in jobs["kernel"]["steps"])
