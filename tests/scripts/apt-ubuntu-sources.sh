@@ -97,13 +97,23 @@ mkdir -p "$WORK/stubs"
 cat > "$WORK/stubs/apt-get" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$APT_LOG"
+case " $* " in
+    *" update "*) status="${UPDATE_STATUS:-0}" ;;
+    *) status="${INSTALL_STATUS:-0}" ;;
+esac
 for arg in "$@"; do
     case "$arg" in Dir::Etc::sourcelist=*) cat "${arg#*=}" > "$APT_LOG.sources" ;; esac
 done
+exit "$status"
 STUB
 cat > "$WORK/stubs/sudo" <<'STUB'
 #!/usr/bin/env bash
 exec "$@"
+STUB
+# INSTALLED lists the packages this machine has.
+cat > "$WORK/stubs/dpkg-query" <<'STUB'
+#!/usr/bin/env bash
+case " ${INSTALLED:-} " in *" $3 "*) printf installed ;; *" $3=unpacked "*) printf unpacked ;; *) exit 1 ;; esac
 STUB
 # install-user-tools.sh reaches apt on Linux, for a python3 with no yaml.
 cat > "$WORK/stubs/uname" <<'STUB'
@@ -136,13 +146,44 @@ for environment in github-hosted self-hosted; do
         continue
     fi
     restricted "$log" "$environment"
-    grep -q 'APT::Update::Error-Mode=any.* update$' "$log" || fail "$environment: a failed fetch does not fail the update"
+    grep -q 'Acquire::Retries=3.* update$' "$log" || fail "$environment: a failed fetch is not tried again"
+    ! grep -q 'Error-Mode=any' "$log" || fail "$environment: one unreachable source fails the update"
     grep -q ' install -y ntfs-3g attr$' "$log" || fail "$environment: the packages were not installed"
     scheme=http
     [ "$environment" = self-hosted ] && scheme=https
     grep -qx "URIs: $scheme://archive.ubuntu.com/ubuntu/" "$log.sources" ||
         fail "$environment: the source list does not use $scheme"
 done
+
+# ensure STATUS EXPECTED-PACKAGES VAR=VALUE... -- PACKAGE...
+# Runs the script; EXPECTED-PACKAGES is what apt installs, or empty for no apt.
+ensure() {
+    local want="$1" packages="$2" got=0 env=()
+    shift 2
+    while [ "$1" != -- ]; do env+=("$1"); shift; done
+    shift
+    log="$WORK/ensure.log"
+    : > "$log"
+    env APT_LOG="$log" APT_UBUNTU_SOURCES="$WORK/ubuntu.sources" PATH="$WORK/stubs:$PATH" "${env[@]}" \
+        bash "$ROOT/scripts/apt-ubuntu.sh" "$@" 2> "$WORK/ensure.err" || got=$?
+    [ "$got" = "$want" ] || fail "${env[*]}: $* exited $got, not $want"
+    if [ -z "$packages" ]; then
+        [ ! -s "$log" ] || fail "${env[*]}: apt-get ran with nothing missing for $*"
+    else
+        [ "$(wc -l < "$log")" -eq 2 ] || fail "${env[*]}: $* did not run one update and one install"
+        grep -q " install -y $packages\$" "$log" || fail "${env[*]}: $* did not install $packages"
+    fi
+}
+toolchain="gcc g++ make libc6-dev"
+ensure 0 "" INSTALLED="build-essential ntfs-3g" -- build-essential ntfs-3g
+ensure 0 "" INSTALLED="$toolchain" -- build-essential
+ensure 0 build-essential INSTALLED="gcc g++ make" -- build-essential
+ensure 0 attr INSTALLED="ntfs-3g" -- ntfs-3g attr
+ensure 0 ntfs-3g INSTALLED="ntfs-3g=unpacked" -- ntfs-3g
+# A source that cannot be reached fails the update, not the job.
+ensure 0 ntfs-3g INSTALLED= UPDATE_STATUS=100 -- ntfs-3g
+grep -q '::warning::apt-get update failed' "$WORK/ensure.err" || fail "the failed update is not reported"
+ensure 43 ntfs-3g INSTALLED= UPDATE_STATUS=100 INSTALL_STATUS=43 -- ntfs-3g
 
 # A runner with no Ubuntu source list fails by name and runs no apt-get.
 log="$WORK/missing.log"
@@ -167,5 +208,20 @@ if bash -c 'type mapfile' > /dev/null 2>&1 && [ "$status" -ne 0 ]; then
     fail "install-user-tools.sh exited $status: $(tail -n 3 "$WORK/user-tools.out")"
 fi
 
+# An unreachable source does not stop it either; a package apt cannot find does.
+user_tools() {
+    : > "$log"
+    status=0
+    env APT_LOG="$log" APT_UBUNTU_SOURCES="$WORK/ubuntu.sources" USER_TOOLS_DIR="$WORK/user-tools" \
+        GITHUB_PATH="$WORK/github-path" GITHUB_ENV="$WORK/github-env" PATH="$WORK/stubs:$PATH" "$@" \
+        bash "$ROOT/scripts/install-user-tools.sh" pyyaml > "$WORK/user-tools.out" 2>&1 || status=$?
+}
+if bash -c 'type mapfile' > /dev/null 2>&1; then
+    user_tools UPDATE_STATUS=100
+    [ "$status" -eq 0 ] || fail "install-user-tools.sh: a failed update ended it: $(tail -n 3 "$WORK/user-tools.out")"
+    user_tools INSTALL_STATUS=100
+    [ "$status" -ne 0 ] || fail "install-user-tools.sh: a package apt cannot find was accepted"
+fi
+
 [ "$failed" -eq 0 ] || exit 1
-echo "PASS: every apt update reads only Ubuntu's source list"
+echo "PASS: apt runs only for a missing package, from Ubuntu's source list, and outlives a failed update"
