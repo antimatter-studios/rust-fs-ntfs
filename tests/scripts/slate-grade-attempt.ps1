@@ -97,6 +97,8 @@ function Dismount-VhdAndCleanup {
             throw "Unexpected result for ${which}: $log"
         }
     }
+    # The commands under test end with 1 on purpose. Do not let the step inherit it.
+    $global:LASTEXITCODE = 0
     Write-Host 'slate-grade-attempt: all checks passed'
 } finally {
     $env:GITHUB_STEP_SUMMARY = $originalSummary
