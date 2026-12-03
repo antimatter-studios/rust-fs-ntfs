@@ -28,7 +28,7 @@ PWSH_VERSION=7.6.9
 ZIG_VERSION=0.17.0
 CARGO_ZIGBUILD_VERSION=0.24.0
 
-# ubuntu_apt_options, for user_apt.
+# ubuntu_apt_options and ubuntu_apt_update, for user_apt.
 . "$(dirname "${BASH_SOURCE[0]}")/apt-ubuntu.sh"
 
 root="${USER_TOOLS_DIR:-$HOME/.local/user-tools}"
@@ -190,9 +190,11 @@ user_apt() {
         ubuntu_apt_options "$state"
         opts+=("${UBUNTU_APT_OPTIONS[@]}")
     fi
-    apt-get "${opts[@]}" update
-    local pkgs
-    mapfile -t pkgs < <(apt-get "${opts[@]}" -s install --no-install-recommends "$@" | awk '$1 == "Inst" { print $2 }')
+    ubuntu_apt_update apt-get "${opts[@]}"
+    local plan pkgs
+    # Read apt's answer first: a package it cannot find fails here, by name.
+    plan=$(apt-get "${opts[@]}" -s install --no-install-recommends "$@")
+    mapfile -t pkgs < <(awk '$1 == "Inst" { print $2 }' <<<"$plan")
     if [ "${#pkgs[@]}" -gt 0 ]; then
         local debs="$state/debs"
         mkdir -p "$debs"
