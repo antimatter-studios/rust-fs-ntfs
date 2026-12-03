@@ -127,26 +127,93 @@ function Remove-DisposableVhd([string]$Vhd) {
     if (Test-Path -LiteralPath $Vhd) { throw "Disposable VHD was not deleted: $Vhd" }
 }
 
-function Get-FixedVhdPartitionHash {
+# Use the CLI's binary pipes directly, since PowerShell 5.1 pipelines
+# transcode native output. The dynamic VHD is an ordinary file with
+# omitted blocks represented by its internal allocation table.
+$script:SlateVhdBlockSize = 2MB
+
+function Start-SlateVhdIo([string]$Vhd, [string]$Operation, [long]$Offset, [long]$Length) {
+    $tool = Get-Command rust-img-vhd -CommandType Application -ErrorAction Stop | Select-Object -First 1
+    $info = [Diagnostics.ProcessStartInfo]::new()
+    $info.FileName = $tool.Source
+    $info.Arguments = "img `"$Vhd`" $Operation --offset $Offset"
+    if ($Operation -eq 'read') { $info.Arguments += " --length $Length" }
+    $info.UseShellExecute = $false
+    $info.RedirectStandardInput = $Operation -eq 'write'
+    $info.RedirectStandardOutput = $true
+    [Diagnostics.Process]::Start($info)
+}
+
+function Write-DynamicVhdPartition {
+    param([string]$ImagePath, [string]$Vhd, [long]$Offset)
+
+    . "$PSScriptRoot/slate-blocks.ps1"
+    Initialize-SlateBlockReader
+    $source = [IO.File]::OpenRead($ImagePath)
+    try {
+        $buffer = [byte[]]::new($script:SlateVhdBlockSize)
+        $position = $Offset
+        [long]$written = 0
+        while ($true) {
+            # Split at virtual block boundaries even when the GPT partition
+            # starts in the middle of a block. Skip only all-zero slices of
+            # this freshly made blank partition.
+            $limit = $buffer.Length - ($position % $buffer.Length)
+            $count = [SlateBlockReader]::Read($source, $buffer, $limit)
+            if ($count -eq 0) { break }
+            if ([SlateBlockReader]::HasData($buffer, $count)) {
+                $process = Start-SlateVhdIo -Vhd $Vhd -Operation write -Offset $position
+                try {
+                    $inputPipe = $process.StandardInput.BaseStream
+                    try { $inputPipe.Write($buffer, 0, $count) } finally { $inputPipe.Dispose() }
+                    # The CLI syncs its writes before returning the receipt.
+                    $receipt = $process.StandardOutput.ReadToEnd()
+                    $process.WaitForExit()
+                    if ($process.ExitCode -ne 0 -or ($receipt | ConvertFrom-Json).bytes -ne $count) {
+                        throw "rust-img-vhd write failed at $position in ${Vhd}: exit $($process.ExitCode), $receipt"
+                    }
+                } finally { $process.Dispose() }
+                $written += $count
+            }
+            $position += $count
+        }
+        Write-Host "VHD partition stream: $written bytes sent for $($position - $Offset) logical bytes ($Vhd)"
+    } finally { $source.Dispose() }
+}
+
+function Get-SlateStreamHash {
+    param([IO.Stream]$Stream, [long]$Length, [string]$Description)
+
+    $hash = [Security.Cryptography.IncrementalHash]::CreateHash(
+        [Security.Cryptography.HashAlgorithmName]::SHA256)
+    try {
+        $buffer = [byte[]]::new(1MB)
+        $remaining = $Length
+        while ($remaining -gt 0) {
+            $count = $Stream.Read($buffer, 0, [int][Math]::Min($buffer.Length, $remaining))
+            if ($count -eq 0) { throw "SHA-256: short read from $Description" }
+            $hash.AppendData($buffer, 0, $count)
+            $remaining -= $count
+        }
+        [BitConverter]::ToString($hash.GetHashAndReset()).Replace('-', '')
+    } finally { $hash.Dispose() }
+}
+
+function Get-DynamicVhdPartitionHash {
     param([string]$Vhd, [long]$Offset, [long]$Length)
 
-    $stream = [IO.File]::OpenRead($Vhd)
+    $process = Start-SlateVhdIo -Vhd $Vhd -Operation read -Offset $Offset -Length $Length
+    $pipe = $process.StandardOutput.BaseStream
     try {
-        $hash = [Security.Cryptography.IncrementalHash]::CreateHash(
-            [Security.Cryptography.HashAlgorithmName]::SHA256)
-        try {
-            $stream.Position = $Offset
-            $buffer = [byte[]]::new(1MB)
-            $remaining = $Length
-            while ($remaining -gt 0) {
-                $count = $stream.Read($buffer, 0, [int][Math]::Min($buffer.Length, $remaining))
-                if ($count -eq 0) { throw "Get-FixedVhdPartitionHash: short read from $Vhd" }
-                $hash.AppendData($buffer, 0, $count)
-                $remaining -= $count
-            }
-            [BitConverter]::ToString($hash.GetHashAndReset()).Replace('-', '')
-        } finally { $hash.Dispose() }
-    } finally { $stream.Dispose() }
+        $digest = Get-SlateStreamHash -Stream $pipe -Length $Length -Description $Vhd
+        if ($pipe.ReadByte() -ne -1) { throw "rust-img-vhd read exceeded $Length bytes from $Vhd" }
+        $process.WaitForExit()
+        if ($process.ExitCode -ne 0) { throw "rust-img-vhd read exited $($process.ExitCode): $Vhd" }
+        $digest
+    } finally {
+        $pipe.Dispose()
+        $process.Dispose()
+    }
 }
 
 function Write-VhdPartitionFromImage {
@@ -169,7 +236,7 @@ function Write-VhdPartitionFromImage {
     } finally { $src.Dispose() }
 }
 
-# Wrap an .img into a fixed VHD, mount, GPT-init, partition, and stream
+# Wrap an .img into a VHD, mount, GPT-init, partition, and stream
 # the .img bytes into the partition's offset. Returns @{ Vhd; Disk; }
 # (the caller passes Vhd through to Mount-VhdAndGetLetter and Disk
 # isn't used after this — kept for diag/debugging).
@@ -249,11 +316,16 @@ function Initialize-VhdFromImg {
     $wrapperMb        = $rawSizeMb + 64
     $wrapperSizeBytes = [int64]$wrapperMb * 1MB
 
-    & rust-img-vhd img $Vhd create $wrapperSizeBytes --type fixed *> "$Diag\wrapper-create.txt"
+    $formatArgs = if ($ScratchVhd) {
+        @('--block-size', $script:SlateVhdBlockSize, '--type', 'dynamic')
+    } else {
+        @('--type', 'fixed')
+    }
+    & rust-img-vhd img $Vhd create $wrapperSizeBytes @formatArgs *> "$Diag\wrapper-create.txt"
     if ($LASTEXITCODE -ne 0) {
         throw "rust-img-vhd img create failed exit=$LASTEXITCODE (see wrapper-create.txt)"
     }
-    fsutil sparse setflag $Vhd 0 | Out-Null
+    if (-not $ScratchVhd) { fsutil sparse setflag $Vhd 0 | Out-Null }
 
     # PowerShell variable names are case-insensitive — assigning the
     # Mount-DiskImage CimInstance to `$vhd` would silently overwrite
@@ -272,12 +344,12 @@ function Initialize-VhdFromImg {
 
     if ($ScratchVhd) {
         # Windows assigned the GPT offset while the partition was blank.
-        # Keep the fixed carrier detached for both the copy and its hash so
+        # Keep the dynamic carrier detached for both the copy and its hash so
         # ntfs.sys can first see the data only after it has been verified.
         Dismount-ScratchVhd -Vhd $Vhd -TimeoutSeconds 120
         Assert-VhdDetached $Vhd
-        Write-VhdPartitionFromImage -ImagePath $ImagePath -Destination $Vhd -Offset $part.Offset -SectorSize 1
-        if ((Get-FixedVhdPartitionHash -Vhd $Vhd -Offset $part.Offset -Length $rawSize) -ne $ExpectedImageSha256) {
+        Write-DynamicVhdPartition -ImagePath $ImagePath -Vhd $Vhd -Offset $part.Offset
+        if ((Get-DynamicVhdPartitionHash -Vhd $Vhd -Offset $part.Offset -Length $rawSize) -ne $ExpectedImageSha256) {
             throw "VHD partition differs from source image: $ImagePath"
         }
         return @{ Vhd = $Vhd; Disk = $disk }

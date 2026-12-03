@@ -3,6 +3,23 @@ $root = Resolve-Path "$PSScriptRoot/../.."
 $lib = "$root/scripts/fs-windows-test-harness/_lib.ps1"
 . $lib
 
+# Model virtual sectors in a flat file for lifecycle assertions.
+function Get-DynamicVhdPartitionHash {
+    param([string]$Vhd, [long]$Offset, [long]$Length)
+    if ($script:attached) { throw 'Partition hash ran while attached' }
+    $stream = [IO.File]::OpenRead($Vhd)
+    try {
+        $stream.Position = $Offset
+        Get-SlateStreamHash -Stream $stream -Length $Length -Description $Vhd
+    } finally { $stream.Dispose() }
+}
+
+function Write-DynamicVhdPartition {
+    param([string]$ImagePath, [string]$Vhd, [long]$Offset)
+    if ($script:attached) { throw 'Partition write ran while attached' }
+    Write-VhdPartitionFromImage -ImagePath $ImagePath -Destination $Vhd -Offset $Offset -SectorSize 1
+}
+
 $dir = Join-Path ([IO.Path]::GetTempPath()) ("slate-disposable-vhd-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $dir | Out-Null
 try {
@@ -21,14 +38,14 @@ try {
         $stream.Write($bytes, 0, $bytes.Length)
         $stream.WriteByte(42)
     } finally { $stream.Dispose() }
-    if ((Get-FixedVhdPartitionHash -Vhd $wrapper -Offset 4096 -Length $bytes.Length) -ne $expected) {
+    if ((Get-DynamicVhdPartitionHash -Vhd $wrapper -Offset 4096 -Length $bytes.Length) -ne $expected) {
         throw 'Wrapper partition hash differs from the original image hash'
     }
-    if ((Get-FixedVhdPartitionHash -Vhd $wrapper -Offset 4095 -Length $bytes.Length) -eq $expected) {
+    if ((Get-DynamicVhdPartitionHash -Vhd $wrapper -Offset 4095 -Length $bytes.Length) -eq $expected) {
         throw 'Wrapper partition hash accepted the wrong offset'
     }
     try {
-        Get-FixedVhdPartitionHash -Vhd $wrapper -Offset 4096 -Length ($bytes.Length + 2)
+        Get-DynamicVhdPartitionHash -Vhd $wrapper -Offset 4096 -Length ($bytes.Length + 2)
         throw 'Wrapper partition hash accepted an unexpected EOF'
     } catch {
         if ($_ -notlike '*short read*') { throw }
@@ -92,6 +109,7 @@ try {
     # the checks must see verified bytes before any filesystem mount.
     New-Item -ItemType Directory -Path $diag | Out-Null
     function rust-img-vhd {
+        if ($args[-1] -ne 'dynamic') { throw 'Disposable wrapper must use a dynamic VHD' }
         $carrier = [IO.File]::Create($args[1])
         try { $carrier.SetLength(4MB) } finally { $carrier.Dispose() }
         $global:LASTEXITCODE = 0
@@ -116,7 +134,7 @@ try {
         $path = Join-Path $dir "$phase.vhd"
         $state = Initialize-VhdFromImg -ImagePath $image -Diag $diag -ScratchVhd $path -ExpectedImageSha256 $expected
         if ($state.Vhd -ne $path -or $script:attached -or
-            (Get-FixedVhdPartitionHash -Vhd $path -Offset 4096 -Length $bytes.Length) -ne $expected) {
+            (Get-DynamicVhdPartitionHash -Vhd $path -Offset 4096 -Length $bytes.Length) -ne $expected) {
             throw "$phase did not return an independently verified, detached wrapper"
         }
     }

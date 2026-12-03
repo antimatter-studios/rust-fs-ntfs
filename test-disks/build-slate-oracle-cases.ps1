@@ -51,7 +51,8 @@ param(
     [string]$LabSource,
     [string]$SlateWrites,
     [string]$SlateWriteImages,
-    [switch]$MoveWriterInputs
+    [switch]$MoveWriterInputs,
+    [switch]$TrackGuestWrites
 )
 
 $ErrorActionPreference = 'Stop'
@@ -235,6 +236,8 @@ if ($SlateWrites) {
     }
 }
 
+if ($TrackGuestWrites) { & "$PSScriptRoot/slate-guest-writes.ps1" -Phase controls-and-inputs }
+
 $rows = @("case`torigin`timage`tsha256`twindows_verdict`twindows_exit")
 foreach ($case in $cases) {
     $image = Join-Path $images "$($case.Name).img"
@@ -258,6 +261,7 @@ foreach ($case in $cases) {
     & pwsh -NoProfile -File $winChkdsk -ImagePath $image -ScratchVhd $gradeVhd `
         -ExpectedImageSha256 $digest -Modes readonly -Diag $diag
     $gradeExit = $LASTEXITCODE
+    if ($TrackGuestWrites) { & "$PSScriptRoot/slate-guest-writes.ps1" -Phase "$($case.Name)-chkdsk" }
     $verdictFile = Join-Path $diag 'verdict.json'
     $exitFile = Join-Path $diag 'chkdsk-readonly-exit.txt'
     if (-not (Test-Path -LiteralPath $verdictFile -PathType Leaf) -or
@@ -309,6 +313,7 @@ foreach ($case in $cases) {
                 Remove-DisposableVhd $readVhd
             }
         }
+        if ($TrackGuestWrites) { & "$PSScriptRoot/slate-guest-writes.ps1" -Phase "$($case.Name)-windows-read" }
         if ((Get-Sha256 $image) -ne $digest) { throw "$($case.Name) changed during Windows read capture" }
         [IO.File]::WriteAllText($allocationPath, ($capture.Allocation | ConvertTo-Json -Depth 10),
             [Text.UTF8Encoding]::new($false))
