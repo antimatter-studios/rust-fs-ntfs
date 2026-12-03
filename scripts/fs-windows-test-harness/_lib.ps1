@@ -172,17 +172,17 @@ function Dismount-VhdWithLimit {
             $p = Start-Process -FilePath $exe -NoNewWindow -PassThru `
                 -ArgumentList '-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded `
                 -RedirectStandardOutput "$stem.out" -RedirectStandardError "$stem.err"
-            # Windows PowerShell loses the exit code unless the handle is read.
+            # Keeps the exit code: see Get-FinishedExitCode.
             $null = $p.Handle
             if ($p.WaitForExit($limit * 1000)) {
-                $p.WaitForExit()
-                if ($p.ExitCode -eq 0) {
+                $code = Get-FinishedExitCode $p "${Phase}: detach attempt $attempt of $Vhd"
+                if ($code -eq 0) {
                     Write-Host ("{0}: detach attempt {1} finished after {2} ms" -f `
                         $Phase, $attempt, [int]$watch.Elapsed.TotalMilliseconds)
                     return
                 }
                 $detail = "$(Get-Content -Raw -LiteralPath "$stem.err" -ErrorAction SilentlyContinue)".Trim()
-                throw "${Phase}: detach attempt $attempt of $Vhd exited $($p.ExitCode): $detail"
+                throw "${Phase}: detach attempt $attempt of $Vhd exited ${code}: $detail"
             }
             Write-Warning "${Phase}: detach attempt $attempt of $Vhd did not finish within $limit s"
             try { $p.Kill() } catch { }
