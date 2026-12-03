@@ -141,7 +141,18 @@ function Start-SlateVhdIo([string]$Vhd, [string]$Operation, [long]$Offset, [long
     $info.UseShellExecute = $false
     $info.RedirectStandardInput = $Operation -eq 'write'
     $info.RedirectStandardOutput = $true
-    [Diagnostics.Process]::Start($info)
+    # Windows PowerShell opens the child's stdin with the console's encoding and
+    # sends that encoding's byte order mark at once, even when only BaseStream is
+    # used. A UTF-8 console would put three bytes before the image's own.
+    $inputEncoding = [Console]::InputEncoding
+    try {
+        if ($inputEncoding.GetPreamble().Length) {
+            [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+        }
+        [Diagnostics.Process]::Start($info)
+    } finally {
+        if ($inputEncoding.GetPreamble().Length) { [Console]::InputEncoding = $inputEncoding }
+    }
 }
 
 function Write-DynamicVhdPartition {
