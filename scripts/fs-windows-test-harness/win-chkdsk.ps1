@@ -27,7 +27,8 @@
 #                The final win-* op in a multi-op recipe must omit
 #                this flag (or pass `false`) so cleanup runs.
 #   -ScratchVhd  Fresh VHD path for grading a retained .img in readonly
-#                mode. Cleanup discards only this wrapper.
+#                mode. Provide -ExpectedImageSha256 for pre-mount verification
+#                and an unused -Diag directory. Cleanup discards the wrapper.
 #   -Diag        Directory to write diag artefacts into:
 #                  chkdsk-<mode>.txt        - chkdsk's stdout (an
 #                                             offline stand-in for a /scan
@@ -55,7 +56,8 @@ param(
     [Parameter(Mandatory=$true)] [string]$Diag,
     [string]$VerdictShape = 'Clean',
     [string]$KeepImage = 'false',
-    [string]$ScratchVhd
+    [string]$ScratchVhd,
+    [string]$ExpectedImageSha256
 )
 
 $ErrorActionPreference = 'Stop'
@@ -87,16 +89,21 @@ if ($ScratchVhd) {
     if (Test-Path -LiteralPath $ScratchVhd) {
         throw "Disposable VHD already exists: $ScratchVhd"
     }
+    if (Test-Path -LiteralPath $Diag) {
+        throw "Disposable chkdsk requires a fresh diagnostics directory: $Diag"
+    }
 }
 
 New-Item -ItemType Directory -Path $Diag -Force | Out-Null
 
 $startTime = Get-Date
 $state = $null
+$verdict = $null
 $Vhd = if ($ScratchVhd) { $ScratchVhd } else { Get-VhdPathFor -ImagePath $ImagePath }
 
 try {
-    $state = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag -ScratchVhd $ScratchVhd
+    $state = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag -ScratchVhd $ScratchVhd `
+        -ExpectedImageSha256 $ExpectedImageSha256
     $letter = Mount-VhdAndGetLetter -Vhd $state.Vhd
 
     # ── chkdsk passes ─────────────────────────────────────────────
@@ -164,8 +171,6 @@ try {
     }
 
     $verdict = Invoke-ChkdskVerdict -Modes $modeList -VerdictShape $VerdictShape -InvokeMode $invokeMode
-    $passed = $verdict.passed
-    $verdict | ConvertTo-Json -Depth 5 -Compress | Out-File "$Diag\verdict.json" -Encoding ASCII
 
     # NTFS / Disk / partmgr events fired during this run.
     try {
@@ -178,9 +183,15 @@ try {
             Format-List | Out-File "$Diag\mount-eventlog.txt"
     } catch { }
 
-    if ($passed) { exit 0 } else { exit 1 }
-
 } finally {
+    if ($ScratchVhd -and $verdict -and -not (Test-Path -LiteralPath $Vhd -PathType Leaf)) {
+        throw "Disposable chkdsk wrapper disappeared before detach: $Vhd"
+    }
     Dismount-VhdAndCleanup -Vhd $Vhd -ImagePath $ImagePath -KeepImage $KeepImageBool `
         -PreserveSource:([bool]$ScratchVhd)
 }
+
+# A completed verdict certifies that cleanup also finished. Raw logs remain
+# available when checking or detaching failed, without a completed verdict.
+$verdict | ConvertTo-Json -Depth 5 -Compress | Out-File "$Diag\verdict.json" -Encoding ASCII
+if ($verdict.passed) { exit 0 } else { exit 1 }

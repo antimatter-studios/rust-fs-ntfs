@@ -77,6 +77,56 @@ function Get-VhdPathFor {
     return [System.IO.Path]::ChangeExtension($ImagePath, ".vhd")
 }
 
+# Detach a scratch VHD with diskpart, run as its own process with its own
+# deadline, its output kept in a file and its duration logged. The detach
+# outlasted a 30 s cleanup deadline on a different fixture in each of runs
+# 38874733868, 38897625186, 38904454140 (Dismount-DiskImage) and 38906122818
+# (diskpart run inline), so a stall now reports what diskpart printed and
+# how long it had run.
+function Dismount-ScratchVhd {
+    param([Parameter(Mandatory=$true)] [string]$Vhd, [int]$TimeoutSeconds = 120)
+    $tempRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
+    $stem = Join-Path $tempRoot ("detach-" + [guid]::NewGuid())
+    Set-Content -LiteralPath "$stem.txt" -Encoding ascii -Value @(
+        "select vdisk file=`"$Vhd`"", 'detach vdisk')
+    try {
+        $watch = [System.Diagnostics.Stopwatch]::StartNew()
+        $p = Start-Process -FilePath "$env:SystemRoot\System32\diskpart.exe" `
+            -ArgumentList '/s', "`"$stem.txt`"" -NoNewWindow -PassThru `
+            -RedirectStandardOutput "$stem.out" -RedirectStandardError "$stem.err"
+        if (-not $p.WaitForExit($TimeoutSeconds * 1000)) {
+            $p.Kill()
+            $null = $p.WaitForExit(5000)
+            throw ("diskpart detach vdisk did not exit within $TimeoutSeconds s: " +
+                (Get-Content -Raw -LiteralPath "$stem.out" -ErrorAction SilentlyContinue))
+        }
+        $p.WaitForExit()
+        $out = Get-Content -Raw -LiteralPath "$stem.out" -ErrorAction SilentlyContinue
+        Write-Host ("diskpart detach exited {0} after {1} ms" -f $p.ExitCode, [int]$watch.Elapsed.TotalMilliseconds)
+        if ($p.ExitCode -ne 0) { throw "diskpart detach vdisk exited $($p.ExitCode): $out" }
+    } finally {
+        Remove-Item -LiteralPath "$stem.txt", "$stem.out", "$stem.err" -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Test-VhdAttached([string]$Vhd) {
+    $image = Get-DiskImage -ImagePath $Vhd -ErrorAction Stop
+    if ($image.Attached -isnot [bool]) { throw "Cannot determine VHD attachment state: $Vhd" }
+    $image.Attached
+}
+
+function Assert-VhdDetached([string]$Vhd) {
+    if (Test-VhdAttached $Vhd) { throw "Disposable VHD remains attached: $Vhd" }
+}
+
+function Remove-DisposableVhd([string]$Vhd) {
+    if (-not (Test-Path -LiteralPath $Vhd)) { return }
+    if (Test-VhdAttached $Vhd) { Dismount-ScratchVhd -Vhd $Vhd -TimeoutSeconds 120 }
+    Assert-VhdDetached $Vhd
+    Remove-Item -LiteralPath $Vhd -Force -ErrorAction Stop
+    if (Test-Path -LiteralPath $Vhd) { throw "Disposable VHD was not deleted: $Vhd" }
+}
+
 function Get-FixedVhdPartitionHash {
     param([string]$Vhd, [long]$Offset, [long]$Length)
 
@@ -94,9 +144,29 @@ function Get-FixedVhdPartitionHash {
                 $hash.AppendData($buffer, 0, $count)
                 $remaining -= $count
             }
-            [Convert]::ToHexString($hash.GetHashAndReset())
+            [BitConverter]::ToString($hash.GetHashAndReset()).Replace('-', '')
         } finally { $hash.Dispose() }
     } finally { $stream.Dispose() }
+}
+
+function Write-VhdPartitionFromImage {
+    param([string]$ImagePath, [string]$Destination, [long]$Offset, [int]$SectorSize)
+
+    $src = [IO.File]::Open($ImagePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        $dst = [IO.File]::Open($Destination, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite,
+            [IO.FileShare]::ReadWrite)
+        try {
+            $dst.Seek($Offset, [IO.SeekOrigin]::Begin) | Out-Null
+            $buffer = [byte[]]::new(16MB)
+            while (($count = $src.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                $aligned = [int][Math]::Ceiling($count / $SectorSize) * $SectorSize
+                if ($aligned -gt $count) { [Array]::Clear($buffer, $count, $aligned - $count) }
+                $dst.Write($buffer, 0, $aligned)
+            }
+            $dst.Flush($true)
+        } finally { $dst.Dispose() }
+    } finally { $src.Dispose() }
 }
 
 # Wrap an .img into a fixed VHD, mount, GPT-init, partition, and stream
@@ -122,8 +192,11 @@ function Initialize-VhdFromImg {
 
     # An explicit scratch path belongs to a single check. Never reuse a
     # wrapper that Windows has already mounted or may have changed.
+    if ($ScratchVhd -and $ExpectedImageSha256 -notmatch '^[0-9a-f]{64}$') {
+        throw '-ScratchVhd requires -ExpectedImageSha256'
+    }
     if ($ExpectedImageSha256 -and -not $ScratchVhd) {
-        throw '-ExpectedImageSha256 requires a fresh -ScratchVhd'
+        throw '-ExpectedImageSha256 requires -ScratchVhd'
     }
     $Vhd = if ($ScratchVhd) { $ScratchVhd } else { Get-VhdPathFor -ImagePath $ImagePath }
     if ($ScratchVhd -and (Test-Path -LiteralPath $Vhd)) {
@@ -136,11 +209,13 @@ function Initialize-VhdFromImg {
     # would then return early and the caller's Mount-VhdAndGetLetter
     # would fail trying to remount an already-attached image. Run this
     # before the existence check so both paths self-heal.
-    try {
-        Get-DiskImage -ImagePath $Vhd -EA SilentlyContinue |
-            Where-Object Attached |
-            Dismount-DiskImage -EA SilentlyContinue | Out-Null
-    } catch { }
+    if (-not $ScratchVhd) {
+        try {
+            Get-DiskImage -ImagePath $Vhd -EA SilentlyContinue |
+                Where-Object Attached |
+                Dismount-DiskImage -EA SilentlyContinue | Out-Null
+        } catch { }
+    }
 
     # Already-streamed VHD from a prior op — fast path: skip the
     # rust-img-vhd + stream phase, just return the path.
@@ -195,6 +270,19 @@ function Initialize-VhdFromImg {
         throw "partition smaller than raw image ($($part.Size) < $rawSize)"
     }
 
+    if ($ScratchVhd) {
+        # Windows assigned the GPT offset while the partition was blank.
+        # Keep the fixed carrier detached for both the copy and its hash so
+        # ntfs.sys can first see the data only after it has been verified.
+        Dismount-ScratchVhd -Vhd $Vhd -TimeoutSeconds 120
+        Assert-VhdDetached $Vhd
+        Write-VhdPartitionFromImage -ImagePath $ImagePath -Destination $Vhd -Offset $part.Offset -SectorSize 1
+        if ((Get-FixedVhdPartitionHash -Vhd $Vhd -Offset $part.Offset -Length $rawSize) -ne $ExpectedImageSha256) {
+            throw "VHD partition differs from source image: $ImagePath"
+        }
+        return @{ Vhd = $Vhd; Disk = $disk }
+    }
+
     # Take the disk offline before opening the raw `\\.\PhysicalDriveN`
     # handle — the volume layer otherwise auto-detects the new partition
     # and locks it, which makes chunked writes return "Access to the
@@ -203,36 +291,12 @@ function Initialize-VhdFromImg {
     $writeFailed = $false
     try {
         $rawPath = "\\.\PhysicalDrive$($disk.Number)"
-        $src = [System.IO.File]::Open($ImagePath, [System.IO.FileMode]::Open,
-            [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
-        try {
-            try {
-                $dst = [System.IO.File]::Open($rawPath, [System.IO.FileMode]::Open,
-                    [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::ReadWrite)
-                try {
-                    $dst.Seek($part.Offset, [System.IO.SeekOrigin]::Begin) | Out-Null
-                    # Pad the trailing chunk's `[n, aligned)` window with
-                    # zeros so each Write is a multiple of the physical
-                    # sector size; Read rewrote `[0, n)` already.
-                    $sectorSize = $disk.PhysicalSectorSize
-                    $bufSize = 16MB
-                    $buf = New-Object byte[] $bufSize
-                    while ($true) {
-                        $n = $src.Read($buf, 0, $bufSize)
-                        if ($n -le 0) { break }
-                        $aligned = [int][Math]::Ceiling($n / $sectorSize) * $sectorSize
-                        if ($aligned -gt $n) {
-                            [Array]::Clear($buf, $n, $aligned - $n)
-                        }
-                        $dst.Write($buf, 0, $aligned)
-                    }
-                    $dst.Flush($true)
-                } finally { $dst.Close() }
-            } catch {
-                $writeFailed = $true
-                throw
-            }
-        } finally { $src.Close() }
+        # Raw device writes are padded to the disk's physical sector size.
+        Write-VhdPartitionFromImage -ImagePath $ImagePath -Destination $rawPath `
+            -Offset $part.Offset -SectorSize $disk.PhysicalSectorSize
+    } catch {
+        $writeFailed = $true
+        throw
     } finally {
         if ($writeFailed) {
             Set-Disk -Number $disk.Number -IsOffline $false -EA SilentlyContinue
@@ -245,12 +309,6 @@ function Initialize-VhdFromImg {
     # remounts it so ntfs.sys re-recognises the populated partition and
     # assigns a drive letter.
     Dismount-DiskImage -ImagePath $Vhd | Out-Null
-
-    # Check the embedded image before Windows mounts the volume for capture.
-    if ($ExpectedImageSha256 -and
-        (Get-FixedVhdPartitionHash -Vhd $Vhd -Offset $part.Offset -Length $rawSize) -ne $ExpectedImageSha256) {
-        throw "VHD partition differs from source image: $ImagePath"
-    }
 
     return @{ Vhd = $Vhd; Disk = $disk }
 }
@@ -424,7 +482,12 @@ function Dismount-VhdAndCleanup {
         [bool]$PreserveSource = $false
     )
 
-    if ($SyncBack -and -not $PreserveSource) {
+    if ($PreserveSource) {
+        Remove-DisposableVhd $Vhd
+        return
+    }
+
+    if ($SyncBack) {
         try {
             Sync-VhdToImg -Vhd $Vhd -ImagePath $ImagePath
         } catch {
@@ -450,10 +513,8 @@ function Dismount-VhdAndCleanup {
     if (Test-Path -LiteralPath $Vhd) {
         Write-Warning "Failed to remove VHD wrapper: $Vhd"
     }
-    if (-not $PreserveSource) {
-        Remove-Item -LiteralPath $ImagePath -Force -EA SilentlyContinue
-        if (Test-Path -LiteralPath $ImagePath) {
-            Write-Warning "Failed to remove shipped image: $ImagePath"
-        }
+    Remove-Item -LiteralPath $ImagePath -Force -EA SilentlyContinue
+    if (Test-Path -LiteralPath $ImagePath) {
+        Write-Warning "Failed to remove shipped image: $ImagePath"
     }
 }

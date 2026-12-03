@@ -13,9 +13,8 @@
 #   ours-4k, ours-64k  this crate's mkfs.ntfs.
 #
 # Each image is graded read-only by win-chkdsk.ps1, the matrix's own chkdsk
-# step, on a scratch copy: win-chkdsk mounts the copy and syncs it back after
-# Windows has mounted it, so grading the original would change the bytes
-# Slate is then given. The originals are left in -OutDir/images untouched,
+# step, on a disposable VHD whose partition is verified before mounting.
+# The originals are left in -OutDir/images untouched,
 # and -OutDir/cases.tsv records for each one its SHA-256 and Windows'
 # verdict. scripts/slate-oracle.sh compare reads that table on Linux.
 #
@@ -78,6 +77,11 @@ $scratch = Join-Path $out 'scratch'
 $manifests = Join-Path $out 'windows-read'
 $allocations = Join-Path $out 'windows-alloc'
 $acls = Join-Path $out 'windows-acl'
+$table = Join-Path $out $(if ($SlateWrites) { 'slate-writes-graded.tsv' } else { 'cases.tsv' })
+if (Test-Path -LiteralPath $table) {
+    # A failed retry cannot export a completed table from a previous run.
+    Remove-Item -LiteralPath $table -Force -ErrorAction Stop
+}
 New-Item -ItemType Directory -Force -Path $images, $scratch, $manifests, $allocations, $acls | Out-Null
 
 function Get-Sha256([string]$Path) {
@@ -236,35 +240,54 @@ foreach ($case in $cases) {
     $image = Join-Path $images "$($case.Name).img"
     $digest = Get-Sha256 $image
     $gradeVhd = Join-Path $scratch "$($case.Name)-chkdsk.vhd"
-    $diag = Join-Path $out "chkdsk\$($case.Name)"
+    $readVhd = Join-Path $scratch "$($case.Name)-read.vhd"
+    $manifestPath = Join-Path $manifests "$($case.Name).json"
+    $allocationPath = Join-Path $allocations "$($case.Name).json"
+    $aclPath = Join-Path $acls "$($case.Name).json"
+    if ((Test-Path -LiteralPath $gradeVhd) -or (Test-Path -LiteralPath $readVhd)) {
+        throw "Stale scratch wrapper for $($case.Name); use a fresh OutDir"
+    }
+    foreach ($path in $manifestPath, $allocationPath, $aclPath) {
+        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force -ErrorAction Stop }
+    }
+    $attempt = [guid]::NewGuid().ToString()
+    $diag = Join-Path $out "chkdsk\$($case.Name)\$attempt"
 
     # A child process: win-chkdsk ends with `exit`, and its status is the
     # verdict under -VerdictShape Clean.
-    & pwsh -NoProfile -File $winChkdsk -ImagePath $image -ScratchVhd $gradeVhd -Modes readonly -Diag $diag
-    $passed = ($LASTEXITCODE -eq 0)
+    & pwsh -NoProfile -File $winChkdsk -ImagePath $image -ScratchVhd $gradeVhd `
+        -ExpectedImageSha256 $digest -Modes readonly -Diag $diag
+    $gradeExit = $LASTEXITCODE
+    $verdictFile = Join-Path $diag 'verdict.json'
     $exitFile = Join-Path $diag 'chkdsk-readonly-exit.txt'
-    if (-not (Test-Path -LiteralPath $exitFile)) {
-        throw "chkdsk left no exit record for $($case.Name) in $diag (win-chkdsk exit $LASTEXITCODE)"
+    if (-not (Test-Path -LiteralPath $verdictFile -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $exitFile -PathType Leaf) -or
+        (Test-Path -LiteralPath $gradeVhd)) {
+        throw "No completed chkdsk verdict for $($case.Name) in $diag (win-chkdsk exit $gradeExit)"
     }
-    $chkdskExit = (Get-Content -LiteralPath $exitFile -Raw).Trim()
+    $completed = Get-Content -LiteralPath $verdictFile -Raw | ConvertFrom-Json
+    $chkdskExit = 0
+    if (-not [int]::TryParse((Get-Content -LiteralPath $exitFile -Raw).Trim(), [ref]$chkdskExit)) {
+        throw "Invalid completed chkdsk verdict for $($case.Name) in $diag"
+    }
+    $passed = $chkdskExit -eq 0
+    $expectedState = if ($passed) { 'scanned' } else { 'failed' }
+    if ($completed.verdict_shape -ne 'clean' -or
+        $completed.passed -isnot [bool] -or $completed.passed -ne $passed -or
+        $completed.modes.readonly.exit -ne $chkdskExit -or $completed.exits.readonly -ne $chkdskExit -or
+        $completed.modes.readonly.state -ne $expectedState -or $gradeExit -ne [int](-not $passed)) {
+        throw "Inconsistent completed chkdsk verdict for $($case.Name) in $diag (win-chkdsk exit $gradeExit)"
+    }
     if ((Get-Sha256 $image) -ne $digest) { throw "$($case.Name) changed while Windows graded its copy" }
 
     # A Slate-written copy Windows rejected is never mounted.
     if (-not $case.Slate -or $passed) {
         # Windows reads a separate wrapper. Never sync its mount-time changes
         # into the original image that Slate will inspect (#856).
-        $readVhd = Join-Path $scratch "$($case.Name)-read.vhd"
-        $manifestPath = Join-Path $manifests "$($case.Name).json"
-        $allocationPath = Join-Path $allocations "$($case.Name).json"
-        $aclPath = Join-Path $acls "$($case.Name).json"
-        if ((Test-Path -LiteralPath $manifestPath) -or (Test-Path -LiteralPath $allocationPath) -or
-            (Test-Path -LiteralPath $aclPath) -or
-            (Test-Path -LiteralPath $readVhd)) {
-            throw "Stale Windows read capture for $($case.Name); use a fresh OutDir"
-        }
+        $capture = $null
         try {
             $capture = Invoke-FixturePhase "$($case.Name)-windows-read" -PhaseTimeoutSeconds 600 {
-                $readDiag = Join-Path $out "windows-read-diag\$($case.Name)"
+                $readDiag = Join-Path $out "windows-read-diag\$($case.Name)\$attempt"
                 New-Item -ItemType Directory -Force -Path $readDiag | Out-Null
                 $state = Initialize-VhdFromImg -ImagePath $image -Diag $readDiag `
                     -ScratchVhd $readVhd -ExpectedImageSha256 $digest
@@ -280,15 +303,10 @@ foreach ($case in $cases) {
             # Bound and verify cleanup; a leaked mount is a failure, including
             # when enumeration or hashing failed. The helper never syncs back.
             Invoke-FixturePhase "$($case.Name)-read-cleanup" -PhaseTimeoutSeconds 180 {
-                if (Test-Path -LiteralPath $readVhd) {
-                    if (@(Get-DiskImage -ImagePath $readVhd -ErrorAction Stop | Where-Object Attached).Count) {
-                        Dismount-ScratchVhd -Vhd $readVhd -TimeoutSeconds 120
-                    }
-                    if (@(Get-DiskImage -ImagePath $readVhd -ErrorAction Stop | Where-Object Attached).Count) {
-                        throw "Windows read wrapper remains mounted: $readVhd"
-                    }
-                    Remove-Item -LiteralPath $readVhd -Force -ErrorAction Stop
+                if ($capture -and -not (Test-Path -LiteralPath $readVhd -PathType Leaf)) {
+                    throw "Windows read wrapper disappeared before detach: $readVhd"
                 }
+                Remove-DisposableVhd $readVhd
             }
         }
         if ((Get-Sha256 $image) -ne $digest) { throw "$($case.Name) changed during Windows read capture" }
@@ -325,7 +343,7 @@ if ($SlateWrites) {
     if ($slateRows.Count - 1 -ne $written.Count) {
         throw "Graded $($slateRows.Count - 1) Slate-written images, but the writer table has $($written.Count) rows"
     }
-    [System.IO.File]::WriteAllText((Join-Path $out 'slate-writes-graded.tsv'), (($slateRows -join "`n") + "`n"),
+    [System.IO.File]::WriteAllText($table, (($slateRows -join "`n") + "`n"),
         (New-Object System.Text.UTF8Encoding($false)))
     # A rejected copy is the writer's defect, not a failure of this run.
     $summary = @('### Windows grades of Slate-written copies', '',
@@ -336,7 +354,6 @@ if ($SlateWrites) {
     $summary | ForEach-Object { Write-Host $_ }
     if ($env:GITHUB_STEP_SUMMARY) { Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $summary }
 } else {
-    [System.IO.File]::WriteAllText((Join-Path $out 'cases.tsv'), (($rows -join "`n") + "`n"),
+    [System.IO.File]::WriteAllText($table, (($rows -join "`n") + "`n"),
         (New-Object System.Text.UTF8Encoding($false)))
 }
-Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue

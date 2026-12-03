@@ -83,38 +83,6 @@ function Invoke-FixturePhase {
     $output
 }
 
-# Detach a scratch VHD with diskpart, run as its own process with its own
-# deadline, its output kept in a file and its duration logged. The detach
-# outlasted a 30 s cleanup deadline on a different fixture in each of runs
-# 38874733868, 38897625186, 38904454140 (Dismount-DiskImage) and 38906122818
-# (diskpart run inline), so a stall now reports what diskpart printed and
-# how long it had run.
-function Dismount-ScratchVhd {
-    param([Parameter(Mandatory=$true)] [string]$Vhd, [int]$TimeoutSeconds = 120)
-    $tempRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
-    $stem = Join-Path $tempRoot ("detach-" + [guid]::NewGuid())
-    Set-Content -LiteralPath "$stem.txt" -Encoding ascii -Value @(
-        "select vdisk file=`"$Vhd`"", 'detach vdisk')
-    try {
-        $watch = [System.Diagnostics.Stopwatch]::StartNew()
-        $p = Start-Process -FilePath "$env:SystemRoot\System32\diskpart.exe" `
-            -ArgumentList '/s', "`"$stem.txt`"" -NoNewWindow -PassThru `
-            -RedirectStandardOutput "$stem.out" -RedirectStandardError "$stem.err"
-        if (-not $p.WaitForExit($TimeoutSeconds * 1000)) {
-            $p.Kill()
-            $p.WaitForExit()
-            throw ("diskpart detach vdisk did not exit within $TimeoutSeconds s: " +
-                (Get-Content -Raw -LiteralPath "$stem.out" -ErrorAction SilentlyContinue))
-        }
-        $p.WaitForExit()
-        $out = Get-Content -Raw -LiteralPath "$stem.out" -ErrorAction SilentlyContinue
-        Write-Host ("diskpart detach exited {0} after {1} ms" -f $p.ExitCode, [int]$watch.Elapsed.TotalMilliseconds)
-        if ($p.ExitCode -ne 0) { throw "diskpart detach vdisk exited $($p.ExitCode): $out" }
-    } finally {
-        Remove-Item -LiteralPath "$stem.txt", "$stem.out", "$stem.err" -Force -ErrorAction SilentlyContinue
-    }
-}
-
 # Initialize-VhdFromImg gives its partition the whole scratch VHD, which is
 # larger than the image, and Sync-VhdToImg keeps only the image's length of
 # that partition. Format-Volume formats the whole partition, so a fixture

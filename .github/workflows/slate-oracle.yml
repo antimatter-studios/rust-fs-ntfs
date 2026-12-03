@@ -114,9 +114,11 @@ jobs:
       - name: Windows namespace and stream manifest contracts (floor 14)
         shell: pwsh
         run: ./tests/scripts/slate-windows-manifest.ps1
-      - name: Verify disposable VHD hash and cleanup
+      - name: Verify disposable VHD setup, cleanup and verdicts
         shell: pwsh
-        run: ./tests/scripts/slate-disposable-vhd.ps1
+        run: |
+          ./tests/scripts/slate-disposable-vhd.ps1
+          ./tests/scripts/slate-grade-attempt.ps1
       - uses: actions/download-artifact@v4
         with:
           name: slate-writer-cases-${{ github.sha }}
