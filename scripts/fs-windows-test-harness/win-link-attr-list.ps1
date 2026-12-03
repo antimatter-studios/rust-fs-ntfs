@@ -243,6 +243,7 @@ $Vhd = Get-VhdPathFor -ImagePath $ImagePath
 $report = "$Diag\attr-list.txt"
 $lines = @()
 
+$opFailed = $false
 try {
     $state = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag
     $letter = Mount-VhdAndGetLetter -Vhd $state.Vhd
@@ -313,9 +314,10 @@ try {
         $number, $linkCount, @('resident', 'nonresident')[[int]($list.NonResident -ne 0)], ($moved -join ','))
     exit 0
 } catch {
+    $opFailed = $true
     if ($lines.Count -gt 0) { $lines -join "`r`n" | Out-File $report -Encoding UTF8 }
     [Console]::Error.WriteLine("win-link-attr-list: $($_.Exception.Message)")
     exit 1
 } finally {
-    Dismount-VhdAndCleanup -Vhd $Vhd -ImagePath $ImagePath -KeepImage $KeepImageBool
+    Dismount-VhdAndCleanup -OperationFailed $opFailed -Vhd $Vhd -ImagePath $ImagePath -KeepImage $KeepImageBool
 }

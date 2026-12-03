@@ -42,6 +42,7 @@ if ($KeepImage -and $KeepImage.Trim() -ne '') {
 New-Item -ItemType Directory -Path $Diag -Force | Out-Null
 $Vhd = Get-VhdPathFor -ImagePath $ImagePath
 
+$opFailed = $false
 try {
     $state = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag
     $letter = Mount-VhdAndGetLetter -Vhd $state.Vhd
@@ -66,8 +67,9 @@ try {
     Write-Host "win-quota-new-owner: /known.bin and /stranger.bin written, /stranger.bin owned by $NewOwner and charged to it"
     exit 0
 } catch {
+    $opFailed = $true
     [Console]::Error.WriteLine("win-quota-new-owner: $($_.Exception.Message)")
     exit 1
 } finally {
-    Dismount-VhdAndCleanup -Vhd $Vhd -ImagePath $ImagePath -KeepImage $KeepImageBool
+    Dismount-VhdAndCleanup -OperationFailed $opFailed -Vhd $Vhd -ImagePath $ImagePath -KeepImage $KeepImageBool
 }

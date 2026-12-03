@@ -41,6 +41,7 @@ New-Item -ItemType Directory -Path $Diag -Force | Out-Null
 
 $Vhd = Get-VhdPathFor -ImagePath $ImagePath
 
+$opFailed = $false
 try {
     $state = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag
     $letter = Mount-VhdAndGetLetter -Vhd $state.Vhd
@@ -53,14 +54,17 @@ try {
            else { $null }
     if ($null -eq $got) {
         [Console]::Error.WriteLine("win-dirty-query: fsutil answered neither: $answer")
-        exit 1
+        $opFailed = $true; exit 1
     }
     if ($got -ne $Expect) {
         [Console]::Error.WriteLine("win-dirty-query: Windows says the volume is $got, expected $Expect ($answer)")
-        exit 1
+        $opFailed = $true; exit 1
     }
     Write-Host "win-dirty-query: Windows says $got, as expected"
     exit 0
+} catch {
+    $opFailed = $true
+    throw
 } finally {
-    Dismount-VhdAndCleanup -Vhd $Vhd -ImagePath $ImagePath -KeepImage $KeepImageBool
+    Dismount-VhdAndCleanup -OperationFailed $opFailed -Vhd $Vhd -ImagePath $ImagePath -KeepImage $KeepImageBool
 }

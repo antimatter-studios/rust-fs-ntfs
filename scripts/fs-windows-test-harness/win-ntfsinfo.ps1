@@ -75,6 +75,7 @@ $fields = [ordered]@{
 
 $Vhd = Get-VhdPathFor -ImagePath $ImagePath
 
+$opFailed = $false
 try {
     $state = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag
     $letter = Mount-VhdAndGetLetter -Vhd $state.Vhd
@@ -119,6 +120,9 @@ try {
     if ($wrong.Count -gt 0) { Fail ($wrong -join '; ') }
     Write-Host "win-ntfsinfo: Windows reads the volume the plan described"
     exit 0
+} catch {
+    $opFailed = $true
+    throw
 } finally {
-    Dismount-VhdAndCleanup -Vhd $Vhd -ImagePath $ImagePath -KeepImage $KeepImageBool
+    Dismount-VhdAndCleanup -OperationFailed $opFailed -Vhd $Vhd -ImagePath $ImagePath -KeepImage $KeepImageBool
 }

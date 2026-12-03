@@ -34,6 +34,7 @@ New-Item -ItemType Directory -Path $Diag -Force | Out-Null
 Remove-Item -LiteralPath "$Diag\usn-journal-id.txt" -Force -ErrorAction SilentlyContinue
 $Vhd = Get-VhdPathFor -ImagePath $ImagePath
 
+$opFailed = $false
 try {
     $state = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag
     $letter = Mount-VhdAndGetLetter -Vhd $state.Vhd
@@ -42,7 +43,7 @@ try {
     $o = (& fsutil.exe usn createjournal m=8388608 a=1048576 $volume 2>&1 | Out-String).Trim()
     if ($LASTEXITCODE -ne 0) {
         [Console]::Error.WriteLine("win-usn-create: fsutil usn createjournal failed: $o")
-        exit 1
+        $opFailed = $true; exit 1
     }
     [System.IO.File]::WriteAllText("$volume\journaled.txt", 'written while Windows journaled')
     New-Item -ItemType Directory -Path "$volume\journaled-dir" -Force | Out-Null
@@ -51,11 +52,14 @@ try {
     $answer | Out-File "$Diag\usn-create.txt" -Encoding UTF8
     if ($LASTEXITCODE -ne 0 -or $answer -notmatch 'Usn Journal ID\s*:\s*(0x[0-9a-fA-F]+)') {
         [Console]::Error.WriteLine("win-usn-create: fsutil usn queryjournal reports no journal: $answer")
-        exit 1
+        $opFailed = $true; exit 1
     }
     $Matches[1] | Out-File "$Diag\usn-journal-id.txt" -Encoding ASCII
     Write-Host "win-usn-create: Windows journals this volume as $($Matches[1])"
     exit 0
+} catch {
+    $opFailed = $true
+    throw
 } finally {
-    Dismount-VhdAndCleanup -Vhd $Vhd -ImagePath $ImagePath -KeepImage $KeepImageBool
+    Dismount-VhdAndCleanup -OperationFailed $opFailed -Vhd $Vhd -ImagePath $ImagePath -KeepImage $KeepImageBool
 }

@@ -45,6 +45,7 @@ New-Item -ItemType Directory -Path $Diag -Force | Out-Null
 
 $Vhd = Get-VhdPathFor -ImagePath $ImagePath
 
+$opFailed = $false
 try {
     # Initialize-VhdFromImg leaves the wrapper dismounted, which is
     # the right starting state for the cycle loop below.
@@ -69,9 +70,13 @@ try {
         Out-File "$Diag\repeat-mount-result.txt" -Encoding UTF8
 
     exit 0
+} catch {
+    $opFailed = $true
+    throw
 } finally {
     # Pass through to the shared cleanup (handles dismount of any
     # leftover attached state from a mid-loop failure + file deletion
-    # if KeepImage=false).
-    Dismount-VhdAndCleanup -Vhd $Vhd -ImagePath $ImagePath -KeepImage $KeepImageBool
+    # if KeepImage=false). Every cycle has detached the disk by itself, so
+    # there is nothing attached to sync back.
+    Dismount-VhdAndCleanup -OperationFailed $opFailed -Vhd $Vhd -ImagePath $ImagePath -KeepImage $KeepImageBool -SyncBack $false
 }
