@@ -102,6 +102,7 @@ $state = $null
 $verdict = $null
 $Vhd = if ($ScratchVhd) { $ScratchVhd } else { Get-VhdPathFor -ImagePath $ImagePath }
 
+$opFailed = $false
 try {
     $state = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag -Disposable:(-not $KeepImageBool) `
         -ScratchVhd $ScratchVhd -ExpectedImageSha256 $ExpectedImageSha256
@@ -164,11 +165,11 @@ try {
     # masking the intentional "config error".
     if ($VerdictShape -eq 'Damaged' -and $modeList.Count -eq 0) {
         [Console]::Error.WriteLine("Damaged needs at least one mode in -Modes to find the damage; got -Modes '$Modes'")
-        exit 2
+        $opFailed = $true; exit 2
     }
     if ($VerdictShape -eq 'RepairRequired' -and $modeList -notcontains '/scan') {
         [Console]::Error.WriteLine("RepairRequired requires '/scan' in -Modes; got -Modes '$Modes'")
-        exit 2
+        $opFailed = $true; exit 2
     }
 
     $verdict = Invoke-ChkdskVerdict -Modes $modeList -VerdictShape $VerdictShape -InvokeMode $invokeMode
@@ -184,11 +185,14 @@ try {
             Format-List | Out-File "$Diag\mount-eventlog.txt"
     } catch { }
 
+} catch {
+    $opFailed = $true
+    throw
 } finally {
     if ($ScratchVhd -and $verdict -and -not (Test-Path -LiteralPath $Vhd -PathType Leaf)) {
         throw "Disposable chkdsk wrapper disappeared before detach: $Vhd"
     }
-    Dismount-VhdAndCleanup -Vhd $Vhd -ImagePath $ImagePath -KeepImage $KeepImageBool `
+    Dismount-VhdAndCleanup -OperationFailed $opFailed -Vhd $Vhd -ImagePath $ImagePath -KeepImage $KeepImageBool `
         -PreserveSource:([bool]$ScratchVhd)
 }
 

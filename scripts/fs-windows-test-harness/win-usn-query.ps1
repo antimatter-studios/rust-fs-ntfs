@@ -62,6 +62,7 @@ function Get-JournalAnswer([string]$Volume) {
 
 $Vhd = Get-VhdPathFor -ImagePath $ImagePath
 
+$opFailed = $false
 try {
     $state = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag -Disposable:(-not $KeepImageBool)
     $letter = Mount-VhdAndGetLetter -Vhd $state.Vhd
@@ -84,14 +85,17 @@ try {
         $said = "no journal, which was $before"
     } else {
         [Console]::Error.WriteLine("win-usn-query: fsutil's answer is not understood: $answer")
-        exit 1
+        $opFailed = $true; exit 1
     }
     if ($got -ne $Expect) {
         [Console]::Error.WriteLine("win-usn-query: Windows reports $said; expected $Expect")
-        exit 1
+        $opFailed = $true; exit 1
     }
     Write-Host "win-usn-query: Windows reports $said, as expected ($Expect)"
     exit 0
+} catch {
+    $opFailed = $true
+    throw
 } finally {
-    Dismount-VhdAndCleanup -Vhd $Vhd -ImagePath $ImagePath -KeepImage $KeepImageBool
+    Dismount-VhdAndCleanup -OperationFailed $opFailed -Vhd $Vhd -ImagePath $ImagePath -KeepImage $KeepImageBool
 }
