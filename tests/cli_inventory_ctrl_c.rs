@@ -17,6 +17,7 @@ const CTRL_C_EVENT: u32 = 0;
 extern "system" {
     fn AttachConsole(process_id: u32) -> i32;
     fn FreeConsole() -> i32;
+    fn GetConsoleCP() -> u32;
     fn GenerateConsoleCtrlEvent(ctrl_event: u32, process_group_id: u32) -> i32;
     fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
     fn CreateEventW(
@@ -115,8 +116,16 @@ impl ConsoleAttachment {
     fn attach(process_id: u32) -> Self {
         // SAFETY: this test binary has only this one test. The child's
         // private console keeps Cargo and its host outside the broadcast.
+        // FreeConsole also succeeds for a process that has no console.
+        let restore_parent = unsafe { GetConsoleCP() } != 0;
+        assert_ne!(
+            unsafe { FreeConsole() },
+            0,
+            "detach from the original console: {}",
+            std::io::Error::last_os_error()
+        );
         let mut guard = Self {
-            restore_parent: unsafe { FreeConsole() } != 0,
+            restore_parent,
             attached: false,
         };
         assert_ne!(
@@ -212,7 +221,12 @@ fn ctrl_c_to_inventory_child_prints_a_resumable_batch_line() {
     ready.wait();
     let mut console = ConsoleAttachment::attach(child.id());
     // SAFETY: both processes are attached only to the child's private console.
-    assert_ne!(unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) }, 0);
+    assert_ne!(
+        unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) },
+        0,
+        "broadcast Ctrl-C to the CLI console: {}",
+        std::io::Error::last_os_error()
+    );
     let output = child.output();
     console.restore();
     assert!(
