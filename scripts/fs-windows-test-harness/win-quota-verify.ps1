@@ -40,6 +40,7 @@ if ($KeepImage -and $KeepImage.Trim() -ne '') {
 New-Item -ItemType Directory -Path $Diag -Force | Out-Null
 $Vhd = Get-VhdPathFor -ImagePath $ImagePath
 
+$opFailed = $false
 try {
     $state = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag -Disposable:(-not $KeepImageBool)
     $letter = Mount-VhdAndGetLetter -Vhd $state.Vhd
@@ -73,13 +74,14 @@ try {
     if ($diffs.Count -gt 0) {
         [Console]::Error.WriteLine("win-quota-verify: an owner's usage is not what Windows counts:")
         foreach ($d in $diffs) { [Console]::Error.WriteLine("  $d") }
-        exit 1
+        $opFailed = $true; exit 1
     }
     Write-Host "win-quota-verify: every owner's usage is what Windows counts ($($owners.Count) owners)"
     exit 0
 } catch {
+    $opFailed = $true
     [Console]::Error.WriteLine("win-quota-verify: $($_.Exception.Message)")
     exit 1
 } finally {
-    Dismount-VhdAndCleanup -Vhd $Vhd -ImagePath $ImagePath -KeepImage $KeepImageBool
+    Dismount-VhdAndCleanup -OperationFailed $opFailed -Vhd $Vhd -ImagePath $ImagePath -KeepImage $KeepImageBool
 }

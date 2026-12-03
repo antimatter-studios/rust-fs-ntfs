@@ -393,9 +393,9 @@ jobs:
         run: pwsh -NoProfile -File tests/scripts/windows-format-geometry.ps1
 
       # The Windows harness's image sync, run through the real function with
-      # the storage cmdlets mocked: dismount, then offline, then copy, and a
-      # failed dismount stops the copy. Linux only: the test stands an
-      # ordinary file in for \\.\PhysicalDriveN, which is a device on Windows.
+      # the storage cmdlets mocked: detach, then copy. A detach that fails, or
+      # does not finish within its limit on two tries, stops the copy and fails
+      # the operation.
       - name: Sync-VhdToImg order test
         shell: pwsh
         run: pwsh -NoProfile -File tests/scripts/sync-vhd-order.ps1
