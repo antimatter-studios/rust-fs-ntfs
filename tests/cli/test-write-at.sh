@@ -43,7 +43,7 @@ positioned nonresident 4095 "$SANDBOX/payload"
 positioned nonresident 12289 "$SANDBOX/payload"
 positioned nonresident 16385 "$SANDBOX/payload"
 positioned empty 0 "$SANDBOX/payload"
-cp "$img" "$SANDBOX/before.img"
+copy_image "$img" "$SANDBOX/before.img"
 positioned nonresident 18446744073709551615 "$SANDBOX/nothing"
 check "empty input beyond EOF changes no image bytes" cmp -s "$img" "$SANDBOX/before.img"
 fs.ntfs "$img" --text write --at 1 /resident <"$SANDBOX/payload" >"$SANDBOX/text" 2>"$SANDBOX/err"
@@ -56,7 +56,7 @@ fs.ntfs "$img" ln -s /resident /link >/dev/null 2>&1
 check "refusal symlink was made" test $? -eq 0
 refused() {
     local code="$1" name="$2" at="$3" rc
-    cp "$img" "$SANDBOX/before.img"
+    copy_image "$img" "$SANDBOX/before.img"
     fs.ntfs "$img" write --at "$at" "$name" <"$SANDBOX/payload" >"$SANDBOX/out" 2>"$SANDBOX/err"
     rc=$?
     check "write --at $at $name exits $code (got $rc)" test "$rc" -eq "$code"
@@ -98,7 +98,7 @@ for flags in '\001\000' '\000\100' '\000\200'; do
 done
 
 # An actual stdin read error must happen before any image open or edit.
-cp "$img" "$SANDBOX/before.img"
+copy_image "$img" "$SANDBOX/before.img"
 fs.ntfs "$img" write --at 0 /resident <"$SANDBOX" >"$SANDBOX/out" 2>"$SANDBOX/err"
 check "an input read error fails" test $? -eq 1
 check "an input read error emits no stdout" test ! -s "$SANDBOX/out"

@@ -14,7 +14,7 @@ const BASIC_IMG: &str = "test-disks/ntfs-basic.img";
 
 fn working_copy(base: &str, tag: &str) -> String {
     let dst = common::temp_image_path(format!("write_content_{tag}"));
-    std::fs::copy(base, &dst).expect("copy fixture");
+    common::copy_sparse(base, &dst).expect("copy fixture");
     dst
 }
 

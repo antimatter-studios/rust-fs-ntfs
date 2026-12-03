@@ -11,20 +11,14 @@
 mod common;
 
 use std::fs::File;
-use std::process::Command;
 
 use fs_ntfs::block_io::PathIo;
 
 /// Unpack a `test-disks/` image to a scratch path.
 fn unpack(name: &str) -> String {
     let img = common::temp_image_path(format!("open_exclusive_{}", name.replace(['.', '-'], "_")));
-    let out = File::create(&img).expect("create");
-    let status = Command::new("gzip")
-        .args(["-dc", &format!("test-disks/{name}.img.gz")])
-        .stdout(out)
-        .status()
-        .expect("run gzip");
-    assert!(status.success(), "decompress test-disks/{name}.img.gz");
+    common::unpack_gzip_sparse(format!("test-disks/{name}.img.gz"), &img)
+        .unwrap_or_else(|error| panic!("decompress test-disks/{name}.img.gz: {error}"));
     img
 }
 

@@ -52,9 +52,7 @@ mod common;
 use fs_ntfs::attr_io::AttrType;
 use fs_ntfs::block_io::PathIo;
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 /// Written by Windows with quota tracking on.
 const TRACKED: &str = "windows-interrupted-quota.recovered";
@@ -72,13 +70,8 @@ const EXTEND_RECORD: u64 = 11;
 
 fn unpack(name: &str, tag: &str) -> String {
     let path = common::temp_image_path(format!("quota_charge_{tag}"));
-    let out = File::create(&path).expect("create image copy");
-    let status = Command::new("gzip")
-        .args(["-dc", &format!("test-disks/{name}.img.gz")])
-        .stdout(Stdio::from(out))
-        .status()
-        .expect("run gzip");
-    assert!(status.success(), "decompress test-disks/{name}.img.gz");
+    common::unpack_gzip_sparse(format!("test-disks/{name}.img.gz"), &path)
+        .unwrap_or_else(|error| panic!("decompress test-disks/{name}.img.gz: {error}"));
     path
 }
 

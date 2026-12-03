@@ -13,6 +13,10 @@
 
 mod common;
 
+#[path = "common/counted_saves.rs"]
+mod counted_saves;
+
+use counted_saves::UnsyncedIo;
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::mkfs::format_filesystem;
@@ -34,19 +38,23 @@ const LINKS: usize = 14;
 /// `/f`, with `streams` named streams of 120 bytes each.
 fn volume_with_a_file(tag: &str, streams: usize) -> (String, u64) {
     let img = common::temp_image_path(format!("alrename_{tag}"));
-    let f = File::create(&img).expect("create image");
-    f.set_len(VOL_SIZE).expect("set_len");
-    drop(f);
-    let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
-    format_filesystem(&mut io, VOL_SIZE, CLUSTER, RECORD_SIZE, None, Some(1))
-        .expect("format_filesystem");
+    static FORMATTED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    counted_saves::copy_image_seed(&FORMATTED, &img, |seed| {
+        let f = File::create(seed).expect("create image");
+        f.set_len(VOL_SIZE).expect("set_len");
+        drop(f);
+        let mut io = UnsyncedIo::open_scratch(Path::new(seed)).expect("open_rw");
+        format_filesystem(&mut io, VOL_SIZE, CLUSTER, RECORD_SIZE, None, Some(1))
+            .expect("format_filesystem");
+    })
+    .expect("copy formatted seed");
+    let mut io = UnsyncedIo::open_scratch(Path::new(&img)).expect("open_rw");
     let rec = write::create_file_io(&mut io, "/", "f").expect("create /f");
     write::write_file_contents_io(&mut io, "/f", b"contents").expect("write /f");
     for i in 0..streams {
         write::write_named_stream_io(&mut io, "/f", &format!("s{i}"), &[b'a' + i as u8; 120])
             .unwrap_or_else(|e| panic!("write /f:s{i}: {e}"));
     }
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
     (img, rec)
 }
 
@@ -63,12 +71,11 @@ fn link_name(i: usize) -> String {
 
 /// Link `/f` as `/link0000` .. up to `count`.
 fn add_links(img: &str, count: usize) {
-    let mut io = PathIo::open_rw(Path::new(img)).expect("open_rw");
+    let mut io = UnsyncedIo::open_scratch(Path::new(img)).expect("open_rw");
     for i in 0..count {
         let name = link_name(i);
         write::link_io(&mut io, "/f", "/", &name).unwrap_or_else(|e| panic!("link /{name}: {e}"));
     }
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
 }
 
 /// Every attribute of the file at `rec` is named by a list entry where it
@@ -149,7 +156,7 @@ fn ntfs_names(img: &str, rec: u64) -> Vec<String> {
 }
 
 fn clean(img: &str) {
-    let mut io = PathIo::open_rw(Path::new(img)).expect("open_rw");
+    let mut io = UnsyncedIo::open_scratch(Path::new(img)).expect("open_rw");
     let report = fsck::check_io(&mut io).expect("check the volume");
     assert!(
         report.findings.is_empty(),
@@ -168,13 +175,12 @@ fn renamed(i: usize, long: bool) -> String {
 
 /// Rename every link of `/f` from `from(i)` to `to(i)`.
 fn rename_links(img: &str, from: impl Fn(usize) -> String, to: impl Fn(usize) -> String) {
-    let mut io = PathIo::open_rw(Path::new(img)).expect("open_rw");
+    let mut io = UnsyncedIo::open_scratch(Path::new(img)).expect("open_rw");
     for i in 0..LINKS {
         let (old, new) = (from(i), to(i));
         write::rename_io(&mut io, &format!("/{old}"), &new)
             .unwrap_or_else(|e| panic!("rename /{old} to {new}: {e}"));
     }
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
 }
 
 fn expected(name: impl Fn(usize) -> String) -> Vec<String> {
@@ -274,7 +280,7 @@ fn file_name_value(record: &[u8], name: &str) -> Option<usize> {
 /// nor create makes a WIN32 + DOS pair, so the pair Windows makes is
 /// written over the two names a link made.
 fn set_namespace(img: &str, rec: u64, name: &str, namespace: u8) {
-    let mut io = PathIo::open_rw(Path::new(img)).expect("open_rw");
+    let mut io = UnsyncedIo::open_scratch(Path::new(img)).expect("open_rw");
     let list = read::read_attribute_value(&mut io, rec, AttrType::AttributeList, None)
         .expect("/f has an $ATTRIBUTE_LIST");
     let mut numbers: Vec<u64> = read::parse_attribute_list(&list)
@@ -329,7 +335,7 @@ fn set_namespace(img: &str, rec: u64, name: &str, namespace: u8) {
         }
         assert!(found, "the root has no index entry for {name}");
     }
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    <UnsyncedIo as BlockIo>::sync(&mut io).expect("sync");
 }
 
 /// The namespace of the root's index entry for `name`, as the `ntfs` crate
@@ -380,10 +386,9 @@ fn a_renamed_win32_name_in_an_extension_keeps_its_namespace() {
 
     let new = "long-name-00000";
     {
-        let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
+        let mut io = UnsyncedIo::open_scratch(Path::new(&img)).expect("open_rw");
         write::rename_io(&mut io, &format!("/{WIN32_NAME}"), new)
             .unwrap_or_else(|e| panic!("rename /{WIN32_NAME} to {new}: {e}"));
-        <PathIo as BlockIo>::sync(&mut io).expect("sync");
     }
     assert_eq!(
         index_namespace(&img, new),
@@ -402,9 +407,8 @@ fn a_renamed_win32_name_in_an_extension_keeps_its_namespace() {
 
 /// Link `/f` under each of `names`.
 fn add_links_named(img: &str, names: &[&str]) {
-    let mut io = PathIo::open_rw(Path::new(img)).expect("open_rw");
+    let mut io = UnsyncedIo::open_scratch(Path::new(img)).expect("open_rw");
     for name in names {
         write::link_io(&mut io, "/f", "/", name).unwrap_or_else(|e| panic!("link /{name}: {e}"));
     }
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
 }

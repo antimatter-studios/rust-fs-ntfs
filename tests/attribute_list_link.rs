@@ -14,8 +14,12 @@
 
 mod common;
 
+#[path = "common/counted_saves.rs"]
+mod counted_saves;
+
+use counted_saves::UnsyncedIo;
 use fs_ntfs::attr_io::{self, AttrType};
-use fs_ntfs::block_io::{BlockIo, PathIo};
+use fs_ntfs::block_io::PathIo;
 use fs_ntfs::mkfs::format_filesystem;
 use fs_ntfs::{fsck, mft_io, read, write};
 use ntfs::structured_values::NtfsFileName;
@@ -34,19 +38,23 @@ const LINKS: usize = 14;
 /// `/f`, with `streams` named streams of 120 bytes each.
 fn volume_with_a_file(tag: &str, streams: usize) -> (String, u64) {
     let img = common::temp_image_path(format!("allink_{tag}"));
-    let f = File::create(&img).expect("create image");
-    f.set_len(VOL_SIZE).expect("set_len");
-    drop(f);
-    let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
-    format_filesystem(&mut io, VOL_SIZE, CLUSTER, RECORD_SIZE, None, Some(1))
-        .expect("format_filesystem");
+    static FORMATTED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    counted_saves::copy_image_seed(&FORMATTED, &img, |seed| {
+        let f = File::create(seed).expect("create image");
+        f.set_len(VOL_SIZE).expect("set_len");
+        drop(f);
+        let mut io = UnsyncedIo::open_scratch(Path::new(seed)).expect("open_rw");
+        format_filesystem(&mut io, VOL_SIZE, CLUSTER, RECORD_SIZE, None, Some(1))
+            .expect("format_filesystem");
+    })
+    .expect("copy formatted seed");
+    let mut io = UnsyncedIo::open_scratch(Path::new(&img)).expect("open_rw");
     let rec = write::create_file_io(&mut io, "/", "f").expect("create /f");
     write::write_file_contents_io(&mut io, "/f", b"contents").expect("write /f");
     for i in 0..streams {
         write::write_named_stream_io(&mut io, "/f", &format!("s{i}"), &[b'a' + i as u8; 120])
             .unwrap_or_else(|e| panic!("write /f:s{i}: {e}"));
     }
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
     (img, rec)
 }
 
@@ -63,12 +71,11 @@ fn link_name(i: usize) -> String {
 
 /// Link `/f` as `/link0000` .. up to `count`.
 fn add_links(img: &str, count: usize) {
-    let mut io = PathIo::open_rw(Path::new(img)).expect("open_rw");
+    let mut io = UnsyncedIo::open_scratch(Path::new(img)).expect("open_rw");
     for i in 0..count {
         let name = link_name(i);
         write::link_io(&mut io, "/f", "/", &name).unwrap_or_else(|e| panic!("link /{name}: {e}"));
     }
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
 }
 
 /// Every attribute of the file at `rec` is named by a list entry where it
@@ -156,7 +163,7 @@ fn expected_names(count: usize) -> Vec<String> {
 }
 
 fn clean(img: &str) {
-    let mut io = PathIo::open_rw(Path::new(img)).expect("open_rw");
+    let mut io = UnsyncedIo::open_scratch(Path::new(img)).expect("open_rw");
     let report = fsck::check_io(&mut io).expect("check the volume");
     assert!(
         report.findings.is_empty(),

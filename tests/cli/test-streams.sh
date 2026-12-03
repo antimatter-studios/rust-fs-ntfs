@@ -9,7 +9,7 @@ fs.ntfs "$img" write /plain <"$SANDBOX/source" >/dev/null 2>&1
 check "write made an ordinary file" test $? -eq 0
 fs.ntfs "$img" mkdir /dir >/dev/null 2>&1
 check "mkdir made a directory" test $? -eq 0
-cp "$img" "$SANDBOX/before.img"
+copy_image "$img" "$SANDBOX/before.img"
 
 for item in /plain /dir /; do
     fs.ntfs "$img" streams "$item" >"$SANDBOX/out" 2>"$SANDBOX/err"
@@ -40,7 +40,7 @@ check "missing path argument produces no stdout" test ! -s "$SANDBOX/out"
 # --offset is the device offset, including when supplied after the verb.
 dd if=/dev/zero of="$SANDBOX/disk.img" bs=4096 count=1 2>/dev/null
 cat "$img" >>"$SANDBOX/disk.img"
-cp "$SANDBOX/disk.img" "$SANDBOX/disk-before.img"
+copy_image "$SANDBOX/disk.img" "$SANDBOX/disk-before.img"
 fs.ntfs "$SANDBOX/disk.img" streams --offset 4096 /plain >"$SANDBOX/out" 2>"$SANDBOX/err"
 check "streams honors the filesystem offset" test $? -eq 0
 jq_check "offset enumeration excludes unnamed data" '. == []' "$SANDBOX/out"
@@ -63,7 +63,7 @@ for name in named large empty; do
 done
 fs.ntfs "$img" ln -s /plain /link >/dev/null 2>&1
 check "the refusal link was made" test $? -eq 0
-cp "$img" "$SANDBOX/named-before.img"
+copy_image "$img" "$SANDBOX/named-before.img"
 for name in named large empty; do
     fs.ntfs "$img" read --stream "$name" /plain >"$SANDBOX/read" 2>"$SANDBOX/err"
     check "read --stream $name exits 0" test $? -eq 0
@@ -101,7 +101,7 @@ check "link refusal emits no bytes" test ! -s "$SANDBOX/out"
 jq_check "link refusal keeps the existing read policy" '.error|contains("is a link to")' "$SANDBOX/err"
 dd if=/dev/zero of="$SANDBOX/named-disk.img" bs=4096 count=1 2>/dev/null
 cat "$img" >>"$SANDBOX/named-disk.img"
-cp "$SANDBOX/named-disk.img" "$SANDBOX/named-disk-before.img"
+copy_image "$SANDBOX/named-disk.img" "$SANDBOX/named-disk-before.img"
 fs.ntfs "$SANDBOX/named-disk.img" read --offset 4096 --stream large /plain >"$SANDBOX/read" 2>"$SANDBOX/err"
 check "named read honors the device offset" test $? -eq 0
 check "offset read returns the selected stream" cmp -s "$SANDBOX/large" "$SANDBOX/read"

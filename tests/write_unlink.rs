@@ -12,7 +12,7 @@ const LARGE_IMG: &str = "test-disks/ntfs-large-file.img";
 
 fn working_copy(base: &str, tag: &str) -> String {
     let dst = common::temp_image_path(format!("unlink_{tag}"));
-    std::fs::copy(base, &dst).expect("copy");
+    common::copy_sparse(base, &dst).expect("copy");
     dst
 }
 

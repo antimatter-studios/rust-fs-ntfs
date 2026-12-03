@@ -19,7 +19,7 @@ printf ff | fs.ntfs "$img" write /a/f >/dev/null 2>&1
 check "write /a/f exits 0" test $? -eq 0
 printf z | fs.ntfs "$img" write /z >/dev/null 2>&1
 check "write /z exits 0" test $? -eq 0
-cp "$img" "$SANDBOX/before.img"
+copy_image "$img" "$SANDBOX/before.img"
 
 order='["/a","/a/b","/a/b/c","/a/b/c/deep","/a/f","/z"]'
 fs.ntfs "$img" ls --recursive / >"$SANDBOX/tree.json" 2>"$SANDBOX/tree.err"

@@ -218,14 +218,68 @@ fn copy_zero_sparse(
     while remaining != 0 {
         let count = remaining.min(buffer.len() as u64) as usize;
         source.read_exact(&mut buffer[..count])?;
-        for block in buffer[..count].chunks(4096) {
-            if block.iter().all(|&byte| byte == 0) {
-                destination.seek(SeekFrom::Current(block.len() as i64))?;
-            } else {
-                destination.write_all(block)?;
-            }
-        }
+        write_sparse_blocks(destination, &buffer[..count])?;
         remaining -= count as u64;
+    }
+    Ok(())
+}
+
+fn write_sparse_blocks(destination: &mut File, bytes: &[u8]) -> io::Result<()> {
+    for block in bytes.chunks(4096) {
+        if block.iter().all(|&byte| byte == 0) {
+            destination.seek(SeekFrom::Current(block.len() as i64))?;
+        } else {
+            destination.write_all(block)?;
+        }
+    }
+    Ok(())
+}
+
+/// Decode gzip to a fresh sparse image, including a hole for any zero-filled tail.
+pub fn unpack_gzip_sparse(
+    source: impl AsRef<Path>,
+    destination: impl AsRef<Path>,
+) -> io::Result<()> {
+    use std::process::{Command, Stdio};
+
+    let source = source.as_ref();
+    let mut image = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)?;
+    #[cfg(windows)]
+    mark_sparse(&image)?;
+    let mut gzip = Command::new("gzip")
+        .arg("-dc")
+        .arg("--")
+        .arg(source)
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let result = (|| {
+        let mut stdout = gzip.stdout.take().expect("piped gzip stdout");
+        let mut buffer = Vec::with_capacity(IMAGE_CHUNK_SIZE);
+        loop {
+            let count = (&mut stdout)
+                .take(IMAGE_CHUNK_SIZE as u64)
+                .read_to_end(&mut buffer)?;
+            write_sparse_blocks(&mut image, &buffer)?;
+            if count < IMAGE_CHUNK_SIZE {
+                let length = image.stream_position()?;
+                return image.set_len(length);
+            }
+            buffer.clear();
+        }
+    })();
+    if result.is_err() {
+        let _ = gzip.kill();
+    }
+    let status = gzip.wait()?;
+    result?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "gzip {}: {status}",
+            source.display()
+        )));
     }
     Ok(())
 }

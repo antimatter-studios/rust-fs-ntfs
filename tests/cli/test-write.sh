@@ -70,7 +70,7 @@ fs.ntfs "$img" set label "Backup Volume" >"$SANDBOX/label.json" 2>"$SANDBOX/labe
 status=$?
 check "set label 'Backup Volume' exits 0 ($(cat "$SANDBOX/label.err"))" test "$status" -eq 0
 check "get label --text is 'Backup Volume'" test "$(fs.ntfs "$img" get label --text)" = "Backup Volume"
-cp "$img" "$SANDBOX/label-before.img"
+copy_image "$img" "$SANDBOX/label-before.img"
 fs.ntfs "$img" set label "$(printf 'x%.0s' $(seq 33))" >/dev/null 2>"$SANDBOX/long.err"
 check "a 33-unit label exits 2" test $? -eq 2
 jq_check "a 33-unit label names the limit" '.code == 2 and (.error | test("limit is 32"))' "$SANDBOX/long.err"
@@ -81,7 +81,7 @@ fs.ntfs "$img" set label "Backup Volume" >/dev/null 2>&1
 
 # Refusals: a structured error, nothing on stdout, image unchanged; status 4
 # where the volume's state refuses a namespace verb (EXIT_REFUSED), 1 for write.
-cp "$img" "$SANDBOX/before.img"
+copy_image "$img" "$SANDBOX/before.img"
 fs.ntfs "$img" mkdir /d >"$SANDBOX/x.out" 2>"$SANDBOX/x.err"
 check "mkdir of an existing path exits 4" test $? -eq 4
 check "mkdir of an existing path prints nothing on stdout" test ! -s "$SANDBOX/x.out"
@@ -103,9 +103,9 @@ fs.ntfs "$img" ls /toobig >/dev/null 2>&1
 check "the refused new file is not left on the volume" test $? -eq 1
 
 # A dirty volume is not written to.
-cp "$img" "$SANDBOX/dirty.img"
+copy_image "$img" "$SANDBOX/dirty.img"
 fs.ntfs "$SANDBOX/dirty.img" set dirty true >/dev/null 2>&1
-cp "$SANDBOX/dirty.img" "$SANDBOX/dirty-before.img"
+copy_image "$SANDBOX/dirty.img" "$SANDBOX/dirty-before.img"
 echo x | fs.ntfs "$SANDBOX/dirty.img" write /new >/dev/null 2>"$SANDBOX/d.err"
 jq_check "a write to a dirty volume is refused, saying why" '.code == 1 and (.error | test("dirty"))' "$SANDBOX/d.err"
 check "the refused write changed nothing" cmp -s "$SANDBOX/dirty.img" "$SANDBOX/dirty-before.img"
@@ -125,10 +125,13 @@ check "the volume is not dirty after the writes" test "$(fs.ntfs "$img" get dirt
 # and fsck.ntfs finds nothing left to do.
 sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi | cut -d' ' -f1; }
 mid="$SANDBOX/interrupted.img"
-gzip -dc "$REPO/test-disks/windows-interrupted-1.img.gz" >"$mid"
-check "the fixture volume Windows left mid-write unpacked" test -s "$mid"
+interrupted="$SANDBOX/interrupted.before"
+unpack_interrupted() {
+    unpack_image "$REPO/test-disks/windows-interrupted-1.img.gz" "$interrupted" &&
+        copy_image "$interrupted" "$mid" && test -s "$mid"
+}
+check "the fixture volume Windows left mid-write unpacked" unpack_interrupted
 random "$SANDBOX/after" 5000
-cp "$mid" "$SANDBOX/interrupted.before"
 # The status is taken before the message is built: a command substitution
 # in check's arguments resets $? before `test $?` reads it.
 fs.ntfs "$mid" write /after-replay <"$SANDBOX/after" >/dev/null 2>"$SANDBOX/mid.err"
@@ -164,12 +167,12 @@ check "every file Windows recovered reads back at Windows' size and SHA-256 (dif
 # The same volume with a page of the work torn: the log cannot be replayed
 # in full, so the write is refused and not a byte of the image changes.
 torn="$SANDBOX/torn.img"
-gzip -dc "$REPO/test-disks/windows-interrupted-1.img.gz" >"$torn"
+copy_image "$interrupted" "$torn" || { fail "copy the interrupted image for the torn-page test"; finish; }
 # $LogFile is one run at LCN 10318; its record page at 0x80000 is needed,
 # and byte 510 is the first sector's update sequence copy.
 at=$((10318 * 4096 + 0x80000 + 510))
 poke "$torn" "$at" "\\x$(printf '%02x' $(($(u8 "$torn" "$at") ^ 255)))"
-cp "$torn" "$SANDBOX/torn.before"
+copy_image "$torn" "$SANDBOX/torn.before"
 fs.ntfs "$torn" write /after-replay <"$SANDBOX/after" >/dev/null 2>"$SANDBOX/torn.err"
 status=$?
 check "write over a log it cannot replay in full exits 1 (exit $status)" test "$status" -eq 1
@@ -205,7 +208,7 @@ made() {
 }
 # there PATH: mkdir -p PATH succeeds with nothing to make, and writes nothing.
 there() {
-    cp "$pimg" "$SANDBOX/p-before.img"
+    copy_image "$pimg" "$SANDBOX/p-before.img"
     fs.ntfs "$pimg" mkdir -p "$1" >"$SANDBOX/p.json" 2>"$SANDBOX/p.err"
     local rc=$?
     check "mkdir -p $1, already there, exits 0 (got $rc: $(cat "$SANDBOX/p.err"))" test "$rc" -eq 0
@@ -216,7 +219,7 @@ there() {
 # stdout, a structured error matching PATTERN, and the image byte-identical,
 # so no part of the chain is left behind.
 refused() {
-    cp "$pimg" "$SANDBOX/p-before.img"
+    copy_image "$pimg" "$SANDBOX/p-before.img"
     fs.ntfs "$pimg" mkdir -p "$3" >"$SANDBOX/p.out" 2>"$SANDBOX/p.err"
     local rc=$?
     check "mkdir -p $3 exits $1 (got $rc: $(cat "$SANDBOX/p.err"))" test "$rc" -eq "$1"
