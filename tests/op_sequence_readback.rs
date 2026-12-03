@@ -155,14 +155,26 @@ fn sequence(seed: u64) {
     let file = File::create(&image).expect("create image");
     file.set_len(SIZE).expect("image length");
     drop(file);
-    let mut io = PathIo::open_rw(Path::new(&image)).expect("open writer");
+    // WRITER SYNCS ARE COUNTED, NOT CARRIED OUT. The driver syncs after every
+    // change and the loop syncs after every step: 597 fsyncs were 21.1 s of
+    // seed 0's 22.3 s, and on a runner whose disk takes 118 ms to sync that
+    // is more than the 90 seconds this sequence is given. Each step is read
+    // back through a fresh descriptor on the same host file, which sees the
+    // same bytes either way; nothing here is about what survives a crash.
+    // The driver's requests are still counted and checked below, and the volume
+    // is synced for real once, before ntfs-3g reads it. Windows chkdsk does not
+    // read these images: its retained samples come from `harness`, which syncs.
+    let mut io = common::UnsyncedIo::open_rw(Path::new(&image)).expect("open writer");
+    let mut asked = 0u64;
     mkfs::format_filesystem(&mut io, SIZE, 4096, 1024, Some("OPSEQ"), Some(seed)).expect("format");
     let mut model = BTreeMap::new();
     let mut initialized = BTreeMap::new();
     for name in ["a", "b", "c"] {
         writeln!(trace, "create\t/\t{name}").unwrap();
         trace.flush().unwrap();
+        let before = io.requested();
         write::create_file_io(&mut io, "/", name).expect("create");
+        assert!(io.requested() > before, "create /{name} asked for no sync");
         let path = format!("/{name}");
         model.insert(path.clone(), Vec::new());
         initialized.insert(path, 0);
@@ -172,12 +184,17 @@ fn sequence(seed: u64) {
     for step in 0..STEPS {
         let path = format!("/{}", ["a", "b", "c"][(rng.next() % 3) as usize]);
         let expected = model.get_mut(&path).unwrap();
+        let before = io.requested();
         if step % 3 == 2 {
             let length = (rng.next() % 12289) as usize;
             let previous_length = expected.len();
             writeln!(trace, "truncate\t{path}\t{length}").unwrap();
             trace.flush().unwrap();
             write::truncate_io(&mut io, &path, length as u64).expect("truncate must execute");
+            assert!(
+                io.requested() > before,
+                "seed {seed}, operation {step}: a truncate asked for no sync"
+            );
             expected.resize(length, 0);
             if length < previous_length {
                 let initialized_len = initialized.get_mut(&path).unwrap();
@@ -194,6 +211,10 @@ fn sequence(seed: u64) {
             match write::write_at_io(&mut io, &path, offset as u64, &data) {
                 Ok(written) => {
                     assert_eq!(written, length as u64);
+                    assert!(
+                        io.requested() > before,
+                        "seed {seed}, operation {step}: a write asked for no sync"
+                    );
                     expected.resize(expected.len().max(offset + length), 0);
                     expected[offset..offset + length].copy_from_slice(&data);
                     let initialized_len = initialized.get_mut(&path).unwrap();
@@ -213,10 +234,12 @@ fn sequence(seed: u64) {
                 Err(error) => panic!("write_at must succeed or hit the known W2.1 limit: {error}"),
             }
         }
+        // Counted before the loop's own sync, which the driver did not ask for.
+        asked += io.requested();
         io.sync().expect("sync");
         drop(io);
         verify(&image, &model, &initialized);
-        io = PathIo::open_rw(Path::new(&image)).expect("reopen writer");
+        io = common::UnsyncedIo::open_rw(Path::new(&image)).expect("reopen writer");
         assert!(
             started.elapsed() < Duration::from_secs(90),
             "seed {seed}, operation {step}: 90-second sequence deadline exceeded"
@@ -226,7 +249,13 @@ fn sequence(seed: u64) {
     trace.flush().unwrap();
     let refusal = write::create_file_io(&mut io, "/", "a").expect_err("duplicate must refuse");
     io.sync().expect("sync refusal");
-    drop(io);
+    let changes = (STEPS - capacity_refusals) as u64;
+    assert!(
+        asked >= changes,
+        "the driver asked for {asked} syncs over {changes} successful steps"
+    );
+    // The one real sync, before anything outside this process reads the image.
+    io.finish(0);
     verify(&image, &model, &initialized);
     fs::write(
         artifacts.join("refusals.tsv"),

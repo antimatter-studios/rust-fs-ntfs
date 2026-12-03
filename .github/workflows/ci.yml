@@ -2366,6 +2366,41 @@ jobs:
             -Value "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
             -PropertyType String -Force | Out-Null
           Restart-Service sshd
+          # A CHECKED WAIT, before the build, so a runner that cannot be reached
+          # fails here in seconds and says why. The key login is made as the
+          # account that is running this job: $env:USERNAME is `runneradmin` on
+          # a GitHub-hosted runner and `fswth` in the homelab pool's guest, whose
+          # sshd_config says `AllowUsers fswth` (fs-windows-test-harness
+          # scripts/local-vm/bootstrap.ps1). Naming `runneradmin` there is
+          # refused whatever the key (run 46849490044).
+          $user = $env:USERNAME
+          $key = Join-Path $env:USERPROFILE '.ssh\rust-ntfs-matrix'
+          $known = Join-Path $env:USERPROFILE '.ssh\known_hosts'
+          $deadline = (Get-Date).AddSeconds(120)
+          $trusted = $false
+          $answered = $false
+          while ((Get-Date) -lt $deadline) {
+            if (-not $trusted) {
+              $scan = @(& ssh-keyscan -T 5 -t ed25519 localhost 2>$null | Where-Object { $_ -match 'ssh-ed25519' })
+              if ($scan.Count -gt 0) { $scan | Add-Content -Encoding ascii $known; $trusted = $true }
+            }
+            if ($trusted) {
+              & ssh -i $key -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=5 "$user@localhost" 'exit 0' 2>$null
+              if ($LASTEXITCODE -eq 0) { $answered = $true; break }
+            }
+            Start-Sleep -Seconds 3
+          }
+          if (-not $answered) {
+            Write-Output "::error::sshd did not accept the matrix key for $user@localhost within 120 s (host key found: $trusted)"
+            Get-Service sshd | Format-List Status, StartType
+            Get-NetTCPConnection -LocalPort 22 -ErrorAction SilentlyContinue | Format-Table -AutoSize
+            whoami
+            Select-String -Path "$env:ProgramData\ssh\sshd_config" -Pattern 'AllowUsers|AuthorizedKeysFile|Match' | ForEach-Object { $_.Line }
+            Get-WinEvent -LogName 'OpenSSH/Operational' -MaxEvents 15 -ErrorAction SilentlyContinue | Format-List TimeCreated, Message
+            & ssh -v -i $key -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=5 "$user@localhost" 'exit 0' 2>&1 | Select-Object -Last 15
+            exit 1
+          }
+          Write-Output "sshd answers a key login as $user@localhost"
       # What a set of chkdsk passes means, driven with chkdsk's real reports
       # and no VM (#419). Both shells: the matrix runs win-chkdsk.ps1 under
       # Windows PowerShell 5.1 over SSH, a developer runs the test under pwsh.
@@ -2382,20 +2417,20 @@ jobs:
         shell: bash
         run: |
           bash scripts/run-matrix.sh mac-format-mkdir-rmdir-win-chkdsk \
-            --vm-host=runneradmin@localhost \
+            --vm-host="${USERNAME}@localhost" \
             --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
             --vm-workdir=C:/rust-fs-ntfs-matrix
           # A directory whose named stream lives in clusters: rmdir must
           # free them, or chkdsk finds them allocated to nothing (#735).
           bash scripts/run-matrix.sh mac-format-mkdir-dir-stream-rmdir-win-chkdsk \
-            --vm-host=runneradmin@localhost \
+            --vm-host="${USERNAME}@localhost" \
             --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
             --vm-workdir=C:/rust-fs-ntfs-matrix
       - name: Validate foreign fragmented INDX fixture
         shell: bash
         run: |
           bash scripts/run-matrix.sh foreign-fragmented-indx-512-win-enumerate-chkdsk \
-            --vm-host=runneradmin@localhost \
+            --vm-host="${USERNAME}@localhost" \
             --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
             --vm-workdir=C:/rust-fs-ntfs-matrix
       # A file whose streams Windows spread over extension records,
@@ -2405,7 +2440,7 @@ jobs:
         shell: bash
         run: |
           bash scripts/run-matrix.sh win-format-win-write-streams-mac-delete-win-chkdsk \
-            --vm-host=runneradmin@localhost \
+            --vm-host="${USERNAME}@localhost" \
             --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
             --vm-workdir=C:/rust-fs-ntfs-matrix
       # Streams a file's base record cannot hold, written here: the file
@@ -2419,7 +2454,7 @@ jobs:
             mac-format-mac-write-big-streams-win-chkdsk \
             win-format-win-write-streams-mac-write-streams-win-chkdsk; do
             bash scripts/run-matrix.sh "$scenario" \
-              --vm-host=runneradmin@localhost \
+              --vm-host="${USERNAME}@localhost" \
               --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
               --vm-workdir=C:/rust-fs-ntfs-matrix
           done
@@ -2431,7 +2466,7 @@ jobs:
         shell: bash
         run: |
           bash scripts/run-matrix.sh mac-format-mac-write-streams-mac-reparse-mac-objid-win-chkdsk \
-            --vm-host=runneradmin@localhost \
+            --vm-host="${USERNAME}@localhost" \
             --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
             --vm-workdir=C:/rust-fs-ntfs-matrix
       # EAs a file's base record cannot hold, or written to a file that has
@@ -2443,7 +2478,7 @@ jobs:
           for scenario in mac-format-mac-write-streams-mac-write-eas-win-chkdsk \
             win-format-win-write-streams-mac-write-eas-win-chkdsk; do
             bash scripts/run-matrix.sh "$scenario" \
-              --vm-host=runneradmin@localhost \
+              --vm-host="${USERNAME}@localhost" \
               --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
               --vm-workdir=C:/rust-fs-ntfs-matrix
           done
@@ -2458,7 +2493,7 @@ jobs:
             mac-format-mac-write-big-eas-remove-all-win-chkdsk \
             win-format-win-write-streams-mac-write-big-eas-win-chkdsk; do
             bash scripts/run-matrix.sh "$scenario" \
-              --vm-host=runneradmin@localhost \
+              --vm-host="${USERNAME}@localhost" \
               --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
               --vm-workdir=C:/rust-fs-ntfs-matrix
           done
@@ -2466,7 +2501,7 @@ jobs:
         shell: bash
         run: |
           bash ../rust-fs-core/scripts/tier.sh --refuse-skips matrix -- bash scripts/run-matrix.sh mac-format-basic-256mib \
-            --vm-host=runneradmin@localhost \
+            --vm-host="${USERNAME}@localhost" \
             --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
             --vm-workdir=C:/rust-fs-ntfs-matrix
       # EAs and streams fill each directory before its index spills; one
@@ -2475,7 +2510,7 @@ jobs:
         shell: bash
         run: |
           bash scripts/run-matrix.sh mac-format-listed-directory-cycle-win-chkdsk \
-            --vm-host=runneradmin@localhost \
+            --vm-host="${USERNAME}@localhost" \
             --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
             --vm-workdir=C:/rust-fs-ntfs-matrix
       # Symlinks given object ids here, on a volume whose $O and $R Windows
@@ -2485,7 +2520,7 @@ jobs:
         shell: bash
         run: |
           bash scripts/run-matrix.sh win-format-win-write-views-mac-write-views-win-chkdsk \
-            --vm-host=runneradmin@localhost \
+            --vm-host="${USERNAME}@localhost" \
             --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
             --vm-workdir=C:/rust-fs-ntfs-matrix
       # A symbolic link and an object id made here: each has an entry in
@@ -2494,11 +2529,11 @@ jobs:
         shell: bash
         run: |
           bash scripts/run-matrix.sh mac-format-mac-symlink-win-chkdsk \
-            --vm-host=runneradmin@localhost \
+            --vm-host="${USERNAME}@localhost" \
             --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
             --vm-workdir=C:/rust-fs-ntfs-matrix
           bash scripts/run-matrix.sh mac-format-mac-objid-win-chkdsk \
-            --vm-host=runneradmin@localhost \
+            --vm-host="${USERNAME}@localhost" \
             --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
             --vm-workdir=C:/rust-fs-ntfs-matrix
       # Files whose object ids Windows indexed past $O's root, unlinked
@@ -2507,7 +2542,7 @@ jobs:
         shell: bash
         run: |
           bash scripts/run-matrix.sh win-format-win-write-objids-mac-delete-win-chkdsk \
-            --vm-host=runneradmin@localhost \
+            --vm-host="${USERNAME}@localhost" \
             --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
             --vm-workdir=C:/rust-fs-ntfs-matrix
       # Windows refusing a write past an owner's enforced hard limit: the
@@ -2519,7 +2554,7 @@ jobs:
         shell: bash
         run: |
           bash scripts/run-matrix.sh win-format-win-quota-enforce-win-chkdsk \
-            --vm-host=runneradmin@localhost \
+            --vm-host="${USERNAME}@localhost" \
             --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
             --vm-workdir=C:/rust-fs-ntfs-matrix
       # Windows hard-linking one file past what its base record holds: which
@@ -2529,7 +2564,7 @@ jobs:
         shell: bash
         run: |
           bash scripts/run-matrix.sh win-format-win-link-attr-list-win-chkdsk \
-            --vm-host=runneradmin@localhost \
+            --vm-host="${USERNAME}@localhost" \
             --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
             --vm-workdir=C:/rust-fs-ntfs-matrix
       # A file and a directory Windows charged to their owner with quota
@@ -2539,7 +2574,7 @@ jobs:
         shell: bash
         run: |
           bash scripts/run-matrix.sh win-format-win-quota-mac-delete-win-chkdsk \
-            --vm-host=runneradmin@localhost \
+            --vm-host="${USERNAME}@localhost" \
             --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
             --vm-workdir=C:/rust-fs-ntfs-matrix
       # Files Windows charged to their owner with quota tracking on,
@@ -2549,7 +2584,7 @@ jobs:
         shell: bash
         run: |
           bash scripts/run-matrix.sh win-format-win-quota-mac-write-win-chkdsk \
-            --vm-host=runneradmin@localhost \
+            --vm-host="${USERNAME}@localhost" \
             --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
             --vm-workdir=C:/rust-fs-ntfs-matrix
       # Files and directories created here in a directory Windows charged
@@ -2559,7 +2594,7 @@ jobs:
         shell: bash
         run: |
           bash scripts/run-matrix.sh win-format-win-quota-mac-create-win-chkdsk \
-            --vm-host=runneradmin@localhost \
+            --vm-host="${USERNAME}@localhost" \
             --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
             --vm-workdir=C:/rust-fs-ntfs-matrix
       # What Windows writes to $Quota's $O and $Q for an owner SID new to
@@ -2569,7 +2604,7 @@ jobs:
         shell: bash
         run: |
           bash scripts/run-matrix.sh win-format-win-quota-new-owner-mac-quota-dump-win-chkdsk \
-            --vm-host=runneradmin@localhost \
+            --vm-host="${USERNAME}@localhost" \
             --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
             --vm-workdir=C:/rust-fs-ntfs-matrix
       # A file whose named streams Windows charged with quota tracking on,
@@ -2580,7 +2615,7 @@ jobs:
         shell: bash
         run: |
           bash scripts/run-matrix.sh win-format-win-quota-mac-streams-win-chkdsk \
-            --vm-host=runneradmin@localhost \
+            --vm-host="${USERNAME}@localhost" \
             --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
             --vm-workdir=C:/rust-fs-ntfs-matrix
       # Sparse files Windows charged with quota tracking on, beside sparse
@@ -2590,7 +2625,7 @@ jobs:
         shell: bash
         run: |
           bash scripts/run-matrix.sh win-format-win-quota-mac-sparse-win-chkdsk \
-            --vm-host=runneradmin@localhost \
+            --vm-host="${USERNAME}@localhost" \
             --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
             --vm-workdir=C:/rust-fs-ntfs-matrix
       # A volume Windows journals, written here: Windows must not report
@@ -2600,14 +2635,14 @@ jobs:
         shell: bash
         run: |
           bash scripts/run-matrix.sh win-format-win-usn-journal-mac-write-win-usn-retired-chkdsk \
-            --vm-host=runneradmin@localhost \
+            --vm-host="${USERNAME}@localhost" \
             --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
             --vm-workdir=C:/rust-fs-ntfs-matrix
       - name: Validate routed leaf split on Windows
         shell: bash
         run: |
           bash scripts/run-matrix.sh mac-format-mac-split-routed-leaf-win-chkdsk \
-            --vm-host=runneradmin@localhost \
+            --vm-host="${USERNAME}@localhost" \
             --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
             --vm-workdir=C:/rust-fs-ntfs-matrix
       # 1000 names in one directory: the index root fills and hands its
@@ -2616,7 +2651,7 @@ jobs:
         shell: bash
         run: |
           bash scripts/run-matrix.sh mac-format-mac-split-index-root-win-chkdsk \
-            --vm-host=runneradmin@localhost \
+            --vm-host="${USERNAME}@localhost" \
             --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
             --vm-workdir=C:/rust-fs-ntfs-matrix
       # Windows' sparse layout is the oracle for this crate's (#512). Windows
@@ -2629,7 +2664,7 @@ jobs:
         shell: bash
         run: |
           bash scripts/run-matrix.sh sparse \
-            --vm-host=runneradmin@localhost \
+            --vm-host="${USERNAME}@localhost" \
             --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
             --vm-workdir=C:/rust-fs-ntfs-matrix
       # The command-line tools' Windows half (the `cli` group): mkfs.ntfs,
@@ -2645,14 +2680,14 @@ jobs:
         shell: bash
         run: |
           bash scripts/run-matrix.sh cli-fragmented-data-win-verify-chkdsk \
-            --vm-host=runneradmin@localhost \
+            --vm-host="${USERNAME}@localhost" \
             --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
             --vm-workdir=C:/rust-fs-ntfs-matrix
       - name: Validate the command-line tools on Windows
         shell: bash
         run: |
           bash scripts/run-matrix.sh cli \
-            --vm-host=runneradmin@localhost \
+            --vm-host="${USERNAME}@localhost" \
             --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
             --vm-workdir=C:/rust-fs-ntfs-matrix
       # The last group's VM report, green or not: each earlier group's came home

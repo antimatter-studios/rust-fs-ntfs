@@ -12,11 +12,14 @@
 //! Each capture's archive is also exported (#994) and the image graded
 //! against the capture's recorded SHA-256.
 
+#![cfg(feature = "harness")]
+
 mod common;
 
+use fs_ntfs::rescue::recorded::{self, Step};
 use fs_ntfs::rescue::{
     export_to_path, read_archive, resume, scan, scan_to_path, FileSource, RangeClass, ReadFailure,
-    RescueSource, ScanOptions,
+    RescueSource, ScanOptions, ScanReport,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -227,6 +230,70 @@ fn parse(path: &str, mut payload: impl FnMut(u64, &[u8])) -> Archive {
     archive
 }
 
+/// `steps` are one scan's: the header and its sync, then each record of
+/// `parsed`, written whole and synced before the next, then the closing sync.
+fn assert_scan_order(steps: &[Step], parsed: &Archive, what: &str) {
+    let Some((&header, rest)) = steps.split_first() else {
+        panic!("{what}: nothing was written");
+    };
+    assert_eq!(header, Step::Write { offset: 0, len: 32 }, "{what}: header");
+    let Some((&sync, rest)) = rest.split_first() else {
+        panic!("{what}: the header was not synced");
+    };
+    assert_eq!(sync, Step::SyncAll, "{what}: the header's sync");
+    assert_records_order(rest, parsed, 0, what);
+}
+
+/// `steps` append the records of `parsed` from `first` on, each written whole
+/// and synced before the next, and end with the closing sync.
+fn assert_records_order(steps: &[Step], parsed: &Archive, first: usize, what: &str) {
+    let starts = record_starts(parsed);
+    let mut steps = steps.iter().copied();
+    for k in first..parsed.records.len() {
+        let mut at = starts[k];
+        while at < starts[k + 1] {
+            match steps.next() {
+                Some(Step::Write { offset, len }) if offset == at && len > 0 => at += len,
+                other => panic!("{what}: record {k} at byte {at}: {other:?}"),
+            }
+        }
+        assert_eq!(at, starts[k + 1], "{what}: record {k} is written whole");
+        assert_eq!(
+            steps.next(),
+            Some(Step::SyncData),
+            "{what}: record {k}'s sync"
+        );
+    }
+    assert_eq!(
+        steps.next(),
+        Some(Step::SyncAll),
+        "{what}: the closing sync"
+    );
+    assert_eq!(steps.next(), None, "{what}: after the closing sync");
+}
+
+/// A scan of `source` into a new archive at `archive`, its syncs recorded and
+/// not made: a scan of a capture syncs after each record, hundreds of times,
+/// and on a busy disk that was nearly all of this file's time. What is read
+/// back through the same host file is the same either way.
+fn recorded_scan<S: RescueSource + ?Sized>(
+    source: &mut S,
+    archive: &str,
+    what: &str,
+) -> ScanReport {
+    let mut out = recorded::Archive::new(new_file(archive));
+    let report = recorded::scan(source, &mut out, ScanOptions::default())
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
+    assert_scan_order(&out.steps, &parse(archive, |_, _| {}), what);
+    report
+}
+
+/// [`recorded_scan`] of the file at `src`.
+fn recorded_scan_of(src: &str, archive: &str, what: &str) -> ScanReport {
+    let mut source = FileSource::open(Path::new(src)).unwrap();
+    recorded_scan(&mut source, archive, what)
+}
+
 /// Rebuild an image from the archive's data records with plain file writes.
 fn rebuild(archive: &str) -> (String, Archive) {
     let path = common::temp_image_path("rescue_rebuilt");
@@ -323,8 +390,7 @@ fn a_scan_of_each_windows_capture_rebuilds_it_byte_for_byte() {
     for (name, sha) in CAPTURES {
         let src = unpack(name);
         let archive = common::temp_image_path("rescue_archive");
-        let report = scan_to_path(Path::new(&src), Path::new(&archive), ScanOptions::default())
-            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let report = recorded_scan_of(&src, &archive, name);
         assert!(report.is_complete(), "{name}: {report:?}");
         assert_eq!(report.unreadable_spans, 0, "{name}: {report:?}");
         assert_eq!(report.failed_bulk_reads, 0, "{name}: {report:?}");
@@ -367,8 +433,7 @@ fn each_windows_captures_archive_exports_to_an_image_with_the_captures_sha256() 
     for (name, sha) in CAPTURES {
         let src = unpack(name);
         let archive = common::temp_image_path("rescue_export_archive");
-        let report = scan_to_path(Path::new(&src), Path::new(&archive), ScanOptions::default())
-            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let report = recorded_scan_of(&src, &archive, name);
         assert!(report.is_complete(), "{name}: {report:?}");
         let archived = file_sha256(&archive);
 
@@ -654,8 +719,7 @@ fn a_windows_capture_is_archived_metadata_and_allocated_before_free() {
     for (name, sha) in CAPTURES {
         let src = unpack(name);
         let archive = common::temp_image_path("rescue_archive");
-        let report = scan_to_path(Path::new(&src), Path::new(&archive), ScanOptions::default())
-            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let report = recorded_scan_of(&src, &archive, name);
         assert!(report.is_complete(), "{name}: {report:?}");
         let (rebuilt, parsed) = rebuild(&archive);
         parsed.assert_tiles();
@@ -745,10 +809,7 @@ fn a_scan_with_every_free_cluster_unreadable_keeps_every_file() {
             reads: 0,
         };
         let archive = common::temp_image_path("rescue_archive");
-        let mut out = new_file(&archive);
-        let report = scan(&mut source, &mut out, ScanOptions::default())
-            .unwrap_or_else(|e| panic!("{name}: {e}"));
-        drop(out);
+        let report = recorded_scan(&mut source, &archive, name);
 
         let (rebuilt, parsed) = rebuild(&archive);
         parsed.assert_tiles();
@@ -1351,8 +1412,7 @@ fn an_archive_interrupted_anywhere_and_resumed_rebuilds_each_windows_capture() {
     for (name, sha) in CAPTURES {
         let src = unpack(name);
         let full = common::temp_image_path("rescue_resume_full");
-        scan_to_path(Path::new(&src), Path::new(&full), ScanOptions::default())
-            .unwrap_or_else(|e| panic!("{name}: the uninterrupted scan: {e}"));
+        recorded_scan_of(&src, &full, name);
         let whole = parse(&full, |_, _| {});
         let starts = record_starts(&whole);
         let bytes = common::snapshot_image(&full).expect("snapshot the uninterrupted archive");
@@ -1382,13 +1442,22 @@ fn an_archive_interrupted_anywhere_and_resumed_rebuilds_each_windows_capture() {
                     .set_len(cut)
                     .unwrap();
                 let mut source = FileSource::open(Path::new(&src)).unwrap();
-                let mut out = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&archive)
-                    .expect("open the interrupted archive");
-                let report = resume(&mut source, &mut out, ScanOptions::default())
+                let mut out = recorded::Archive::new(
+                    OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&archive)
+                        .expect("open the interrupted archive"),
+                );
+                let report = recorded::resume(&mut source, &mut out, ScanOptions::default())
                     .unwrap_or_else(|e| panic!("{name}: resume from byte {cut}: {e}"));
+                let what = format!("{name}: resume from byte {cut}");
+                assert_eq!(
+                    out.steps[..2],
+                    [Step::SetLen(starts[k]), Step::SyncAll],
+                    "{what}: the cut and its sync come first"
+                );
+                assert_records_order(&out.steps[2..], &parse(&archive, |_, _| {}), k, &what);
                 drop(out);
                 // A resume's report counts what that pass appended, not the
                 // bytes the archive already held, so completeness is graded
@@ -1457,8 +1526,7 @@ fn resuming_one_windows_captures_archive_against_another_is_refused() {
     let name = "windows-interrupted-1";
     let src = unpack(name);
     let full = common::temp_image_path("rescue_foreign_full");
-    scan_to_path(Path::new(&src), Path::new(&full), ScanOptions::default())
-        .unwrap_or_else(|e| panic!("{name}: the scan: {e}"));
+    recorded_scan_of(&src, &full, name);
     let whole = parse(&full, |_, _| {});
     assert!(
         whole.unreadable().is_empty(),
@@ -1516,4 +1584,62 @@ fn resuming_one_windows_captures_archive_against_another_is_refused() {
     for path in [&src, &full] {
         std::fs::remove_file(path).expect("remove a scratch file");
     }
+}
+
+/// A sync that fails stops the scan or the resume, wherever it is: after the
+/// header, after a record, at the end, and after a resume's cut.
+#[test]
+fn a_failed_archive_sync_is_never_reported_as_success() {
+    let path = common::temp_image_path("rescue_sync_fails");
+    std::fs::write(&path, vec![7u8; 4 * 1024]).unwrap();
+    let options = ScanOptions {
+        sector_size: Some(512),
+        chunk_size: 1024,
+    };
+    // The header, four records of 1 KiB, the end.
+    for (fails, want) in [
+        (0, "write the archive header"),
+        (1, "append the record for 0+1024"),
+        (4, "append the record for 3072+1024"),
+        (5, "flush the archive"),
+    ] {
+        let archive = common::temp_image_path("rescue_sync_fails_archive");
+        let mut out = recorded::Archive::new(new_file(&archive));
+        out.fails = Some(fails);
+        let mut source = FileSource::open(Path::new(&path)).unwrap();
+        let err = recorded::scan(&mut source, &mut out, options)
+            .expect_err("a scan whose sync failed was reported as done");
+        assert!(err.contains(want), "sync {fails}: {err}");
+        let syncs = out
+            .steps
+            .iter()
+            .filter(|s| matches!(s, Step::SyncData | Step::SyncAll));
+        assert_eq!(syncs.count(), fails + 1, "sync {fails}: the scan went on");
+        drop(out);
+        std::fs::remove_file(&archive).unwrap();
+    }
+    for (fails, want) in [
+        (0, "cut the torn record"),
+        (1, "append the record for 1024+1024"),
+        (4, "flush the archive"),
+    ] {
+        let archive = common::temp_image_path("rescue_sync_fails_resume");
+        let mut source = FileSource::open(Path::new(&path)).unwrap();
+        scan(&mut source, &mut new_file(&archive), options).expect("the first pass, really synced");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&archive)
+            .unwrap();
+        // One byte into the second record.
+        file.set_len(32 + 28 + 1024 + 1).unwrap();
+        let mut out = recorded::Archive::new(file);
+        out.fails = Some(fails);
+        let err = recorded::resume(&mut source, &mut out, options)
+            .expect_err("a resume whose sync failed was reported as done");
+        assert!(err.contains(want), "sync {fails}: {err}");
+        drop(out);
+        std::fs::remove_file(&archive).unwrap();
+    }
+    std::fs::remove_file(&path).unwrap();
 }
