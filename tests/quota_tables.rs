@@ -9,9 +9,7 @@ mod common;
 
 use fs_ntfs::block_io::PathIo;
 use fs_ntfs::quota::{self, QuotaRecord};
-use std::fs::File;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 /// A SID's bytes: revision 1, `authority`, then each sub-authority.
 fn sid(authority: u64, subs: &[u32]) -> Vec<u8> {
@@ -85,16 +83,11 @@ fn a_quota_record_reads_its_fields_and_its_sid() {
 #[test]
 fn windows_quota_indexes_name_the_same_owners() {
     let img = common::temp_image_path("quota_tables_tracked");
-    let out = File::create(&img).expect("create image copy");
-    let status = Command::new("gzip")
-        .args([
-            "-dc",
-            "test-disks/windows-interrupted-quota.recovered.img.gz",
-        ])
-        .stdout(Stdio::from(out))
-        .status()
-        .expect("run gzip");
-    assert!(status.success(), "decompress the quota fixture");
+    common::unpack_gzip_sparse(
+        "test-disks/windows-interrupted-quota.recovered.img.gz",
+        &img,
+    )
+    .expect("decompress the quota fixture");
     let mut io = PathIo::open_ro(Path::new(&img)).expect("open the fixture");
     let tables = quota::tables_io(&mut io).expect("read $Quota's indexes");
 

@@ -8,7 +8,7 @@ for file in "$img" "$oracle"; do
         finish
     fi
 done
-cp "$img" "$SANDBOX/before.img"
+copy_image "$img" "$SANDBOX/before.img"
 rows=0
 cut -f1 "$oracle" | LC_ALL=C sort -u >"$SANDBOX/paths"
 while IFS= read -r item; do

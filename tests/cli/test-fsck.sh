@@ -79,7 +79,7 @@ jq_check "set dirty maybe says what it takes" '.code == 2 and (.error | test("tr
 # flipped. Byte 200 is in a timestamp, which mkfs.ntfs writes afresh, so a
 # constant poked there once matched what was already there and changed
 # nothing, and the volume was rightly found clean (#558).
-cp "$img" "$SANDBOX/mirror.img"
+copy_image "$img" "$SANDBOX/mirror.img"
 at=$(($(mirror_offset "$SANDBOX/mirror.img" 0) + 200))
 before=$(byte_at "$SANDBOX/mirror.img" "$at")
 flip "$SANDBOX/mirror.img" "$at"
@@ -92,7 +92,7 @@ jq_check "the mirror is the finding, record 0" \
 
 # An in-use record with its FILE signature destroyed: record 13, one of
 # the reserved records mkfs marks in use.
-cp "$img" "$SANDBOX/sig.img"
+copy_image "$img" "$SANDBOX/sig.img"
 poke "$SANDBOX/sig.img" "$(record_offset "$SANDBOX/sig.img" 13)" 'XXXX'
 fsck.ntfs -y "$SANDBOX/sig.img" >"$SANDBOX/sig.json" 2>/dev/null
 check "fsck.ntfs -y on a destroyed record exits 4: nothing here repairs it" test $? -eq 4

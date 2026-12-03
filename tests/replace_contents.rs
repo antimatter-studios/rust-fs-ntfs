@@ -7,8 +7,24 @@
 
 mod common;
 
-use fs_ntfs::block_io::PathIo;
+#[path = "common/counted_saves.rs"]
+mod counted_saves;
+
+use counted_saves::UnsyncedIo;
 use std::path::Path;
+
+fn copy_formatted_seed(destination: &str) {
+    static FORMATTED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    counted_saves::copy_image_seed(&FORMATTED, destination, |seed| {
+        std::fs::File::create(seed)
+            .unwrap()
+            .set_len(64 << 20)
+            .unwrap();
+        let mut io = UnsyncedIo::open_scratch(Path::new(seed)).unwrap();
+        fs_ntfs::mkfs::format_filesystem(&mut io, 64 << 20, 4096, 4096, None, Some(3)).unwrap();
+    })
+    .expect("copy formatted seed");
+}
 
 fn pattern(len: usize, seed: u8) -> Vec<u8> {
     (0..len)
@@ -19,14 +35,7 @@ fn pattern(len: usize, seed: u8) -> Vec<u8> {
 #[test]
 fn every_replacement_reads_back_as_the_new_content() {
     let img = common::temp_image_path("replace_contents");
-    {
-        let f = std::fs::File::create(&img).unwrap();
-        f.set_len(64 << 20).unwrap();
-    }
-    {
-        let mut dev = PathIo::open_rw(Path::new(&img)).unwrap();
-        fs_ntfs::mkfs::format_filesystem(&mut dev, 64 << 20, 4096, 4096, None, Some(3)).unwrap();
-    }
+    copy_formatted_seed(&img);
     // (first size, replacement size): shrinking and growing, resident to
     // non-resident and back, to and from empty, and a one-cluster file
     // growing to a MiB -- which cannot append its run in place.
@@ -42,7 +51,7 @@ fn every_replacement_reads_back_as_the_new_content() {
     for (i, (first, second)) in cases.iter().enumerate() {
         let name = format!("f{i}");
         let path = format!("/{name}");
-        let mut dev = PathIo::open_rw(Path::new(&img)).unwrap();
+        let mut dev = UnsyncedIo::open_scratch(Path::new(&img)).unwrap();
         fs_ntfs::write::create_file_io(&mut dev, "/", &name).unwrap();
         fs_ntfs::write::replace_file_contents_io(&mut dev, &path, &pattern(*first, 1)).unwrap();
         let n = fs_ntfs::write::replace_file_contents_io(&mut dev, &path, &pattern(*second, 2))
@@ -62,16 +71,9 @@ fn every_replacement_reads_back_as_the_new_content() {
 #[test]
 fn a_replacement_the_volume_cannot_hold_keeps_the_old_content() {
     let img = common::temp_image_path("replace_contents_no_room");
-    {
-        let f = std::fs::File::create(&img).unwrap();
-        f.set_len(64 << 20).unwrap();
-    }
-    {
-        let mut dev = PathIo::open_rw(Path::new(&img)).unwrap();
-        fs_ntfs::mkfs::format_filesystem(&mut dev, 64 << 20, 4096, 4096, None, Some(3)).unwrap();
-    }
+    copy_formatted_seed(&img);
     let old = pattern(8192, 1);
-    let mut dev = PathIo::open_rw(Path::new(&img)).unwrap();
+    let mut dev = UnsyncedIo::open_scratch(Path::new(&img)).unwrap();
     fs_ntfs::write::create_file_io(&mut dev, "/", "f").unwrap();
     fs_ntfs::write::replace_file_contents_io(&mut dev, "/f", &old).unwrap();
     let err = fs_ntfs::write::replace_file_contents_io(&mut dev, "/f", &pattern(96 << 20, 2))

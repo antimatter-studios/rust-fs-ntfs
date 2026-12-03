@@ -33,7 +33,7 @@ struct FsNtfsAttr {
 
 fn working_copy(tag: &str) -> String {
     let dst = common::temp_image_path(format!("readlink_{tag}"));
-    std::fs::copy(BASIC_IMG, &dst).expect("copy");
+    common::copy_sparse(BASIC_IMG, &dst).expect("copy");
     dst
 }
 

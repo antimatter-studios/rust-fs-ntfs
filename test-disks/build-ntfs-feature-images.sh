@@ -88,7 +88,7 @@ mount_ntfs() {
 }
 
 umount_ntfs() {
-    sync
+    # Unmount flushes this fixture. A global sync also writes other jobs' data.
     $SUDO umount "$MNT"
     # ntfs-3g unmount is async; wait for the FUSE handle to drop before
     # touching the image again.

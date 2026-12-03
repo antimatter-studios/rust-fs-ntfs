@@ -179,7 +179,7 @@ fn a_file_windows_spread_over_extension_records_takes_a_new_stream() {
         "missing {FIXTURE}; run test-disks/build-windows-native-read-fixtures.ps1 on Windows"
     );
     let img = common::temp_image_path("allist_windows");
-    std::fs::copy(FIXTURE, &img).expect("copy the fixture");
+    common::copy_sparse(FIXTURE, &img).expect("copy the fixture");
     let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
     let rec = write::resolve_path_to_record_number_io(&mut io, "/many.bin").expect("/many.bin");
     let before: Vec<Vec<u8>> = (0..95)

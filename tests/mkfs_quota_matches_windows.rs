@@ -26,7 +26,6 @@ use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::mkfs::format_filesystem;
 use std::fs::File;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 const VOL_SIZE: u64 = 64 * 1024 * 1024;
 const INDEX_ROOT: u32 = 0x90;
@@ -39,13 +38,8 @@ fn le(b: &[u8], at: usize, n: usize) -> u64 {
 
 fn unpack(name: &str) -> common::ImageBytes {
     let path = common::temp_image_path(format!("mkfs_quota_{name}"));
-    let out = File::create(&path).expect("create image copy");
-    let status = Command::new("gzip")
-        .args(["-dc", &format!("test-disks/{name}.img.gz")])
-        .stdout(Stdio::from(out))
-        .status()
-        .expect("run gzip");
-    assert!(status.success(), "decompress test-disks/{name}.img.gz");
+    common::unpack_gzip_sparse(format!("test-disks/{name}.img.gz"), &path)
+        .unwrap_or_else(|error| panic!("decompress test-disks/{name}.img.gz: {error}"));
     let bytes = common::snapshot_image(&path).expect("read image copy");
     let _ = std::fs::remove_file(&path);
     common::ImageBytes::Image(bytes)

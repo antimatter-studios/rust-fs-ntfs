@@ -131,7 +131,11 @@ jobs:
     needs: [changes, windows-native-read-fixtures, python-volume-info-windows-gate]
     runs-on: ${{ needs.python-volume-info-windows-gate.outputs.runner }}
     timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
     env:
+      CARGO_INCREMENTAL: "0"
       CARGO_BUILD_JOBS: 2
     steps:
       - uses: actions/checkout@v4
@@ -142,14 +146,10 @@ jobs:
           toolchain: "1.95.0"
       - name: Build the shared library without changing the declared crate types
         run: cargo rustc --profile test-opt --lib --crate-type cdylib
-      - name: Download Windows-authored native read fixtures
-        uses: actions/download-artifact@v4
-        with:
-          name: ntfs-windows-native-read-fixtures
-          path: test-disks
-      # The images arrive dense, and most of each is zeros.
-      - name: Make the downloaded images sparse, their SHA-256 unchanged
-        run: bash scripts/sparse-fixtures.sh test-disks
+      - name: Restore Windows-authored fixtures as sparse files and verify their SHA-256
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/restore-native-fixtures.sh
       - name: Python client agrees with fsutil fsinfo ntfsinfo
         env:
           FS_NTFS_SHARED_LIB: ${{ github.workspace }}/target/test-opt/libfs_ntfs.so
@@ -1812,7 +1812,11 @@ jobs:
     # permitted, merge-group run 43569142215).
     runs-on: ${{ needs.integration-gate.outputs.runner }}
     needs: [changes, windows-native-read-fixtures, integration-gate]
+    permissions:
+      contents: read
+      actions: read
     env:
+      CARGO_INCREMENTAL: "0"
       CARGO_BUILD_JOBS: 2
     steps:
       - uses: actions/checkout@v4
@@ -1873,8 +1877,7 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-integration-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-integration-registry-${{ hashFiles('**/Cargo.lock') }}
       # Fixture toolchain: ntfs-3g ships both mkntfs (format) and ntfs-3g
       # (loop-mount), the only tools the fixture builder needs. ntfs-3g is
       # used ONLY to author the fixtures — the test binary reads the images
@@ -1889,14 +1892,10 @@ jobs:
       # from the required producer job.
       - name: Generate NTFS read-path fixtures
         run: bash test-disks/build-ntfs-feature-images.sh
-      - name: Download Windows-authored native read fixtures
-        uses: actions/download-artifact@v4
-        with:
-          name: ntfs-windows-native-read-fixtures
-          path: test-disks
-      # The images arrive dense, and most of each is zeros.
-      - name: Make the downloaded images sparse, their SHA-256 unchanged
-        run: bash scripts/sparse-fixtures.sh test-disks
+      - name: Restore Windows-authored fixtures as sparse files and verify their SHA-256
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/restore-native-fixtures.sh
       # The Windows checkpoint captures these two steps read are pinned
       # (test-disks/logfile-checkpoint-captures.json): snapshots of a volume
       # Windows is writing hold whatever the timing gave them, so a live
@@ -2940,7 +2939,11 @@ jobs:
     # The Windows-authored volumes are the oracle for the read verbs
     # (tests/cli-oracle/); only a Windows runner can make them.
     needs: [changes, windows-native-read-fixtures, cli-gate]
+    permissions:
+      contents: read
+      actions: read
     env:
+      CARGO_INCREMENTAL: "0"
       CARGO_BUILD_JOBS: 2
     steps:
       - uses: actions/checkout@v4
@@ -2963,8 +2966,7 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
-          key: ${{ runner.os }}-${{ runner.arch }}-cli-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-cli-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
       # man-db: tests/cli/test-docs.sh finds each page with `man -w`, from
       # PATH, as a user would. ntfs-3g: its own tools read what fs.ntfs
       # wrote (tests/cli-oracle/test-ntfs3g.sh), a second, independent
@@ -2987,14 +2989,10 @@ jobs:
       # (#546). Windows still grades the images there.
       - name: chore test:cli:host
         run: chore test:cli:host
-      - name: Download Windows-authored native read fixtures
-        uses: actions/download-artifact@v4
-        with:
-          name: ntfs-windows-native-read-fixtures
-          path: test-disks
-      # The images arrive dense, and most of each is zeros.
-      - name: Make the downloaded images sparse, their SHA-256 unchanged
-        run: bash scripts/sparse-fixtures.sh test-disks
+      - name: Restore Windows-authored fixtures as sparse files and verify their SHA-256
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/restore-native-fixtures.sh
       # Volumes Windows formatted and wrote, read by the installed fs.ntfs
       # and compared with the hashes and link targets Windows reported; and
       # volumes fs.ntfs wrote, read by ntfs-3g.
@@ -3110,6 +3108,7 @@ jobs:
     runs-on: ${{ needs.kernel-gate.outputs.runner }}
     timeout-minutes: 45
     env:
+      CARGO_INCREMENTAL: "0"
       # The shared guest's size. Harness v0.8.0 and later size it by a host
       # resource profile, which on a GitHub-hosted runner is 2G and 2 CPUs;
       # with that size test binaries were SIGKILLed in the guest in
@@ -3153,8 +3152,7 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
-          key: ${{ runner.os }}-${{ runner.arch }}-kernel-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-kernel-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
       - name: chore test:kernel
         id: tier
         run: chore test:kernel

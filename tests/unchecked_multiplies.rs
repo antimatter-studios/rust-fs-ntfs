@@ -22,7 +22,6 @@ use fs_ntfs::mkfs::format_filesystem;
 use fs_ntfs::{fsck, mft_io, read, write};
 use std::fs::File;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 const VOL_SIZE: u64 = 16 * 1024 * 1024;
 const CLUSTER: u32 = 4096;
@@ -109,13 +108,8 @@ fn an_mft_bitmap_whose_bit_count_overflows_is_refused() {
 /// out of its archive.
 fn unpack(name: &str) -> String {
     let path = common::temp_image_path(format!("unchecked_mul_{}", name.replace('.', "_")));
-    let out = File::create(&path).expect("create image copy");
-    let status = Command::new("gzip")
-        .args(["-dc", &format!("test-disks/{name}.img.gz")])
-        .stdout(Stdio::from(out))
-        .status()
-        .expect("run gzip");
-    assert!(status.success(), "decompress test-disks/{name}.img.gz");
+    common::unpack_gzip_sparse(format!("test-disks/{name}.img.gz"), &path)
+        .unwrap_or_else(|error| panic!("decompress test-disks/{name}.img.gz: {error}"));
     path
 }
 

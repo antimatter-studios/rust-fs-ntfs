@@ -16,7 +16,7 @@ const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
 
 fn working_copy(tag: &str) -> String {
     let dst = common::temp_image_path(format!("capi_reparse_{tag}"));
-    std::fs::copy(BASIC_IMG, &dst).expect("copy");
+    common::copy_sparse(BASIC_IMG, &dst).expect("copy");
     dst
 }
 

@@ -13,7 +13,7 @@ const LARGE_IMG: &str = "test-disks/ntfs-large-file.img";
 
 fn working_copy(tag: &str) -> String {
     let dst = common::temp_image_path(format!("capi_trunc_{tag}"));
-    std::fs::copy(LARGE_IMG, &dst).expect("copy");
+    common::copy_sparse(LARGE_IMG, &dst).expect("copy");
     dst
 }
 
