@@ -193,6 +193,10 @@ fn ctrl_c_to_inventory_child_prints_a_resumable_batch_line() {
     let before = image_digest(image);
 
     let ready = ReadyEvent::new();
+    // Emulate a runner that ignores Ctrl-C: the child inherits this flag.
+    // The test process has a single test and restores normal processing
+    // immediately after spawning, before attaching to the private console.
+    assert_ne!(unsafe { SetConsoleCtrlHandler(None, 1) }, 0);
     let mut child = RunningChild(Some(
         Command::new(env!("CARGO_BIN_EXE_rust-fs-ntfs"))
             .args(["fs.ntfs", image, "inventory", "--max-slots", "1000000000"])
@@ -203,6 +207,7 @@ fn ctrl_c_to_inventory_child_prints_a_resumable_batch_line() {
             .spawn()
             .expect("spawn actual inventory CLI"),
     ));
+    assert_ne!(unsafe { SetConsoleCtrlHandler(None, 0) }, 0);
 
     ready.wait();
     let mut console = ConsoleAttachment::attach(child.id());
