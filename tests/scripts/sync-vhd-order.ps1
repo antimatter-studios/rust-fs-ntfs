@@ -333,7 +333,7 @@ Check $o.Same 'the .img is the partition byte for byte, stale bytes under its ze
 Check ($o.Said -eq "Sync-VhdToImg: wrote $(2MB) of $(3MB + 4096) bytes, sha256 $($o.Want)") "only the blocks holding data are written (said: $($o.Said))"
 Check ($o.Sparse -eq 1) "the .img is made sparse before it is written (calls: $($o.Sparse))"
 
-# The diskpart detach, given a process that behaves as Windows PowerShell
+# Both detach functions, given a process that behaves as Windows PowerShell
 # 5.1's does: its exit code is empty unless Handle was read before it ended
 # (job 144524947794). Only Windows CI runs the real 5.1 process.
 function Start-Process {
@@ -362,6 +362,7 @@ function Observe-Exit([scriptblock]$detach, $code, [bool]$loses = $false, [bool]
 }
 $detaches = [ordered]@{
     'Dismount-ScratchVhd' = { Dismount-ScratchVhd -Vhd $script:Vhd -TimeoutSeconds 1 }
+    'Dismount-VhdWithLimit' = { Dismount-VhdWithLimit -Vhd $script:Vhd -Phase 'exit code' -Limits 1 3>$null }
 }
 foreach ($name in $detaches.Keys) {
     $o = Observe-Exit $detaches[$name] 0
