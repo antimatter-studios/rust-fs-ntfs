@@ -1,6 +1,6 @@
 param([string]$Restore = "$PSScriptRoot/../../test-disks/restore-slate-writer.ps1")
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.IO.Compression.FileSystem
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 $dir = Join-Path ([IO.Path]::GetTempPath()) ("slate-sparse-restore-" + [guid]::NewGuid())
 $source = Join-Path $dir 'source'
 $images = Join-Path $source 'slate-writer/images'
@@ -14,7 +14,14 @@ try {
     $receipt = Join-Path $source 'slate-writer/captures.tsv'
     Set-Content -LiteralPath $receipt -Value 'test receipt'
     $zip = Join-Path $dir 'source.zip'
-    [IO.Compression.ZipFile]::CreateFromDirectory($source, $zip)
+    # Match the artifact's ZIP names on both PowerShell runtimes.
+    $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+            $archive, $image, 'slate-writer/images/test.img') | Out-Null
+        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+            $archive, $receipt, 'slate-writer/captures.tsv') | Out-Null
+    } finally { $archive.Dispose() }
 
     $out = Join-Path $dir 'restored'
     & $Restore -Archive $zip -OutDir $out
