@@ -87,7 +87,11 @@ vars:
   # guest run gets a private disk-backed temporary directory.
   # v0.11.1: ci-setup-linux.sh leaves an already read-write /dev/kvm alone,
   # so a runner with no udev daemon passes setup.
-  LINUX_HARNESS_REF: v0.11.1
+  # v0.11.2: a run profile's preparation waits for a slow QEMU exit instead
+  # of forcing the guest down and refusing the profile.
+  # v0.12.0: runner setup refreshes only the Ubuntu and HashiCorp package
+  # indexes, so another vendor's outage cannot block installing the VM host.
+  LINUX_HARNESS_REF: v0.12.0
 
   # The in-house VHD writer (rust-img-vhd) the Windows jobs build to wrap
   # a raw image for Windows. Not a cargo dependency, so this is the only
