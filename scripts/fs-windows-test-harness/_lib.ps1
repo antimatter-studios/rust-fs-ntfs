@@ -122,6 +122,80 @@ function Dismount-ScratchVhd {
     }
 }
 
+# What the detach process runs. The disk must be attached before and
+# detached after: a detach that ended without reporting success leaves no
+# proof that the volume was flushed. The queries run here too, so the limit
+# covers them. Errors go straight to stderr as plain text.
+function Get-VhdDetachCommand([string]$Vhd) {
+    $quoted = "'" + $Vhd.Replace("'", "''") + "'"
+    @"
+`$ErrorActionPreference = 'Stop'
+`$ProgressPreference = 'SilentlyContinue'
+try {
+    if (-not (Get-DiskImage -ImagePath $quoted).Attached) { throw 'the VHD is no longer attached' }
+    Dismount-DiskImage -ImagePath $quoted | Out-Null
+    if ((Get-DiskImage -ImagePath $quoted).Attached) { throw 'the VHD is still attached' }
+    exit 0
+} catch { [Console]::Error.WriteLine([string]`$_); exit 1 }
+"@
+}
+
+# Stalled detaches that ended by themselves took 181 to 183 s (jobs
+# 143375676487, 143549408042, 143858243242, 144384145604), so the first
+# limit is above that: a slow detach still passes, a stuck one does not.
+$script:VhdDetachTimeoutSeconds = 240
+$script:VhdDetachRetrySeconds = 60
+# Cleanup's own detach, whose disk nobody reads: one short try.
+$script:VhdDetachCleanupSeconds = 30
+
+# Detach a VHD with Dismount-DiskImage, in its own process: stopping a
+# PowerShell pipeline does not interrupt a storage call stuck in Windows,
+# but the caller can always stop waiting for a process. A detach that does
+# not finish is tried once more. One that fails is not: its error is the
+# answer. Returns only when a detach reported success. One that ran out of
+# time is a TimeoutException, so a caller can tell it is not worth repeating.
+function Dismount-VhdWithLimit {
+    param(
+        [Parameter(Mandatory=$true)] [string]$Vhd,
+        [Parameter(Mandatory=$true)] [string]$Phase,
+        [int[]]$Limits = @($script:VhdDetachTimeoutSeconds, $script:VhdDetachRetrySeconds)
+    )
+    $exe = Join-Path $PSHOME $(if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh' } else { 'powershell' })
+    if ([System.IO.Path]::DirectorySeparatorChar -eq '\') { $exe += '.exe' }
+    $encoded = [Convert]::ToBase64String(
+        [System.Text.Encoding]::Unicode.GetBytes((Get-VhdDetachCommand $Vhd)))
+    for ($attempt = 1; $attempt -le $Limits.Count; $attempt++) {
+        $limit = $Limits[$attempt - 1]
+        $stem = Join-Path ([System.IO.Path]::GetTempPath()) ("detach-" + [guid]::NewGuid())
+        try {
+            $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            $p = Start-Process -FilePath $exe -NoNewWindow -PassThru `
+                -ArgumentList '-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded `
+                -RedirectStandardOutput "$stem.out" -RedirectStandardError "$stem.err"
+            # Windows PowerShell loses the exit code unless the handle is read.
+            $null = $p.Handle
+            if ($p.WaitForExit($limit * 1000)) {
+                $p.WaitForExit()
+                if ($p.ExitCode -eq 0) {
+                    Write-Host ("{0}: detach attempt {1} finished after {2} ms" -f `
+                        $Phase, $attempt, [int]$watch.Elapsed.TotalMilliseconds)
+                    return
+                }
+                $detail = "$(Get-Content -Raw -LiteralPath "$stem.err" -ErrorAction SilentlyContinue)".Trim()
+                throw "${Phase}: detach attempt $attempt of $Vhd exited $($p.ExitCode): $detail"
+            }
+            Write-Warning "${Phase}: detach attempt $attempt of $Vhd did not finish within $limit s"
+            try { $p.Kill() } catch { }
+            if (-not $p.WaitForExit(5000)) {
+                throw [System.TimeoutException]::new("${Phase}: detach attempt $attempt of $Vhd did not finish within $limit s and its process could not be stopped")
+            }
+        } finally {
+            Remove-Item -LiteralPath "$stem.out", "$stem.err" -Force -ErrorAction SilentlyContinue
+        }
+    }
+    throw [System.TimeoutException]::new("${Phase}: detach of $Vhd did not finish within $($Limits -join ' s, then ') s; the disk is not read")
+}
+
 function Test-VhdAttached([string]$Vhd) {
     $image = Get-DiskImage -ImagePath $Vhd -ErrorAction Stop
     if ($image.Attached -isnot [bool]) { throw "Cannot determine VHD attachment state: $Vhd" }
@@ -593,9 +667,9 @@ function Sync-VhdToImg {
 
     # Windows' own detach, then the bytes it left in the fixed VHD. A
     # detach that fails is the sync's failure: the wrapper may not hold
-    # the volume's final state.
+    # the volume's final state. So is one that does not finish in time.
     $offset = [long]$part.Offset
-    Dismount-DiskImage -ImagePath $Vhd -ErrorAction Stop | Out-Null
+    Dismount-VhdWithLimit -Vhd $Vhd -Phase 'Sync-VhdToImg'
     if ($DetachOnly) { return }
     # The .img is made sparse and emptied, and only the blocks of the
     # partition that hold data are written into it: a fixture image is
@@ -674,13 +748,20 @@ function Set-FileSparse {
 # sync only detaches, and reports a failure as it always did.
 # **`PreserveSource`** discards a disposable wrapper and leaves the
 # original image untouched, including any mount-time metadata changes.
+#
+# A failed sync or detach is thrown once cleanup is done, and the .vhd is
+# removed even with `KeepImage`, so no later op reuses a disk that was never
+# proven detached. The throw replaces an `exit 0` in the caller's `try`.
+# **`OperationFailed`**: the op already failed, so its own error or exit
+# code stands and this one is only a warning.
 function Dismount-VhdAndCleanup {
     param(
         [Parameter(Mandatory=$true)] [string]$Vhd,
         [Parameter(Mandatory=$true)] [string]$ImagePath,
         [bool]$KeepImage = $false,
         [bool]$SyncBack = $true,
-        [bool]$PreserveSource = $false
+        [bool]$PreserveSource = $false,
+        [bool]$OperationFailed = $false
     )
 
     if ($PreserveSource) {
@@ -688,21 +769,32 @@ function Dismount-VhdAndCleanup {
         return
     }
 
+    $failure = $null
     if ($SyncBack) {
         try {
             Sync-VhdToImg -Vhd $Vhd -ImagePath $ImagePath -DetachOnly:(-not $KeepImage)
         } catch {
-            Write-Warning "Sync-VhdToImg failed (continuing with dismount): $_"
+            $failure = $_
+            Write-Warning "Sync-VhdToImg failed (cleaning up): $_"
         }
     }
 
-    try {
-        Get-DiskImage -ImagePath $Vhd -EA SilentlyContinue |
-            Where-Object Attached |
-            Dismount-DiskImage -EA SilentlyContinue | Out-Null
-    } catch { }
+    # A detach that just ran out of time is not tried again: the limits
+    # would add up past the job's own.
+    if (-not ($failure -and $failure.Exception -is [System.TimeoutException])) {
+        try {
+            $mounted = Get-DiskImage -ImagePath $Vhd -EA SilentlyContinue
+            if ($mounted -and $mounted.Attached) {
+                Dismount-VhdWithLimit -Vhd $Vhd -Phase 'Dismount-VhdAndCleanup' `
+                    -Limits $script:VhdDetachCleanupSeconds
+            }
+        } catch {
+            Write-Warning "Dismount-VhdAndCleanup could not detach: $_"
+            if (-not $failure) { $failure = $_ }
+        }
+    }
 
-    if ($KeepImage) { return }
+    if ($KeepImage -and -not $failure) { return }
 
     # Best-effort delete with explicit verification on both files.
     # Silently swallowing a cleanup failure was the bug PR #9 fixed for
@@ -714,8 +806,18 @@ function Dismount-VhdAndCleanup {
     if (Test-Path -LiteralPath $Vhd) {
         Write-Warning "Failed to remove VHD wrapper: $Vhd"
     }
-    Remove-Item -LiteralPath $ImagePath -Force -EA SilentlyContinue
-    if (Test-Path -LiteralPath $ImagePath) {
-        Write-Warning "Failed to remove shipped image: $ImagePath"
+    if (-not $KeepImage) {
+        Remove-Item -LiteralPath $ImagePath -Force -EA SilentlyContinue
+        if (Test-Path -LiteralPath $ImagePath) {
+            Write-Warning "Failed to remove shipped image: $ImagePath"
+        }
+    } elseif (Test-Path -LiteralPath $Vhd) {
+        # Windows still holds the .vhd. A newer .img makes it stale, so
+        # Initialize-VhdFromImg refuses it instead of reusing it.
+        try {
+            [System.IO.File]::SetLastWriteTimeUtc($ImagePath,
+                [System.IO.File]::GetLastWriteTimeUtc($Vhd).AddSeconds(2))
+        } catch { Write-Warning "Could not mark $Vhd stale: $_" }
     }
+    if ($failure -and -not $OperationFailed) { throw $failure }
 }

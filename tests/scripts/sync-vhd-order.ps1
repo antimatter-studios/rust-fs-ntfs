@@ -39,12 +39,13 @@ $script:Vhd = [IO.Path]::Combine($script:Work, 'scenario.vhd')
 [IO.Directory]::CreateDirectory($script:Work) | Out-Null
 
 $script:Log = [System.Collections.Generic.List[string]]::new()
-$script:Attached = $true
 $script:DetachFails = $false
+$script:GoneWhileStalled = $false
+$script:StaysAttached = $false
 
 function Get-DiskImage {
     [CmdletBinding()] param([string]$ImagePath)
-    [pscustomobject]@{ ImagePath = $ImagePath; Attached = $script:Attached; Number = $script:DiskNumber }
+    [pscustomobject]@{ ImagePath = $ImagePath; Attached = [IO.File]::Exists($script:AttachedFile); Number = $script:DiskNumber }
 }
 function Get-Disk {
     [CmdletBinding()] param([int]$Number)
@@ -67,18 +68,43 @@ function Set-Disk {
     [CmdletBinding()] param([int]$Number, [bool]$IsOffline)
     $script:Log.Add("Set-Disk $Number offline=$IsOffline")
 }
+# The detach runs in a process of its own, which these functions cannot
+# reach, so the process gets its own mocks, put before the real command.
+# They act on files: 'attached' exists while the disk is attached, and
+# 'log' records each detach. 'stalls' holds how many more detaches hang.
+$script:AttachedFile = [IO.Path]::Combine($script:Work, 'attached')
+$script:LogFile = [IO.Path]::Combine($script:Work, 'log')
+$script:StallFile = [IO.Path]::Combine($script:Work, 'stalls')
+$realCommand = ${function:Get-VhdDetachCommand}
+function Get-VhdDetachCommand([string]$Vhd) {
+    $mocks = @'
+function Get-DiskImage {
+    [CmdletBinding()] param([string]$ImagePath)
+    [pscustomobject]@{ Attached = [IO.File]::Exists('@WORK@/attached') }
+}
 function Dismount-DiskImage {
-    [CmdletBinding()] param([Parameter(ValueFromPipelineByPropertyName)] [string]$ImagePath)
-    process {
-        $script:Log.Add('Dismount-DiskImage')
-        if ($script:DetachFails) {
-            # As the storage module reports one: a non-terminating error.
-            Write-Error 'Dismount-DiskImage: the device is busy'
-            return
-        }
-        Write-Wrapper 0xC1
-        $script:Attached = $false
+    [CmdletBinding()] param([string]$ImagePath)
+    [IO.File]::AppendAllText('@WORK@/log', "Dismount-DiskImage`n")
+    $stalls = [int][IO.File]::ReadAllText('@WORK@/stalls')
+    if ($stalls -gt 0) {
+        [IO.File]::WriteAllText('@WORK@/stalls', "$($stalls - 1)")
+        if ('@GONE@' -eq 'True') { [IO.File]::Delete('@WORK@/attached') }
+        [Threading.Thread]::Sleep(120000)
     }
+    # As the storage module reports one: a non-terminating error.
+    if ('@FAILS@' -eq 'True') { Write-Error 'Dismount-DiskImage: the device is busy'; return }
+    if ('@STAYS@' -eq 'True') { return }
+    $bytes = [IO.File]::ReadAllBytes($ImagePath)
+    for ($i = @OFFSET@; $i -lt @OFFSET@ + @SIZE@; $i++) { $bytes[$i] = 0xC1 }
+    [IO.File]::WriteAllBytes($ImagePath, $bytes)
+    [IO.File]::Delete('@WORK@/attached')
+}
+
+'@
+    $mocks = $mocks.Replace('@WORK@', $script:Work).Replace('@FAILS@', "$script:DetachFails").
+        Replace('@GONE@', "$script:GoneWhileStalled").Replace('@STAYS@', "$script:StaysAttached").
+        Replace('@OFFSET@', "$script:Offset").Replace('@SIZE@', "$script:ImgSize")
+    $mocks + (& $realCommand $Vhd)
 }
 # A fixed VHD: the disk's bytes from offset 0, then a 512-byte footer.
 function Write-Wrapper([byte]$fill) {
@@ -89,8 +115,12 @@ function Write-Wrapper([byte]$fill) {
 
 function Reset-Scenario([bool]$detachFails) {
     $script:Log.Clear()
-    $script:Attached = $true
     $script:DetachFails = $detachFails
+    $script:GoneWhileStalled = $false
+    $script:StaysAttached = $false
+    [IO.File]::WriteAllText($script:AttachedFile, '')
+    [IO.File]::WriteAllText($script:LogFile, '')
+    [IO.File]::WriteAllText($script:StallFile, '0')
     [IO.File]::WriteAllBytes($script:Img, [byte[]](,0xAA * $script:ImgSize))
     Write-Wrapper 0xD1
 }
@@ -98,11 +128,19 @@ function Img-Fill {
     $u = @([IO.File]::ReadAllBytes($script:Img) | Select-Object -Unique)
     if ($u.Count -eq 1) { '{0:X2}' -f $u[0] } else { 'mixed' }
 }
-function Observe([bool]$detachFails) {
+# Every detach and every forced dismount or offline step, in one string.
+function Call-Log {
+    @($script:Log) + @([IO.File]::ReadAllLines($script:LogFile)) -join ' | '
+}
+function Is-Attached { [IO.File]::Exists($script:AttachedFile) }
+function Observe([bool]$detachFails, [int]$stalls = 0, [bool]$gone = $false, [bool]$stays = $false) {
     Reset-Scenario $detachFails
+    [IO.File]::WriteAllText($script:StallFile, "$stalls")
+    $script:GoneWhileStalled = $gone
+    $script:StaysAttached = $stays
     $err = $null
     try { Sync-VhdToImg -Vhd $script:Vhd -ImagePath $script:Img } catch { $err = "$_" }
-    [pscustomobject]@{ Err = $err; Order = ($script:Log -join ' | '); Fill = (Img-Fill) }
+    [pscustomobject]@{ Err = $err; Order = (Call-Log); Fill = (Img-Fill) }
 }
 
 $Detach = 'Dismount-DiskImage'
@@ -116,33 +154,129 @@ $o = Observe $false
 Check ($null -eq $o.Err) "a successful detach lets the sync finish (error: $($o.Err))"
 Check ($o.Order -eq $Detach) "the sync detaches the VHD and nothing else: no fsutil dismount, no offline/online cycle (saw: $($o.Order))"
 Check ($o.Fill -eq 'C1') "the .img holds the bytes the wrapper had after the detach (fill $($o.Fill))"
-Check (-not $script:Attached) 'the sync returns with the VHD detached'
+Check (-not (Is-Attached)) 'the sync returns with the VHD detached'
 
 # The real function, the detach refused.
 $o = Observe $true
 Check ($o.Err -like '*device is busy*') "a failed detach fails the sync, naming the error (error: $($o.Err))"
 Check ($o.Fill -eq 'AA') "a failed detach leaves the .img untouched (fill $($o.Fill))"
 
+# A detach that says it worked but leaves the disk attached.
+$o = Observe $false -stays $true
+Check ($o.Err -like '*still attached*') "a disk still attached after the detach fails the sync (error: $($o.Err))"
+Check ($o.Fill -eq 'AA') "a disk still attached leaves the .img untouched (fill $($o.Fill))"
+
+# A detach that does not finish, in a real process killed at the limit.
+# The first limit leaves room for the process to start and reach its stall.
+$script:VhdDetachTimeoutSeconds = 5
+$script:VhdDetachRetrySeconds = 5
+function Stuck-Holds($o) {
+    ($o.Err -like 'Sync-VhdToImg: detach of *did not finish within 5 s, then 5 s*') -and
+    ($o.Order -eq "$Detach | $Detach") -and ($o.Fill -eq 'AA')
+}
+$watch = [Diagnostics.Stopwatch]::StartNew()
+$o = Observe $false -stalls 9
+Check (Stuck-Holds $o) "a stuck detach is tried twice, then fails naming the phase, and the .img is untouched (error: $($o.Err); saw: $($o.Order); fill $($o.Fill))"
+Check ($watch.Elapsed.TotalSeconds -lt 40) "a stuck detach ends at its limits ($([int]$watch.Elapsed.TotalSeconds) s)"
+$o = Observe $false -stalls 1
+Check (($null -eq $o.Err) -and ($o.Order -eq "$Detach | $Detach") -and ($o.Fill -eq 'C1')) "a detach that finishes on the second try lets the sync finish (error: $($o.Err); saw: $($o.Order); fill $($o.Fill))"
+$o = Observe $false -stalls 1 -gone $true
+Check (($o.Err -like '*no longer attached*') -and ($o.Order -eq $Detach) -and ($o.Fill -eq 'AA')) "a disk that went away under a stuck detach is not read (error: $($o.Err); fill $($o.Fill))"
+
 # A VHD that is not attached has no partition to read.
 Reset-Scenario $false
-$script:Attached = $false
+[IO.File]::Delete($script:AttachedFile)
 $err = $null
 try { Sync-VhdToImg -Vhd $script:Vhd -ImagePath $script:Img } catch { $err = "$_" }
 Check ($err -like '*VHD not attached*') "a detached VHD fails the sync by name (error: $err)"
 
-# The scenario cleanup still runs when the sync fails: the warning is
-# reported, the detach is retried, and both scratch files are removed.
-Reset-Scenario $true
-$warn = (Dismount-VhdAndCleanup -Vhd $script:Vhd -ImagePath $script:Img 3>&1 2>$null | ForEach-Object { "$_" }) -join "`n"
-Check ($warn -like '*Sync-VhdToImg failed*device is busy*') "cleanup reports the failed sync as a warning (saw: $($warn.Trim()))"
-Check (($script:Log -join ' | ') -eq "$Detach | $Detach") "cleanup retries the detach after a failed sync (saw: $($script:Log -join ' | '))"
-Check (-not [IO.File]::Exists($script:Vhd)) 'cleanup removes the scratch .vhd after a failed sync'
-Check (-not [IO.File]::Exists($script:Img)) 'cleanup removes the scenario .img after a failed sync'
+# Cleanup after a failed sync: both scratch files go, then the sync's error
+# is thrown, so the op cannot pass on an image Windows never finished.
+function Observe-Cleanup([hashtable]$with, [bool]$detachFails, [int]$stalls = 0, [bool]$gone = $false) {
+    Reset-Scenario $detachFails
+    [IO.File]::WriteAllText($script:StallFile, "$stalls")
+    $script:GoneWhileStalled = $gone
+    $err = $null
+    $script:warn = ''
+    try {
+        Dismount-VhdAndCleanup -Vhd $script:Vhd -ImagePath $script:Img @with `
+            -WarningVariable script:warn -WarningAction SilentlyContinue
+    } catch { $err = "$_" }
+    [pscustomobject]@{ Err = $err; Order = (Call-Log); Warn = "$script:warn"
+        Vhd = [IO.File]::Exists($script:Vhd); Img = [IO.File]::Exists($script:Img) }
+}
+$o = Observe-Cleanup @{} $true
+Check ($o.Err -like '*Sync-VhdToImg*device is busy*') "cleanup throws the failed sync (error: $($o.Err))"
+Check ($o.Order -eq "$Detach | $Detach") "cleanup retries a refused detach (saw: $($o.Order))"
+Check (-not $o.Vhd -and -not $o.Img) 'cleanup removes the scratch .vhd and the .img after a failed sync'
+$o = Observe-Cleanup @{ OperationFailed = $true } $true
+Check (($null -eq $o.Err) -and ($o.Warn -like '*Sync-VhdToImg failed*device is busy*')) "an op that already failed keeps its own error; the sync's is a warning (error: $($o.Err); warned: $($o.Warn))"
+Check (-not $o.Vhd) 'the unproven .vhd of a failed op is removed'
+$o = Observe-Cleanup @{ KeepImage = $true } $false -stalls 2
+Check (($o.Err -like '*did not finish*') -and -not $o.Vhd -and $o.Img) "KeepImage does not keep the .vhd of a stuck detach (error: $($o.Err); vhd kept: $($o.Vhd))"
+Check ($o.Order -eq "$Detach | $Detach") "cleanup does not repeat a detach that ran out of time (saw: $($o.Order))"
+$o = Observe-Cleanup @{ KeepImage = $true } $false -stalls 1 -gone $true
+Check (($o.Err -like '*no longer attached*') -and -not $o.Vhd) "KeepImage does not keep a .vhd whose detach was killed (error: $($o.Err); vhd kept: $($o.Vhd))"
+$script:VhdDetachCleanupSeconds = 5
+$o = Observe-Cleanup @{ KeepImage = $true; SyncBack = $false } $false -stalls 9
+Check (($o.Err -like 'Dismount-VhdAndCleanup*within 5 s;*') -and ($o.Order -eq $Detach) -and -not $o.Vhd) "cleanup's own detach gets one short try and throws (error: $($o.Err); saw: $($o.Order))"
+$o = Observe-Cleanup @{ KeepImage = $true } $false
+Check (($null -eq $o.Err) -and $o.Vhd -and $o.Img) "KeepImage keeps both files after a good sync (error: $($o.Err))"
+
+# A .vhd Windows will not let go of is made stale, so the next op refuses it.
+function Remove-Item { [CmdletBinding()] param($LiteralPath, [switch]$Force) }
+$o = Observe-Cleanup @{ KeepImage = $true } $true
+$next = $null
+try { Initialize-VhdFromImg -ImagePath $script:Img -Diag $script:Work | Out-Null } catch { $next = "$_" }
+Check ($o.Vhd -and ($next -like '*Stale VHD could not be removed*')) "a .vhd that cannot be removed is refused by the next op (error: $next)"
+Microsoft.PowerShell.Management\Remove-Item function:Remove-Item
+
+# The real win-delete.ps1 in its own process, whose try ends in `exit 0` or
+# `exit 1`, with a _lib.ps1 whose sync always fails.
+$opDir = [IO.Path]::Combine($script:Work, 'op')
+[IO.Directory]::CreateDirectory($opDir) | Out-Null
+$harness = [IO.Path]::Combine($PSScriptRoot, '..', '..', 'scripts', 'fs-windows-test-harness')
+Copy-Item ([IO.Path]::Combine($harness, 'win-delete.ps1')) $opDir
+$lib = ('Test-VhdAttached', 'Assert-VhdDetached', 'Get-VhdPathFor', 'Dismount-VhdAndCleanup' | ForEach-Object {
+    "function $_ {`n" + (Get-Item "function:$_").Definition + "`n}" }) -join "`n"
+$lib += @'
+
+function Initialize-VhdFromImg { param($ImagePath, $Diag) [pscustomobject]@{ Vhd = $ImagePath } }
+function Mount-VhdAndGetLetter { param($Vhd) 'Q' }
+function Sync-VhdToImg { param($Vhd, $ImagePath) throw 'sync is stuck' }
+function Get-DiskImage { [CmdletBinding()] param($ImagePath) [pscustomobject]@{ Attached = $false } }
+function Remove-Item {
+    [CmdletBinding()] param($LiteralPath, [switch]$Force, [switch]$Recurse)
+    if ($env:OP_FAILS -and "$LiteralPath" -like 'Q:*') { throw 'delete was refused' }
+}
+function Test-Path { $false }
+'@
+# The scripts load it as "$PSScriptRoot\_lib.ps1"; pwsh reads that as a path.
+[IO.File]::WriteAllText([IO.Path]::Combine($opDir, '_lib.ps1'), $lib)
+foreach ($case in @(@('', 1, 'sync is stuck'), @('1', 1, 'delete was refused'))) {
+    $env:OP_FAILS = $case[0]
+    $out = & (Get-Process -Id $PID).Path -NoProfile -File ([IO.Path]::Combine($opDir, 'win-delete.ps1')) `
+        -ImagePath $script:Img -Path '/F.txt' -Diag $script:Work 2>&1 | Out-String
+    $said = $out + $(if ([IO.File]::Exists("$script:Work/delete-error.txt")) { [IO.File]::ReadAllText("$script:Work/delete-error.txt") })
+    $code = $LASTEXITCODE
+    $named = if ($case[0]) { 'the op that failed keeps its own error' } else { 'a failed sync beats the exit 0 in the op' }
+    Check (($code -eq $case[1]) -and ($said -like "*$($case[2])*")) "win-delete.ps1: $named (exit $code; said: $($said.Trim()))"
+}
+$env:OP_FAILS = $null
+
+# Every op tells cleanup when it has already failed.
+foreach ($op in [IO.Directory]::GetFiles($harness, 'win-*.ps1')) {
+    $text = [IO.File]::ReadAllText($op)
+    if ($text.Contains('    Dismount-VhdAndCleanup ') -and
+        -not ($text.Contains('$opFailed = $true') -and $text.Contains('-OperationFailed $opFailed'))) {
+        Fail "$([IO.Path]::GetFileName($op)) does not pass -OperationFailed"
+    }
+}
 
 # A successful sync leaves cleanup nothing to detach.
 Reset-Scenario $false
 Dismount-VhdAndCleanup -Vhd $script:Vhd -ImagePath $script:Img | Out-Null
-Check (($script:Log -join ' | ') -eq $Detach) "cleanup after a successful sync detaches nothing more (saw: $($script:Log -join ' | '))"
+Check ((Call-Log) -eq $Detach) "cleanup after a successful sync detaches nothing more (saw: $(Call-Log))"
 
 # An image the cleanup deletes is never written; one it keeps holds the
 # bytes after the detach. The bytes are read at the moment cleanup would
@@ -261,7 +395,7 @@ function Use-Mutant($name, $from, $to) {
     return $true
 }
 
-$DetachLine = 'Dismount-DiskImage -ImagePath $Vhd -ErrorAction Stop | Out-Null'
+$DetachLine = 'Dismount-VhdWithLimit -Vhd $Vhd -Phase ''Sync-VhdToImg'''
 if (Use-Mutant 'no detach' $DetachLine '') {
     $o = Observe $false
     Check (-not (Success-Holds $o)) "control: a sync that reads without detaching is caught (saw: $($o.Order); fill $($o.Fill))"
@@ -271,9 +405,11 @@ if (Use-Mutant 'forced dismount' $SrcOpen ("& fsutil volume dismount E: | Out-Nu
     $o = Observe $false
     Check (-not (Success-Holds $o)) "control: a sync that also forces a dismount is caught (saw: $($o.Order); fill $($o.Fill))"
 }
-if (Use-Mutant 'failure ignored' $DetachLine 'Dismount-DiskImage -ImagePath $Vhd -ErrorAction SilentlyContinue | Out-Null') {
+if (Use-Mutant 'failure ignored' $DetachLine ('try { ' + $DetachLine + ' } catch { }')) {
     $o = Observe $true
     Check (-not (Failure-Holds $o)) "control: a sync that reads past a failed detach is caught (saw: $($o.Order); fill $($o.Fill))"
+    $o = Observe $false -stalls 9
+    Check (-not (Stuck-Holds $o)) "control: a sync that reads past a stuck detach is caught (saw: $($o.Order); fill $($o.Fill))"
 }
 if (Use-Mutant 'copy before delete' 'if ($DetachOnly) { return }' '') {
     $fill = Cleanup-Fill $false
