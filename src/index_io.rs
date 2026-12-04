@@ -2343,10 +2343,36 @@ pub fn compare_names_ordinal(a: &[u16], b: &[u16]) -> std::cmp::Ordering {
 
 /// Overwrite the UTF-16 name bytes inside the file's own
 /// `$FILE_NAME` attribute (there may be multiple `$FILE_NAME`s — one
-/// per namespace). Uses the first one whose current name matches
-/// `old_name` and whose length matches `new_name.encode_utf16().len()`.
+/// per namespace). Renames every one whose current name matches
+/// `old_name`, in whichever directory it is, and whose length matches
+/// `new_name.encode_utf16().len()`. A file with hard links can have the
+/// same name in two directories; the crate's own renames use
+/// [`rename_filename_attribute_same_length_under`], which renames only the
+/// name in one directory (#1495).
 pub fn rename_filename_attribute_same_length(
     record: &mut [u8],
+    old_name: &str,
+    new_name: &str,
+) -> Result<(), Error> {
+    rename_in(record, None, old_name, new_name)
+}
+
+/// [`rename_filename_attribute_same_length`] for the `$FILE_NAME`s whose
+/// parent is directory record `parent_rec` only. A file linked as `/a/x`
+/// and `/b/x` holds two `$FILE_NAME`s called `x`, and renaming `/a/x` must
+/// leave `/b/x`'s alone (#1495).
+pub(crate) fn rename_filename_attribute_same_length_under(
+    record: &mut [u8],
+    parent_rec: u64,
+    old_name: &str,
+    new_name: &str,
+) -> Result<(), Error> {
+    rename_in(record, Some(parent_rec), old_name, new_name)
+}
+
+fn rename_in(
+    record: &mut [u8],
+    parent_rec: Option<u64>,
     old_name: &str,
     new_name: &str,
 ) -> Result<(), Error> {
@@ -2378,6 +2404,16 @@ pub fn rename_filename_attribute_same_length(
         }
         if name_length_byte != old_utf16.len() {
             continue;
+        }
+        if let Some(parent_rec) = parent_rec {
+            let parent = u64::from_le_bytes(
+                record[data_start..data_start + 8]
+                    .try_into()
+                    .expect("eight bytes"),
+            );
+            if parent & 0x0000_FFFF_FFFF_FFFF != parent_rec {
+                continue;
+            }
         }
         let name_start = data_start + FN_NAME_OFFSET;
         let cur: Vec<u16> = record[name_start..name_start + name_length_byte * 2]

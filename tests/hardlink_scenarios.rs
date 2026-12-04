@@ -326,3 +326,139 @@ fn links_persist_across_remount() {
     assert_eq!(read_data(&img, "/q.txt"), b"persist");
     assert_eq!(read_data(&img, "/p.txt"), b"persist");
 }
+
+/// Every `$FILE_NAME` of the file at `path`, as the upstream `ntfs` crate
+/// reads it: the parent's record number, the name, and the value's bytes.
+fn file_names(img: &str, path: &str) -> Vec<(u64, String, Vec<u8>)> {
+    with_file(img, path, |file, reader, _ntfs| {
+        let mut names = Vec::new();
+        let mut attrs = file.attributes();
+        while let Some(item) = attrs.next(reader) {
+            let item = item.expect("attribute item");
+            let attr = item.to_attribute().expect("attribute");
+            if attr.ty().expect("type") != NtfsAttributeType::FileName {
+                continue;
+            }
+            let name = attr
+                .structured_value::<_, NtfsFileName>(reader)
+                .expect("FILE_NAME");
+            let mut value = attr.value(reader).expect("value");
+            let mut bytes = vec![0u8; value.len() as usize];
+            let mut off = 0;
+            while off < bytes.len() {
+                let n = value.read(reader, &mut bytes[off..]).expect("read value");
+                assert!(n > 0, "a $FILE_NAME value ended early");
+                off += n;
+            }
+            names.push((
+                name.parent_directory_reference().file_record_number(),
+                name.name().to_string_lossy(),
+                bytes,
+            ));
+        }
+        names
+    })
+}
+
+fn record_number(img: &str, path: &str) -> u64 {
+    with_file(img, path, |file, _r, _n| file.file_record_number())
+}
+
+/// A file linked as `/same` and `/d/same`, then the link `renamed` (one of
+/// the two) renamed to `new_name` in its own folder (#1495). Only that
+/// folder's entry and that link's `$FILE_NAME` may change: the other
+/// folder's entry and its `$FILE_NAME` stay byte for byte as they were.
+fn rename_one_of_two_same_names(tag: &str, renamed: &str, new_name: &str) {
+    let img = fresh_vol(tag);
+    write::mkdir(Path::new(&img), "/", "d").expect("mkdir");
+    write::create_file(Path::new(&img), "/", "same").expect("create");
+    write::write_file_contents(Path::new(&img), "/same", b"two names").expect("write");
+    write::link(Path::new(&img), "/same", "/d", "same").expect("link");
+
+    let root = record_number(&img, "/");
+    let d = record_number(&img, "/d");
+    let (folder, folder_path, other, other_path) = if renamed == "/same" {
+        (root, "/", d, "/d/same")
+    } else {
+        (d, "/d", root, "/same")
+    };
+    let before = file_names(&img, other_path);
+    let other_before: Vec<_> = before.iter().filter(|n| n.0 == other).cloned().collect();
+    assert_eq!(
+        other_before.len(),
+        1,
+        "one name in the other folder: {before:?}"
+    );
+
+    write::rename(Path::new(&img), renamed, new_name).expect("rename");
+
+    assert!(
+        exists(&img, folder_path, new_name),
+        "the new name is indexed"
+    );
+    assert!(!exists(&img, folder_path, "same"), "the old name is gone");
+    let other_dir = if other == root { "/" } else { "/d" };
+    assert!(
+        exists(&img, other_dir, "same"),
+        "the other folder still indexes 'same'"
+    );
+    let after = file_names(&img, other_path);
+    assert_eq!(after.len(), 2, "still two names: {after:?}");
+    let other_after: Vec<_> = after.iter().filter(|n| n.0 == other).cloned().collect();
+    assert_eq!(
+        other_after, other_before,
+        "the other folder's $FILE_NAME changed: {after:?}"
+    );
+    let own: Vec<_> = after.iter().filter(|n| n.0 == folder).collect();
+    assert_eq!(own.len(), 1, "one name in the renamed folder: {after:?}");
+    assert_eq!(own[0].1, new_name, "the renamed link's $FILE_NAME");
+    assert_eq!(hard_link_count(&img, other_path), 2, "the count stays two");
+    assert_eq!(read_data(&img, other_path), b"two names");
+}
+
+#[test]
+fn rename_same_length_in_place_leaves_the_other_folders_name() {
+    rename_one_of_two_same_names("1495_inplace_root", "/same", "samf");
+    rename_one_of_two_same_names("1495_inplace_sub", "/d/same", "samf");
+}
+
+#[test]
+fn rename_same_length_to_another_slot_leaves_the_other_folders_name() {
+    rename_one_of_two_same_names("1495_slot_root", "/same", "aaaa");
+    rename_one_of_two_same_names("1495_slot_sub", "/d/same", "aaaa");
+}
+
+#[test]
+fn rename_other_length_leaves_the_other_folders_name() {
+    rename_one_of_two_same_names("1495_len_root", "/same", "renamed");
+    rename_one_of_two_same_names("1495_len_sub", "/d/same", "renamed");
+}
+
+/// Unlink matches the `$FILE_NAME` by its parent as well as its name, so
+/// dropping `/d/same` leaves the file's `/same` exactly as it was (#1495).
+#[test]
+fn unlink_one_of_two_same_names_leaves_the_other_folders_name() {
+    let img = fresh_vol("1495_unlink");
+    write::mkdir(Path::new(&img), "/", "d").expect("mkdir");
+    write::create_file(Path::new(&img), "/", "same").expect("create");
+    write::write_file_contents(Path::new(&img), "/same", b"two names").expect("write");
+    write::link(Path::new(&img), "/same", "/d", "same").expect("link");
+    let root = record_number(&img, "/");
+    let before: Vec<_> = file_names(&img, "/same")
+        .into_iter()
+        .filter(|n| n.0 == root)
+        .collect();
+    assert_eq!(before.len(), 1, "one name in the root: {before:?}");
+
+    write::unlink(Path::new(&img), "/d/same").expect("unlink");
+
+    assert!(!exists(&img, "/d", "same"), "the link in /d is gone");
+    assert!(exists(&img, "/", "same"), "the root still indexes 'same'");
+    assert_eq!(
+        file_names(&img, "/same"),
+        before,
+        "only the root's name is left"
+    );
+    assert_eq!(hard_link_count(&img, "/same"), 1);
+    assert_eq!(read_data(&img, "/same"), b"two names");
+}
