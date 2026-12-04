@@ -720,11 +720,11 @@ tasks:
     cmds: [scripts/vm.sh exec -- bash scripts/setup-windows-vm.sh]
 
   vm:down:
-    desc: Shut the Windows test VM down cleanly, and wait for QEMU to exit
+    desc: Shut down the Windows test VM (pass -- --save to keep guest changes)
     silent: true
-    timeout: 5m
+    timeout: 15m
     deps: [siblings:gate]
-    cmds: [scripts/vm.sh down]
+    cmds: ['scripts/vm.sh down {{.CLI_ARGS}}']
 
   lint:
     desc: Formatting and clippy, exactly as CI runs them
