@@ -125,10 +125,39 @@ jobs:
         if: matrix.shard == 0
         shell: pwsh
         run: ./tests/scripts/slate-windows-manifest.ps1
-      - uses: actions/download-artifact@v4
+      # The action can exit zero before it has written every file
+      # (actions/download-artifact#454, run 47374281974), so the download is
+      # checked against the SHA-256s its producer recorded, retried once, and
+      # checked again before anything reads it.
+      - name: Download writer-cases
+        id: writer-cases
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: slate-writer-cases-${{ github.sha }}
           path: tmp/writer-input
+      - name: Check the writer-cases download
+        id: check-writer-cases
+        continue-on-error: true
+        shell: pwsh
+        env:
+          DOWNLOAD_PATH: ${{ steps.writer-cases.outputs.download-path }}
+        run: ./test-disks/verify-slate-download.ps1 -Kind writer-cases -Dir tmp/writer-input -DownloadPath "$env:DOWNLOAD_PATH"
+      - name: Retry the writer-cases download once
+        id: retry-writer-cases
+        if: steps.writer-cases.outcome != 'success' || steps.check-writer-cases.outcome != 'success'
+        timeout-minutes: 3
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: slate-writer-cases-${{ github.sha }}
+          path: tmp/writer-input
+      - name: Verify the writer-cases download
+        if: steps.retry-writer-cases.outcome != 'skipped'
+        shell: pwsh
+        env:
+          DOWNLOAD_PATH: ${{ steps.retry-writer-cases.outputs.download-path }}
+        run: ./test-disks/verify-slate-download.ps1 -Kind writer-cases -Dir tmp/writer-input -DownloadPath "$env:DOWNLOAD_PATH"
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.95.0
@@ -307,10 +336,39 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      # The action can exit zero before it has written every file
+      # (actions/download-artifact#454, run 47374281974), so the download is
+      # checked against the SHA-256s its producer recorded, retried once, and
+      # checked again before anything reads it.
+      - name: Download slate-writes
+        id: slate-writes
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: slate-oracle-writes-${{ github.sha }}
           path: tmp/slate-writes-input
+      - name: Check the slate-writes download
+        id: check-slate-writes
+        continue-on-error: true
+        shell: pwsh
+        env:
+          DOWNLOAD_PATH: ${{ steps.slate-writes.outputs.download-path }}
+        run: ./test-disks/verify-slate-download.ps1 -Kind slate-writes -Dir tmp/slate-writes-input -DownloadPath "$env:DOWNLOAD_PATH"
+      - name: Retry the slate-writes download once
+        id: retry-slate-writes
+        if: steps.slate-writes.outcome != 'success' || steps.check-slate-writes.outcome != 'success'
+        timeout-minutes: 3
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: slate-oracle-writes-${{ github.sha }}
+          path: tmp/slate-writes-input
+      - name: Verify the slate-writes download
+        if: steps.retry-slate-writes.outcome != 'skipped'
+        shell: pwsh
+        env:
+          DOWNLOAD_PATH: ${{ steps.retry-slate-writes.outputs.download-path }}
+        run: ./test-disks/verify-slate-download.ps1 -Kind slate-writes -Dir tmp/slate-writes-input -DownloadPath "$env:DOWNLOAD_PATH"
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.95.0
