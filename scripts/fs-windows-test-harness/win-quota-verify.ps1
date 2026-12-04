@@ -41,7 +41,7 @@ New-Item -ItemType Directory -Path $Diag -Force | Out-Null
 $Vhd = Get-VhdPathFor -ImagePath $ImagePath
 
 try {
-    $state = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag
+    $state = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag -Disposable:(-not $KeepImageBool)
     $letter = Mount-VhdAndGetLetter -Vhd $state.Vhd
 
     # What the volume holds: no scan may be running, or it is Windows'
