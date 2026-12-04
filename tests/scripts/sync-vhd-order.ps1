@@ -199,6 +199,56 @@ Check $o.Same 'the .img is the partition byte for byte, stale bytes under its ze
 Check ($o.Said -eq "Sync-VhdToImg: wrote $(2MB) of $(3MB + 4096) bytes, sha256 $($o.Want)") "only the blocks holding data are written (said: $($o.Said))"
 Check ($o.Sparse -eq 1) "the .img is made sparse before it is written (calls: $($o.Sparse))"
 
+# The diskpart detach, given a process that behaves as Windows PowerShell
+# 5.1's does: its exit code is empty unless Handle was read before it ended
+# (job 144524947794). Only Windows CI runs the real 5.1 process.
+function Start-Process {
+    param($FilePath, $ArgumentList, [switch]$NoNewWindow, [switch]$PassThru,
+        $RedirectStandardOutput, $RedirectStandardError)
+    $fake = [pscustomobject]@{
+        Code = $script:FakeCode; Stuck = $script:FakeStuck; Losing = $script:FakeLosesCode
+        Kept = $false; Ended = $false; Kills = 0 }
+    $fake | Add-Member ScriptProperty Handle { if (-not $this.Ended) { $this.Kept = $true }; 1 }
+    $fake | Add-Member ScriptProperty ExitCode { if ($this.Ended -and $this.Kept -and -not $this.Losing) { $this.Code } }
+    $fake | Add-Member ScriptMethod Kill { $this.Kills++; $this.Ended = $true }
+    $fake | Add-Member ScriptMethod WaitForExit {
+        if ($this.Stuck -and -not $this.Ended) { return $false }
+        $this.Ended = $true
+        if ($args.Count) { return $true }
+    }
+    $script:Fake = $fake
+    $fake
+}
+function Observe-Exit([scriptblock]$detach, $code, [bool]$loses = $false, [bool]$stuck = $false) {
+    $script:FakeCode = $code; $script:FakeLosesCode = $loses; $script:FakeStuck = $stuck
+    $err = $null
+    $returned = $null
+    try { $returned = & $detach } catch { $err = "$_" }
+    [pscustomobject]@{ Err = $err; Returned = $returned; Kills = $script:Fake.Kills }
+}
+$detaches = [ordered]@{
+    'Dismount-ScratchVhd' = { Dismount-ScratchVhd -Vhd $script:Vhd -TimeoutSeconds 1 }
+}
+foreach ($name in $detaches.Keys) {
+    $o = Observe-Exit $detaches[$name] 0
+    Check (($null -eq $o.Err) -and ($null -eq $o.Returned)) "${name}: exit code 0 is kept and passes, with no output (error: $($o.Err))"
+    $o = Observe-Exit $detaches[$name] 5
+    Check ($o.Err -like '*exited 5:*') "${name}: a real non-zero exit code fails (error: $($o.Err))"
+    $o = Observe-Exit $detaches[$name] 0 -loses $true
+    Check ($o.Err -like '*exit code is missing*') "${name}: a missing exit code fails by name (error: $($o.Err))"
+    $o = Observe-Exit $detaches[$name] 0 -stuck $true
+    Check (($o.Err -like '*did not*within 1 s*') -and ($o.Kills -eq 1)) "${name}: a stuck process is killed at the limit (error: $($o.Err); kills: $($o.Kills))"
+
+    $whole = (Get-Item "function:$name").Definition
+    $unread = $whole.Replace('$null = $p.Handle', '')
+    Check ($unread -ne $whole) "${name}: the control finds the Handle read"
+    Set-Item "function:script:$name" ([scriptblock]::Create($unread))
+    $o = Observe-Exit $detaches[$name] 0
+    Check ($null -ne $o.Err) "control: ${name} without the Handle read is caught (error: $($o.Err))"
+    Set-Item "function:script:$name" ([scriptblock]::Create($whole))
+}
+Microsoft.PowerShell.Management\Remove-Item function:Start-Process
+
 # Mutation controls: each mutant must break the property the real function
 # was just shown to hold.
 $real = ${function:Sync-VhdToImg}.ToString()
