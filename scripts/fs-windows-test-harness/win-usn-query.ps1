@@ -63,7 +63,7 @@ function Get-JournalAnswer([string]$Volume) {
 $Vhd = Get-VhdPathFor -ImagePath $ImagePath
 
 try {
-    $state = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag
+    $state = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag -Disposable:(-not $KeepImageBool)
     $letter = Mount-VhdAndGetLetter -Vhd $state.Vhd
     $volume = "${letter}:"
 

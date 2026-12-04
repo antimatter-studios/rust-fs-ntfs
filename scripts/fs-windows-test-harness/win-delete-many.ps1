@@ -93,7 +93,7 @@ New-Item -ItemType Directory -Path $Diag -Force | Out-Null
 $Vhd = Get-VhdPathFor -ImagePath $ImagePath
 
 try {
-    $state  = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag
+    $state  = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag -Disposable:(-not $KeepImageBool)
     $letter = Mount-VhdAndGetLetter -Vhd $state.Vhd
 
     $resultLines = New-Object System.Collections.Generic.List[string]
