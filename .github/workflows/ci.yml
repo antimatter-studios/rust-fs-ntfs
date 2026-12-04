@@ -1867,14 +1867,10 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
-      - name: Cache cargo registry
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-integration-${{ hashFiles('**/Cargo.lock') }}
+      # NO CARGO CACHE. This job had one (registry, git and target, keyed on
+      # Cargo.lock). It missed in all 16 runs from 2026-12-03 to 2026-12-04 and
+      # saved a 445 MB tarball at the end of every one of them, so it cost
+      # writes and post-job time and never saved a build.
       # Fixture toolchain: ntfs-3g ships both mkntfs (format) and ntfs-3g
       # (loop-mount), the only tools the fixture builder needs. ntfs-3g is
       # used ONLY to author the fixtures — the test binary reads the images
