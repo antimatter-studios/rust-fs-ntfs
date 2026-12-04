@@ -211,6 +211,20 @@ fn portable_copy_preserves_holes_and_the_trailing_length() {
 }
 
 #[test]
+fn sparse_oracle_copy_replaces_old_bytes_and_counts_only_written_blocks() {
+    let image = sparse_image(3 * 4096 + 17);
+    write_image_region(&image, 4096, b"oracle").unwrap();
+    let destination = sparse_image(4 * 4096);
+    write_image_region(&destination, 0, b"stale").unwrap();
+    write_image_region(&destination, 3 * 4096, b"stale tail").unwrap();
+
+    let written = common::copy_sparse_oracle_image(&image, &destination).unwrap();
+
+    assert_eq!(written, 4096);
+    common::assert_images_equal(&image, &destination, "replaced oracle image");
+}
+
+#[test]
 fn sparse_copy_never_overwrites_an_existing_destination() {
     let image = sparse_image(19);
     let destination = sparse_image(23);

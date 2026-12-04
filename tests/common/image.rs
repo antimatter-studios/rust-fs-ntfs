@@ -169,6 +169,35 @@ pub fn copy_sparse_portable(
     sparse_copy_impl(source.as_ref(), destination.as_ref(), false)
 }
 
+/// Replace a disposable oracle image and report the payload sent to disk.
+pub fn copy_sparse_oracle_image(
+    source: impl AsRef<Path>,
+    destination: impl AsRef<Path>,
+) -> io::Result<u64> {
+    let mut source = File::open(source)?;
+    let length = source.metadata()?.len();
+    let path = destination.as_ref();
+    let mut destination = open_sparse_destination(
+        path,
+        OpenOptions::new().write(true).create(true).truncate(true),
+    )?;
+    destination.set_len(length)?;
+    let mut buffer = vec![0; IMAGE_CHUNK_SIZE];
+    let written = copy_zero_sparse(&mut source, &mut destination, length, &mut buffer)?;
+    println!(
+        "oracle image copy {}: {written} bytes written, {length} logical bytes",
+        path.display()
+    );
+    Ok(written)
+}
+
+fn open_sparse_destination(path: &Path, options: &OpenOptions) -> io::Result<File> {
+    let file = options.open(path)?;
+    #[cfg(windows)]
+    mark_sparse(&file)?;
+    Ok(file)
+}
+
 fn sparse_copy_impl(source: &Path, destination: &Path, native: bool) -> io::Result<()> {
     #[cfg(not(unix))]
     let _ = native;
@@ -183,12 +212,8 @@ fn sparse_copy_impl(source: &Path, destination: &Path, native: bool) -> io::Resu
         }
     }
     let mut source = File::open(source)?;
-    let mut destination = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(destination)?;
-    #[cfg(windows)]
-    mark_sparse(&destination)?;
+    let mut destination =
+        open_sparse_destination(destination, OpenOptions::new().write(true).create_new(true))?;
     #[cfg(target_os = "linux")]
     if native {
         use std::os::fd::AsRawFd;
@@ -205,7 +230,8 @@ fn sparse_copy_impl(source: &Path, destination: &Path, native: bool) -> io::Resu
     }
     source.seek(SeekFrom::Start(0))?;
     destination.seek(SeekFrom::Start(0))?;
-    copy_zero_sparse(&mut source, &mut destination, length, &mut buffer)
+    copy_zero_sparse(&mut source, &mut destination, length, &mut buffer)?;
+    Ok(())
 }
 
 fn copy_zero_sparse(
@@ -213,26 +239,29 @@ fn copy_zero_sparse(
     destination: &mut File,
     length: u64,
     buffer: &mut [u8],
-) -> io::Result<()> {
+) -> io::Result<u64> {
     let mut remaining = length;
+    let mut written = 0;
     while remaining != 0 {
         let count = remaining.min(buffer.len() as u64) as usize;
         source.read_exact(&mut buffer[..count])?;
-        write_sparse_blocks(destination, &buffer[..count])?;
+        written += write_sparse_blocks(destination, &buffer[..count])?;
         remaining -= count as u64;
     }
-    Ok(())
+    Ok(written)
 }
 
-fn write_sparse_blocks(destination: &mut File, bytes: &[u8]) -> io::Result<()> {
+fn write_sparse_blocks(destination: &mut File, bytes: &[u8]) -> io::Result<u64> {
+    let mut written = 0;
     for block in bytes.chunks(4096) {
         if block.iter().all(|&byte| byte == 0) {
             destination.seek(SeekFrom::Current(block.len() as i64))?;
         } else {
             destination.write_all(block)?;
+            written += block.len() as u64;
         }
     }
-    Ok(())
+    Ok(written)
 }
 
 /// Decode gzip to a fresh sparse image, including a hole for any zero-filled tail.
