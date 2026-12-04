@@ -858,15 +858,16 @@ impl ListedFile {
         Ok(out)
     }
 
-    /// The namespace of the file's `$FILE_NAME` called `name`, in whichever
-    /// record holds it, base or extension (#785).
-    pub(crate) fn file_name_namespace(&self, name: &str) -> Option<u8> {
+    /// The namespace of the file's `$FILE_NAME` called `name` in directory
+    /// `parent_rec`, in whichever record holds it, base or extension (#785).
+    pub(crate) fn file_name_namespace(&self, parent_rec: u64, name: &str) -> Option<u8> {
         self.segments.iter().find_map(|segment| {
-            crate::write::find_file_name_by_name(&segment.bytes, name).map(|(_, ns)| ns)
+            crate::write::find_file_name_by_name(&segment.bytes, parent_rec, name).map(|(_, ns)| ns)
         })
     }
 
-    /// Rename the `$FILE_NAME`s that name the file `old` with `rename`, in
+    /// Rename the `$FILE_NAME`s that name the file `old` in directory
+    /// `parent_rec` (never its name in another directory, #1495) with `rename`, in
     /// whichever record holds each (#780). Windows keeps names in extension
     /// records too, so every record the list names is searched. A name its
     /// record has no room for once renamed is taken out with its entry and
@@ -875,6 +876,7 @@ impl ListedFile {
     pub(crate) fn rename_file_name<T: BlockIo + ?Sized>(
         &mut self,
         io: &mut T,
+        parent_rec: u64,
         old: &str,
         rename: impl Fn(&mut [u8]) -> Result<(), Error>,
         moved: impl Fn(u8) -> Result<Vec<u8>, Error>,
@@ -883,7 +885,7 @@ impl ListedFile {
         let mut index = 0;
         while index < self.segments.len() {
             let Some((loc, namespace)) =
-                crate::write::find_file_name_by_name(&self.segments[index].bytes, old)
+                crate::write::find_file_name_by_name(&self.segments[index].bytes, parent_rec, old)
             else {
                 index += 1;
                 continue;

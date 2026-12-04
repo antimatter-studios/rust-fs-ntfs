@@ -1857,9 +1857,15 @@ fn rename_same_length_unstamped_io<T: BlockIo + ?Sized>(
     if let Err(e) = rename_file_name_io(
         io,
         file_rec,
+        parent_rec,
         &current_basename,
         |record| {
-            index_io::rename_filename_attribute_same_length(record, &current_basename, new_name)
+            index_io::rename_filename_attribute_same_length_under(
+                record,
+                parent_rec,
+                &current_basename,
+                new_name,
+            )
         },
         nothing_to_move,
     ) {
@@ -2097,8 +2103,13 @@ fn rename_into_new_index_slot_io<T: BlockIo + ?Sized>(
             rename_file_name_io(
                 io,
                 file_rec,
+                parent_rec,
                 old,
-                |record| index_io::rename_filename_attribute_same_length(record, old, new),
+                |record| {
+                    index_io::rename_filename_attribute_same_length_under(
+                        record, parent_rec, old, new,
+                    )
+                },
                 nothing_to_move,
             )
         },
@@ -9141,7 +9152,8 @@ pub fn move_to_io<T: BlockIo + ?Sized>(
     // DOS, both indexed in the old directory. Moving one would leave the
     // other behind there. A WIN32 name with no alias, which Windows writes
     // with short names off, moves like any other.
-    let namespace = file_name_namespace_io(io, file_rec, &file_record_bytes, &old_basename)?;
+    let namespace =
+        file_name_namespace_io(io, file_rec, &file_record_bytes, old_parent, &old_basename)?;
     if namespace == Some(DOS_NAMESPACE)
         || has_dos_name_io(io, file_rec, &file_record_bytes, old_parent)?
     {
@@ -9309,7 +9321,9 @@ fn rename_replace_unstamped_io<T: BlockIo + ?Sized>(
     // with the record for one half of a WIN32 + DOS pair (#492). The name
     // may be held in an extension record, so it is looked for there too
     // (#785).
-    if let Some(old) = file_name_namespace_io(io, file_rec, &file_record_bytes, &old_basename)? {
+    if let Some(old) =
+        file_name_namespace_io(io, file_rec, &file_record_bytes, parent_rec, &old_basename)?
+    {
         index_io::set_entry_namespace(
             &mut new_entry_bytes,
             crate::record_build::fn_namespace_after_rename(old, new_basename),
@@ -9361,6 +9375,7 @@ fn rename_replace_unstamped_io<T: BlockIo + ?Sized>(
                 rename_file_name_io(
                     io,
                     file_rec,
+                    parent_rec,
                     &old_basename,
                     |record| {
                         replace_file_name_with_new_name(
@@ -9416,6 +9431,7 @@ fn rename_replace_unstamped_io<T: BlockIo + ?Sized>(
     if let Err(step_two) = rename_file_name_io(
         io,
         file_rec,
+        parent_rec,
         &old_basename,
         |record| {
             replace_file_name_with_new_name(
@@ -9569,34 +9585,39 @@ fn replace_existing_dest_io<T: BlockIo + ?Sized>(
     Ok(ReplaceDisposition::RemovedDestination)
 }
 
-/// The namespace of `record`'s `$FILE_NAME` called `name`, if it has one.
-fn file_name_namespace(record: &[u8], name: &str) -> Option<u8> {
-    find_file_name_by_name(record, name).map(|(_, namespace)| namespace)
+/// The namespace of `record`'s `$FILE_NAME` called `name` in directory
+/// `parent_rec`, if it has one.
+fn file_name_namespace(record: &[u8], parent_rec: u64, name: &str) -> Option<u8> {
+    find_file_name_by_name(record, parent_rec, name).map(|(_, namespace)| namespace)
 }
 
-/// The namespace of the file's `$FILE_NAME` called `name`, read from `record`,
-/// its base record, or from the extension record that holds it when the
-/// file has an `$ATTRIBUTE_LIST` (#785).
+/// The namespace of the file's `$FILE_NAME` called `name` in directory
+/// `parent_rec`, read from `record`, its base record, or from the extension
+/// record that holds it when the file has an `$ATTRIBUTE_LIST` (#785).
 fn file_name_namespace_io<T: BlockIo + ?Sized>(
     io: &mut T,
     file_rec: u64,
     record: &[u8],
+    parent_rec: u64,
     name: &str,
 ) -> Result<Option<u8>, Error> {
-    if let Some(namespace) = file_name_namespace(record, name) {
+    if let Some(namespace) = file_name_namespace(record, parent_rec, name) {
         return Ok(Some(namespace));
     }
     if attr_io::find_attribute(record, AttrType::AttributeList, None).is_none() {
         return Ok(None);
     }
     let listed = crate::attr_list::ListedFile::open(io, file_rec)?;
-    Ok(listed.file_name_namespace(name))
+    Ok(listed.file_name_namespace(parent_rec, name))
 }
 
-/// The first `$FILE_NAME` in `record` whose name is `name`, and its
-/// namespace.
+/// The first `$FILE_NAME` in `record` whose name is `name` and whose parent
+/// is directory record `parent_rec`, and its namespace. A file with hard
+/// links can be called `name` in two directories, so the name alone does
+/// not say which `$FILE_NAME` is meant (#1495).
 pub(crate) fn find_file_name_by_name(
     record: &[u8],
+    parent_rec: u64,
     name: &str,
 ) -> Option<(attr_io::AttrLocation, u8)> {
     let wanted: Vec<u16> = name.encode_utf16().collect();
@@ -9605,8 +9626,12 @@ pub(crate) fn find_file_name_by_name(
         .find_map(|loc| {
             let value = loc.attr_offset + loc.resident_value_offset? as usize;
             let len = loc.resident_value_length? as usize;
+            let parent = u64::from_le_bytes(record.get(value..value + 8)?.try_into().ok()?);
             let name_length = *record.get(value + 0x40)? as usize;
-            if len < 0x42 + name_length * 2 || name_length != wanted.len() {
+            if parent & 0x0000_FFFF_FFFF_FFFF != parent_rec
+                || len < 0x42 + name_length * 2
+                || name_length != wanted.len()
+            {
                 return None;
             }
             let cur: Vec<u16> = record
@@ -9619,13 +9644,14 @@ pub(crate) fn find_file_name_by_name(
         })
 }
 
-/// Rename the file's own `$FILE_NAME` named `old` with `rename`. A file
-/// with an `$ATTRIBUTE_LIST` may hold the name in an extension record, so
-/// its rename goes through the list, and a name that no longer fits its
-/// record is `moved` through it (#780).
+/// Rename the file's own `$FILE_NAME` named `old` in directory `parent_rec`
+/// with `rename`. A file with an `$ATTRIBUTE_LIST` may hold the name in an
+/// extension record, so its rename goes through the list, and a name that
+/// no longer fits its record is `moved` through it (#780).
 fn rename_file_name_io<T: BlockIo + ?Sized>(
     io: &mut T,
     file_rec: u64,
+    parent_rec: u64,
     old: &str,
     rename: impl Fn(&mut [u8]) -> Result<(), Error>,
     moved: impl Fn(u8) -> Result<Vec<u8>, Error>,
@@ -9635,7 +9661,7 @@ fn rename_file_name_io<T: BlockIo + ?Sized>(
         return update_mft_record_io(io, file_rec, rename);
     }
     let mut listed = crate::attr_list::ListedFile::open(io, file_rec)?;
-    if let Err(e) = listed.rename_file_name(io, old, rename, moved) {
+    if let Err(e) = listed.rename_file_name(io, parent_rec, old, rename, moved) {
         return Err(listed.abandon(io, e));
     }
     listed.commit(io)
@@ -9699,6 +9725,17 @@ fn replace_file_name_with_new_name(
                 None => continue,
             };
             let data_start = loc.attr_offset + val_off;
+            // Only the name in this directory: a hard link can have the
+            // same name in another one, and renaming that too wrote this
+            // directory over its parent (#1495).
+            let parent = u64::from_le_bytes(
+                record[data_start..data_start + 8]
+                    .try_into()
+                    .expect("eight bytes"),
+            );
+            if parent & 0x0000_FFFF_FFFF_FFFF != parent_reference & 0x0000_FFFF_FFFF_FFFF {
+                continue;
+            }
             let name_length_byte = record[data_start + 0x40] as usize;
             if name_length_byte != old_utf16.len() {
                 continue;
