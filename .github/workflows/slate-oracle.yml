@@ -119,16 +119,42 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - name: Sample initial guest disk write counters
+        shell: pwsh
+        run: ./test-disks/slate-guest-writes.ps1 -Start -Phase checkout
       # The contracts below grade scratch volumes of their own, not the cases, so one
       # shard runs them.
       - name: Windows namespace and stream manifest contracts (floor 14)
         if: matrix.shard == 0
         shell: pwsh
         run: ./tests/scripts/slate-windows-manifest.ps1
-      - uses: actions/download-artifact@v4
+      - name: Verify disposable VHD setup, cleanup and verdicts
+        if: matrix.shard == 0
+        shell: pwsh
+        run: |
+          ./tests/scripts/slate-disposable-vhd.ps1
+          ./tests/scripts/slate-grade-attempt.ps1
+          ./tests/scripts/slate-sparse-restore.ps1
+          ./test-disks/slate-guest-writes.ps1 -Phase script-contracts
+      - uses: actions/download-artifact@v8
+        id: writer-archive
         with:
           name: slate-writer-cases-${{ github.sha }}
-          path: tmp/writer-input
+          path: tmp/writer-archive
+          skip-decompress: true
+      - name: Restore writer images sparsely
+        shell: pwsh
+        env:
+          WRITER_ARCHIVE_DIR: ${{ steps.writer-archive.outputs.download-path }}
+        run: |
+          ./test-disks/slate-guest-writes.ps1 -Phase writer-download
+          try {
+            $archives = @(Get-ChildItem -LiteralPath $env:WRITER_ARCHIVE_DIR -File)
+            if ($archives.Count -ne 1) { throw 'Expected one downloaded writer ZIP' }
+            ./test-disks/restore-slate-writer.ps1 -Archive $archives[0].FullName -OutDir tmp/writer-input
+          } finally {
+            ./test-disks/slate-guest-writes.ps1 -Phase writer-restore
+          }
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.95.0
@@ -139,6 +165,15 @@ jobs:
           if (-not $vhd) { throw 'IMG_VHD_REF is missing from chores.yml' }
           git clone --depth 1 --branch $vhd https://github.com/antimatter-studios/rust-img-vhd.git $env:RUNNER_TEMP/rust-img-vhd
           cargo install --locked --path $env:RUNNER_TEMP/rust-img-vhd --features cli --bin rust-img-vhd
+          if ($LASTEXITCODE -ne 0) { throw "rust-img-vhd install exited $LASTEXITCODE" }
+          ./test-disks/slate-guest-writes.ps1 -Phase vhd-tool-install
+      - name: Verify sparse restore and dynamic VHD attachment in Windows PowerShell
+        if: matrix.shard == 0
+        shell: powershell
+        run: |
+          ./tests/scripts/slate-sparse-restore.ps1
+          ./tests/scripts/slate-dynamic-vhd.ps1
+          ./test-disks/slate-guest-writes.ps1 -Phase windows-powershell-contracts
       # The contracts' scratch volume goes through rust-img-vhd, so after it.
       - name: Windows cluster allocation contracts (floor 15)
         if: matrix.shard == 0
@@ -147,12 +182,17 @@ jobs:
       - name: Windows security descriptor contracts (floor 17)
         if: matrix.shard == 0
         shell: pwsh
-        run: ./tests/scripts/slate-windows-acl.ps1
+        run: |
+          ./tests/scripts/slate-windows-acl.ps1
+          ./test-disks/slate-guest-writes.ps1 -Phase windows-fixture-contracts
       - name: Build the test-opt CLI
         shell: bash
         env:
           CARGO_BUILD_JOBS: 2
         run: cargo build --locked --profile test-opt --features cli --bin rust-fs-ntfs
+      - name: Sample guest writes after the NTFS CLI build
+        shell: pwsh
+        run: ./test-disks/slate-guest-writes.ps1 -Phase ntfs-cli-build
       - name: Format the cases and grade each with Windows chkdsk
         shell: pwsh
         run: >-
@@ -164,6 +204,11 @@ jobs:
           -LabSource tmp/writer-input/slate-writer/lab-source/slate-write-lab-source.img
           -Shard ${{ matrix.shard }}
           -Shards 3
+          -MoveWriterInputs -TrackGuestWrites
+      - name: Sample guest writes after grading
+        if: always()
+        shell: pwsh
+        run: ./test-disks/slate-guest-writes.ps1 -Phase grading-end
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -182,6 +227,10 @@ jobs:
             tmp/slate-oracle/windows-read-diag/
           if-no-files-found: error
           retention-days: 7
+      - name: Sample guest writes after artifact upload
+        if: always()
+        shell: pwsh
+        run: ./test-disks/slate-guest-writes.ps1 -Phase evidence-upload
 
   slate-check-gate:
     needs: [writer-cases, windows-cases]
