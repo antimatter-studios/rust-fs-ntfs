@@ -961,6 +961,11 @@ jobs:
     # the 30-minute limit at step 28 of 34. Allow cold Rust builds and every
     # native capture while keeping the whole job bounded.
     timeout-minutes: 45
+    env:
+      # Keep the dev profile's checks and target/debug paths. Debug symbols
+      # consume disk and linker memory for every native oracle binary.
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_BUILD_JOBS: '2'
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
@@ -976,7 +981,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-${{ runner.arch }}-fixtures-cargo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-native-fixtures-no-debuginfo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
       - name: Check out rust-fs-core at the sibling pin
         shell: bash
         run: |
@@ -1299,7 +1304,7 @@ jobs:
           $m = Get-Content -Raw $env:NTFS_I30_SLACK_MANIFEST | ConvertFrom-Json
           $h = (Get-FileHash $env:NTFS_I30_SLACK_IMAGE -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($h -ne $m.image_sha256) { throw "image $h is not the captured $($m.image_sha256)" }
-          cargo test --profile test-opt --locked --lib --features windows-i30-oracle index_slack::windows_capture
+          cargo test --locked --lib --features windows-i30-oracle index_slack::windows_capture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # The capture writes its manifest and raw-scan diagnostic before it
       # judges PRECONDITION i30-raw-deleted-candidate, so a failed capture or

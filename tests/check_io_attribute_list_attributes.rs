@@ -25,7 +25,10 @@ fn copy(tag: &str) -> (PathBuf, u64, Vec<u8>) {
         "run test-disks/build-windows-native-read-fixtures.ps1 on Windows"
     );
     let img = image(tag);
-    std::fs::copy(fixture, &img).unwrap();
+    if img.exists() {
+        std::fs::remove_file(&img).expect("remove an earlier run's retained copy");
+    }
+    common::copy_sparse(fixture, &img).expect("copy the fixture");
     let mut io = PathIo::open_ro(&img).unwrap();
     let base = write::resolve_path_to_record_number_io(&mut io, "/many.bin").unwrap();
     let list = read::read_attribute_value(&mut io, base, AttrType::AttributeList, None).unwrap();
