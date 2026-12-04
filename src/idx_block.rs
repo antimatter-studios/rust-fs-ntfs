@@ -38,23 +38,18 @@ pub struct IndexAllocation {
 impl IndexAllocation {
     /// Returns VCNs of allocated INDX blocks.
     pub fn allocated_block_vcns(&self) -> Vec<u64> {
-        let mut out = Vec::new();
-        let blocks_per_byte = 8;
-        for (byte_idx, byte) in self.bitmap.iter().enumerate() {
-            for bit in 0..8u32 {
-                if byte & (1 << bit) != 0 {
-                    let vcn = (byte_idx as u64 * blocks_per_byte as u64 + bit as u64)
-                        * self.block_size
-                        / self.params.cluster_size;
-                    // Each INDX block starts at `block_index * block_size`,
-                    // which in VCN units = block_index * (block_size / cluster_size).
-                    // But since block_size can differ from cluster_size, we
-                    // emit block _start_ VCN.
-                    out.push(vcn);
-                }
-            }
-        }
-        out
+        self.allocated_block_indices()
+            .map(|block| block * self.block_size / self.params.cluster_size)
+            .collect()
+    }
+
+    /// The bitmap addresses blocks by ordinal, including blocks sharing a cluster.
+    pub(crate) fn allocated_block_indices(&self) -> impl Iterator<Item = u64> + '_ {
+        self.bitmap.iter().enumerate().flat_map(|(index, &byte)| {
+            (0..8u64)
+                .filter(move |bit| byte & (1 << bit) != 0)
+                .map(move |bit| index as u64 * 8 + bit)
+        })
     }
 }
 
@@ -212,7 +207,8 @@ pub(crate) fn load_index_io<T: BlockIo + ?Sized>(
 /// this used to pass `u64::MAX`, which left `cluster_span` bounding
 /// against the volume alone -- the weaker of the two limits it applies.
 pub fn vcn_to_disk_offset(ia: &IndexAllocation, vcn: u64, device_bytes: u64) -> Result<u64, Error> {
-    check_declared_block_extent(ia, vcn)?;
+    check_declared_block_extent(ia, index_vcn_offset(ia, vcn)?)
+        .map_err(|error| error.context(format!("index block at VCN {vcn}")))?;
     let run = ia
         .runs
         .iter()
@@ -263,14 +259,18 @@ struct MappedChunk {
     len: usize,
 }
 
-fn check_declared_block_extent(ia: &IndexAllocation, vcn: u64) -> Result<(), Error> {
-    let end = vcn
-        .checked_mul(ia.params.cluster_size)
-        .and_then(|start| start.checked_add(ia.block_size))
-        .ok_or_else(|| Error::io(format!("index block at VCN {vcn} has no byte end")))?;
+fn index_vcn_offset(ia: &IndexAllocation, vcn: u64) -> Result<u64, Error> {
+    vcn.checked_mul(ia.params.cluster_size)
+        .ok_or_else(|| Error::io(format!("index block at VCN {vcn} has no byte offset")))
+}
+
+fn check_declared_block_extent(ia: &IndexAllocation, offset: u64) -> Result<(), Error> {
+    let end = offset
+        .checked_add(ia.block_size)
+        .ok_or_else(|| Error::io(format!("index block at byte {offset} has no byte end")))?;
     if end > ia.data_length {
         return Err(Error::io(format!(
-            "index block at VCN {vcn} ends at byte {end}, past $INDEX_ALLOCATION length {}",
+            "index block at byte {offset} ends at byte {end}, past $INDEX_ALLOCATION length {}",
             ia.data_length
         )));
     }
@@ -282,10 +282,10 @@ fn check_declared_block_extent(ia: &IndexAllocation, vcn: u64) -> Result<(), Err
 /// any I/O, so a missing or sparse tail cannot leave a write half-finished.
 fn map_indx_block(
     ia: &IndexAllocation,
-    vcn: u64,
+    offset: u64,
     device_bytes: u64,
 ) -> Result<Vec<MappedChunk>, Error> {
-    check_declared_block_extent(ia, vcn)?;
+    check_declared_block_extent(ia, offset)?;
     let cluster_size = ia.params.cluster_size;
     if cluster_size == 0 {
         return Err(Error::io("$INDEX_ALLOCATION has a zero-byte cluster size"));
@@ -300,10 +300,10 @@ fn map_indx_block(
     let mut cursor = 0usize;
 
     while cursor < block_len {
-        let logical_cluster = vcn
-            .checked_add(cursor as u64 / cluster_size)
-            .ok_or_else(|| Error::io(format!("an index block at VCN {vcn} has no end")))?;
-        let byte_in_cluster = cursor as u64 % cluster_size;
+        // The entire byte range was checked above, including the end.
+        let logical_offset = offset + cursor as u64;
+        let logical_cluster = logical_offset / cluster_size;
+        let byte_in_cluster = logical_offset % cluster_size;
         let run = ia
             .runs
             .iter()
@@ -366,9 +366,9 @@ fn map_indx_block(
 fn read_raw_indx_block_io<T: BlockIo + ?Sized>(
     io: &mut T,
     ia: &IndexAllocation,
-    vcn: u64,
+    offset: u64,
 ) -> Result<(Vec<u8>, Vec<MappedChunk>), Error> {
-    let chunks = map_indx_block(ia, vcn, io.size())?;
+    let chunks = map_indx_block(ia, offset, io.size())?;
     let mut block = vec![0u8; ia.block_size as usize];
     for chunk in &chunks {
         io.read_exact_at(
@@ -412,10 +412,30 @@ pub(crate) fn read_indx_block_mapped_io<T: BlockIo + ?Sized>(
     ia: &IndexAllocation,
     vcn: u64,
 ) -> Result<(Vec<u8>, Vec<BlockExtent>), Error> {
-    let (mut buf, chunks) = read_raw_indx_block_io(io, ia, vcn)?;
+    read_indx_block_at_io(io, ia, index_vcn_offset(ia, vcn)?)
+}
+
+/// Read the block at a bitmap ordinal, even when several blocks occupy one cluster.
+pub(crate) fn read_allocated_indx_block_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    ia: &IndexAllocation,
+    block: u64,
+) -> Result<Vec<u8>, Error> {
+    let offset = block
+        .checked_mul(ia.block_size)
+        .ok_or_else(|| Error::io(format!("index block {block} has no byte offset")))?;
+    read_indx_block_at_io(io, ia, offset).map(|(block, _)| block)
+}
+
+fn read_indx_block_at_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    ia: &IndexAllocation,
+    offset: u64,
+) -> Result<(Vec<u8>, Vec<BlockExtent>), Error> {
+    let (mut buf, chunks) = read_raw_indx_block_io(io, ia, offset)?;
     if &buf[0..4] != b"INDX" {
         return Err(Error::io(format!(
-            "block at VCN {vcn} (disk {:#x}) is not an INDX record: {:02x?}",
+            "block at byte {offset} (disk {:#x}) is not an INDX record: {:02x?}",
             chunks[0].disk_offset,
             &buf[0..4]
         )));
@@ -458,7 +478,7 @@ where
     T: BlockIo + ?Sized,
     F: FnOnce(&mut [u8]) -> Result<(), Error>,
 {
-    let (previous, chunks) = read_raw_indx_block_io(io, ia, vcn)?;
+    let (previous, chunks) = read_raw_indx_block_io(io, ia, index_vcn_offset(ia, vcn)?)?;
     let mut block = previous.clone();
     apply_fixup_on_read_magic(&mut block, ia.params.bytes_per_sector, b"INDX")?;
     mutate(&mut block)?;
@@ -518,7 +538,7 @@ pub(crate) fn write_indx_block_io<T: BlockIo + ?Sized>(
             ia.block_size
         )));
     }
-    let chunks = map_indx_block(ia, vcn, io.size())?;
+    let chunks = map_indx_block(ia, index_vcn_offset(ia, vcn)?, io.size())?;
     let mut block = clean.to_vec();
     apply_fixup_on_write_magic(&mut block, ia.params.bytes_per_sector, b"INDX")?;
     for chunk in &chunks {
