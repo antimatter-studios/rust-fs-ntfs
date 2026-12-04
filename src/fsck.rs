@@ -56,7 +56,7 @@
 //! C ABI `fs_ntfs_fsck_with_callbacks` for the external entry point.
 
 use crate::error::{Error, Kind};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -1355,6 +1355,7 @@ impl FileNameLinks {
         use crate::read::{FIRST_LISTED_RECORD, ROOT_RECORD_NUMBER};
 
         let base_reference = u64_le(rec, REC_BASE_REFERENCE);
+        let reference = record | (u64::from(record_sequence(rec)) << 48);
         if base_reference == 0
             && record_flags(rec) & MFT_FLAG_DIRECTORY != 0
             && (record == ROOT_RECORD_NUMBER
@@ -1366,11 +1367,11 @@ impl FileNameLinks {
                 )
                 .is_some())
         {
-            self.directories.push(record);
+            self.directories.push(reference);
         }
 
         let file_reference = if base_reference == 0 {
-            record | (u64::from(record_sequence(rec)) << 48)
+            reference
         } else {
             base_reference
         };
@@ -1395,7 +1396,7 @@ impl FileNameLinks {
             let Some(name) = value.get(0x42..0x42 + usize::from(units) * 2) else {
                 continue;
             };
-            let parent = u64_le(value, 0) & RECORD_NUMBER_MASK;
+            let parent = u64_le(value, 0);
             self.by_parent
                 .entry(parent)
                 .or_default()
@@ -1404,30 +1405,48 @@ impl FileNameLinks {
     }
 
     fn check<T: FsckIo>(mut self, io: &mut T, findings: &mut Vec<CheckFinding>) {
-        for parent in self.directories {
-            let mut names = self.by_parent.remove(&parent).unwrap_or_default();
-            if let Err(error) = check_directory_links(io, parent, &mut names, findings) {
+        let unreadable: BTreeSet<u64> = findings
+            .iter()
+            .filter_map(|finding| match finding {
+                CheckFinding::BadRecord { record, .. } => Some(*record),
+                _ => None,
+            })
+            .collect();
+        for reference in self.directories {
+            let parent = reference & RECORD_NUMBER_MASK;
+            let mut names = self.by_parent.remove(&reference).unwrap_or_default();
+            if let Err(error) = check_directory_links(io, parent, &mut names, &unreadable, findings)
+            {
                 findings.push(CheckFinding::DirectoryIndexUnreadable {
                     parent,
                     reason: error.to_string(),
                 });
             } else {
-                report_unindexed_names(parent, names, findings);
+                report_unindexed_names(parent, names, &unreadable, findings);
             }
         }
-        // A parent reference to a free record or a non-directory also
-        // cannot have an index entry for the name.
-        for (parent, names) in self.by_parent {
-            report_unindexed_names(parent, names, findings);
+        // These references name a free slot, a non-directory, or an older
+        // directory sequence. An unreadable slot already has a BadRecord.
+        for (reference, names) in self.by_parent {
+            let parent = reference & RECORD_NUMBER_MASK;
+            if !unreadable.contains(&parent) {
+                report_unindexed_names(parent, names, &unreadable, findings);
+            }
         }
     }
 }
 
-fn report_unindexed_names(parent: u64, names: DirectoryNames, findings: &mut Vec<CheckFinding>) {
+fn report_unindexed_names(
+    parent: u64,
+    names: DirectoryNames,
+    unreadable: &BTreeSet<u64>,
+    findings: &mut Vec<CheckFinding>,
+) {
     for ((reference, name), indexed) in names {
-        if !indexed {
+        let record = reference & RECORD_NUMBER_MASK;
+        if !indexed && !unreadable.contains(&record) {
             findings.push(CheckFinding::FileNameMissingIndexEntry {
-                record: reference & RECORD_NUMBER_MASK,
+                record,
                 parent,
                 name: display_link_name(&name),
             });
@@ -1448,16 +1467,20 @@ fn check_directory_links<T: FsckIo>(
     io: &mut T,
     parent: u64,
     names: &mut DirectoryNames,
+    unreadable: &BTreeSet<u64>,
     findings: &mut Vec<CheckFinding>,
 ) -> Result<(), Error> {
+    use crate::mkfs::stream::I30;
     use crate::{idx_block, index_io};
 
-    let (_, directory) = crate::read::read_directory_record_io(io, parent)?;
+    let (_, _, directory, _) =
+        crate::read::locate_attribute(io, parent, AttrType::IndexRoot, Some(I30))?
+            .ok_or_else(|| Error::io("$INDEX_ROOT:$I30 not found"))?;
     // Compare exact UTF-16 and the full target reference. An entry for a
     // free record or a previous occupant of its slot has no matching name.
     let mut compare = |reference, name: &[u8], _, _| {
         let record = reference & RECORD_NUMBER_MASK;
-        if record < crate::read::FIRST_LISTED_RECORD {
+        if record < crate::read::FIRST_LISTED_RECORD || unreadable.contains(&record) {
             return;
         }
         if let Some(indexed) = names.get_mut(&(reference, name.to_vec())) {
@@ -1474,7 +1497,7 @@ fn check_directory_links<T: FsckIo>(
     if index_io::index_root_flags(&directory)
         .is_some_and(|flags| flags & index_io::IH_FLAG_HAS_SUBNODES != 0)
     {
-        let allocation = idx_block::load_for_directory_io(io, parent)?;
+        let allocation = idx_block::load_for_directory_check_io(io, parent, &directory)?;
         for ordinal in allocation.allocated_block_indices() {
             let block = idx_block::read_allocated_indx_block_io(io, &allocation, ordinal)?;
             index_io::visit_indx_block_entries(&block, &mut compare)?;
@@ -2618,6 +2641,71 @@ mod tests {
         )
         .expect("format_filesystem");
         dev
+    }
+
+    #[test]
+    fn a_directory_with_a_split_index_allocation_checks_clean() {
+        use crate::attr_list::ListedFile;
+        use crate::data_runs::{encode_runs, DataRun};
+        use crate::mkfs::stream::I30;
+        use crate::record_build::build_nonresident_attribute;
+
+        let mut io = fresh_dev();
+        let parent = crate::write::mkdir_io(&mut io, "/", "d").unwrap();
+        for n in 0..90 {
+            crate::write::create_file_io(
+                &mut io,
+                "/d",
+                &format!("long-name-for-a-spilled-directory-{n:03}"),
+            )
+            .unwrap();
+        }
+        let allocation = crate::idx_block::load_for_directory_io(&mut io, parent).unwrap();
+        let clusters: Vec<_> = allocation
+            .runs
+            .iter()
+            .flat_map(|run| {
+                let start = run.lcn.unwrap();
+                start..start + run.length
+            })
+            .collect();
+        assert!(clusters.len() > 1);
+        assert!(check_io(&mut io).unwrap().findings.is_empty());
+
+        // Re-describe the same clusters as two extents in extension records.
+        // The index entries and their block offsets stay exactly as written.
+        let mut listed = ListedFile::open(&mut io, parent).unwrap();
+        listed.remove(AttrType::IndexAllocation, I30).unwrap();
+        let cluster_size = allocation.params.cluster_size;
+        let instance = 0x100;
+        for (start_vcn, lcns) in [(0u64, &clusters[..1]), (1, &clusters[1..])] {
+            let runs: Vec<_> = lcns
+                .iter()
+                .enumerate()
+                .map(|(vcn, &lcn)| DataRun {
+                    starting_vcn: vcn as u64,
+                    length: 1,
+                    lcn: Some(lcn),
+                })
+                .collect();
+            let pairs = encode_runs(&runs).unwrap();
+            let mut segment = build_nonresident_attribute(
+                AttrType::IndexAllocation as u32,
+                Some(I30),
+                instance,
+                allocation.data_length,
+                clusters.len() as u64 * cluster_size,
+                allocation.data_length,
+                (start_vcn + lcns.len() as u64 - 1) as i64,
+                &pairs,
+            )
+            .unwrap();
+            segment[0x10..0x18].copy_from_slice(&start_vcn.to_le_bytes());
+            listed.add_extent(&mut io, segment, instance).unwrap();
+        }
+        listed.commit(&mut io).unwrap();
+        let report = check_io(&mut io).unwrap();
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
     }
 
     // --- is_dirty_io -------------------------------------------------------
