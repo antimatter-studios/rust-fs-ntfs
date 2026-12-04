@@ -1057,6 +1057,15 @@ jobs:
           core_ref="$(sed -n 's/^  FS_CORE_REF: *//p' chores.yml | tr -d '\r')"
           git clone --quiet --depth 1 --branch "$core_ref" \
             https://github.com/antimatter-studios/rust-fs-core.git ../rust-fs-core
+      # include/fs_ntfs.h as MSVC lays it out on Windows x86_64 equals the
+      # Rust #[repr(C)] types (#1464): src/c_abi_layout.rs builds the probe
+      # with cl.exe through vcvars64.bat. The filter must run both tests.
+      - name: C header layout matches MSVC on Windows x86_64
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --profile test-opt --locked --lib c_abi_layout 2>&1 | tee c-abi-layout.log
+          grep -q 'test result: ok. 2 passed' c-abi-layout.log
       - name: Compare Windows descriptors and verify retained evidence
         shell: bash
         timeout-minutes: 10
