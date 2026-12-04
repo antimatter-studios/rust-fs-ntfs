@@ -18,6 +18,17 @@ impl UnsyncedIo {
             pending_writes: 0,
         })
     }
+
+    #[track_caller]
+    pub fn assert_saved(&self) {
+        assert_eq!(self.pending_writes, 0, "writes without a save request");
+    }
+
+    /// Persist the scratch image before handing it to an independent reader.
+    pub fn persist(&mut self) -> Result<(), String> {
+        self.assert_saved();
+        self.inner.sync()
+    }
 }
 
 impl BlockIo for UnsyncedIo {
@@ -44,7 +55,7 @@ impl BlockIo for UnsyncedIo {
 impl Drop for UnsyncedIo {
     fn drop(&mut self) {
         if !std::thread::panicking() {
-            assert_eq!(self.pending_writes, 0, "writes without a save request");
+            self.assert_saved();
         }
     }
 }
