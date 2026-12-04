@@ -882,8 +882,19 @@ pub fn replay_logfile_io<T: FsckIo>(io: &mut T) -> Result<ReplayReport, Error> {
         io.write_all_at(at, bytes)
             .map_err(|e| format!("replay $LogFile: write byte {at:#x}: {e}"))?;
     }
+    // A record this replay changed is copied to the mirror. One the log names
+    // and an earlier, stopped replay already wrote is copied only when its
+    // mirror copy differs, which it does when that replay stopped before it.
     for &(record, _) in &plan.mirror_records {
-        crate::mft_io::sync_mftmirr_record_io(io, record)?;
+        if plan
+            .mft_records
+            .iter()
+            .any(|&(changed, _)| changed == record)
+        {
+            crate::mft_io::sync_mftmirr_record_io(io, record)?;
+        } else {
+            crate::mft_io::sync_stale_mftmirr_record_io(io, record)?;
+        }
     }
     io.sync()
         .map_err(|e| format!("replay $LogFile: sync: {e}"))?;
