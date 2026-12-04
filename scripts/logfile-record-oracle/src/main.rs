@@ -48,7 +48,10 @@ fn complete_pair(
     // BTreeMap fixes selection order independent of decoder enumeration.
     for record in by_lsn.values() {
         let links = [record.previous_lsn, record.undo_next_lsn];
+        // The physical proof reads each record whole from a single page, so
+        // a record whose client data continues in the next page is no pair.
         if !matches!(record.body, ntfslog::Body::Update(_))
+            || record.spans_pages()
             || links.contains(&0)
             || record.lsn < oldest_lsn
         {
@@ -61,12 +64,13 @@ fn complete_pair(
                         && target.client == record.client
                         && target.transaction_id == record.transaction_id
                         && matches!(target.body, ntfslog::Body::Update(_))
+                        && !target.spans_pages()
                 })
         }) {
             return Ok(record);
         }
     }
-    Err("independent decoder found no live update record with both links decoded")
+    Err("independent decoder found no live update record with both links decoded, all on single pages")
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
