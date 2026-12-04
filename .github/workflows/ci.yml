@@ -1971,22 +1971,10 @@ jobs:
       # test should lose the attribute. Advisory, because the ones left
       # are known-bad by construction and a permanent red gates nothing
       # and means nothing.
-      # TEST SCRATCH IMAGES ON A TMPFS. Every image a test generates goes
-      # through src/test_scratch.rs and lives only while its test (or its
-      # test program) runs, yet on the runner's disk each was written through
-      # (write_grow alone wrote 707 MiB of them, write_content 400 MiB,
-      # measured locally; both write nothing to disk on a tmpfs).
-      # FS_NTFS_TEST_SCRATCH moves them to
-      # a tmpfs. Its size caps the memory it can take from the job's 4 GiB:
-      # measured locally with four test programs running at once (four test
-      # threads each), the scratch images in use at once peaked at 439 MB.
-      # A test that outgrows it fails with ENOSPC, by name; nothing is skipped.
-      # Large fixture modules and process-wide shared images stay on disk.
-      # FOUR TEST THREADS, because the scratch in use grows with them: libtest
-      # starts one per CPU the pod reports, and the first run of this step
-      # without a cap filled 1 GiB (60 tests failed with ENOSPC, run
-      # 47397572555). The job uses about one core on average (88 CPU-minutes
-      # in 103 minutes), so more threads than four only add scratch.
+      # Keep short-lived scratch in a 1 GiB tmpfs to limit its share of the
+      # job's 4 GiB of memory. Run 47397572555 exhausted that space even
+      # with four workers, so large fixture modules and process-wide shared
+      # images stay on disk. Pin the worker count on runners with more CPUs.
       - name: Test scratch images on a tmpfs
         run: |
           sudo mkdir -p /mnt/fs-ntfs-test-scratch
