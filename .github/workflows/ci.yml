@@ -1472,12 +1472,43 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ runner.os }}-${{ runner.arch }}-fixtures-cargo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+      # The action can exit zero before it sets download-path (actions/download-artifact#454).
       # ntfs-cli-read.sha256.tsv names the files the 4Kn volume holds.
       - name: Download Windows-authored native read fixtures
-        uses: actions/download-artifact@v4
+        id: native-fixtures
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ntfs-windows-native-read-fixtures
           path: test-disks
+      - name: Retry the Windows-authored fixture download once
+        id: retry-native-fixtures
+        if: >-
+          steps.native-fixtures.outcome != 'success' ||
+          steps.native-fixtures.outputs.download-path == '' ||
+          hashFiles('test-disks/ntfs-cli-read.sha256.tsv') == ''
+        timeout-minutes: 3
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ntfs-windows-native-read-fixtures
+          path: test-disks
+      - name: Verify the Windows-authored fixture download
+        shell: pwsh
+        env:
+          NATIVE_FIXTURE_DOWNLOAD_PATH: >-
+            ${{ steps.retry-native-fixtures.outcome == 'skipped' &&
+                steps.native-fixtures.outputs.download-path ||
+                steps.retry-native-fixtures.outputs.download-path }}
+        run: |
+          $manifest = 'test-disks/ntfs-cli-read.sha256.tsv'
+          if (-not (Test-Path -LiteralPath $manifest -PathType Leaf) -or
+              (Get-Item -LiteralPath $manifest).Length -eq 0) {
+            throw "ntfs-windows-native-read-fixtures is missing a nonempty manifest at $manifest"
+          }
+          if (-not $env:NATIVE_FIXTURE_DOWNLOAD_PATH) {
+            throw 'ntfs-windows-native-read-fixtures download exited before reporting completion'
+          }
       - name: The fixture producer has an independent process deadline
         shell: pwsh
         run: python tests/python/test_fixture_process.py

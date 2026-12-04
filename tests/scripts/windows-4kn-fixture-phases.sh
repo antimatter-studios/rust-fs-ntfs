@@ -43,6 +43,26 @@ assert declared and re.findall(r"'([^']+)'", declared.group(1)) == PHASES, \
     'the builder runs exactly one named phase per process'
 
 steps = job['steps']
+artifact = 'ntfs-windows-native-read-fixtures'
+manifest = 'test-disks/ntfs-cli-read.sha256.tsv'
+downloads = [(index, step) for index, step in enumerate(steps)
+             if step.get('with', {}).get('name') == artifact]
+assert len(downloads) == 2, 'the Windows native fixture download must have exactly one retry'
+(first_download, download), (retry_download, retry) = downloads
+assert retry_download == first_download + 1, 'retry before fixture setup'
+assert download.get('continue-on-error') is True, 'an action error must also reach the retry'
+assert not retry.get('continue-on-error'), 'a failing retry must stop the job'
+assert retry['uses'] == download['uses'] and retry['with'] == download['with'], \
+    'the retry must download the same artifact into the same directory'
+for required in (f"steps.{download['id']}.outcome", f"steps.{download['id']}.outputs.download-path",
+                 f"hashFiles('{manifest}')"):
+    assert required in retry['if'], f'the retry must check {required}'
+verify = steps[retry_download + 1]
+assert 'if' not in verify and not verify.get('continue-on-error'), \
+    'the download postcondition must stop the job before fixture setup'
+assert manifest in verify['run'] and 'throw' in verify['run'], \
+    'the download postcondition must fail clearly on a missing manifest'
+
 phase_steps = [(index, step) for index, step in enumerate(steps) if BUILDER in str(step.get('run', ''))]
 ran = [re.search(r'-Phase (\S+)', step['run']).group(1) for _, step in phase_steps]
 assert ran == PHASES, f'every phase is one step, in order: {ran}'
