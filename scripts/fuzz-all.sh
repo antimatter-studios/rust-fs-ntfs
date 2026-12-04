@@ -22,13 +22,59 @@ targets=$(sed -n 's/^name = "\(.*\)"$/\1/p' fuzz/Cargo.toml | tail -n +2)
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/ntfs-fuzz-scratch.XXXXXX")"
 trap 'rm -rf "$scratch"' EXIT
 
-failed=""
+# THREE OUTCOMES, NAMED APART. Run 47263153945 reported "found crashes
+# in: operation_sequence" when the target had only failed to compile,
+# because every non-zero exit went into one list. A crash is a possible
+# data-loss defect; a build error is not, and the report must not let one
+# read as the other. So a target is listed as crashed only when the
+# fuzzer left a reproducer behind; a failure that left none is listed on
+# its own. All three still fail the job.
+not_built=""
+crashed=""
+other=""
+
+# The reproducers a target's directory holds: libFuzzer names each after
+# what it found.
+findings() {
+    [ -d "$1" ] || return 0
+    find "$1" -maxdepth 1 -type f \( -name 'crash-*' -o -name 'timeout-*' \
+        -o -name 'oom-*' -o -name 'leak-*' -o -name 'slow-unit-*' \) | sort
+}
+
+# Whether a run left a reproducer that was not there before it.
+new_finding() {
+    findings "$1" > "$scratch/after"
+    [ -n "$(comm -13 "$scratch/before" "$scratch/after")" ]
+}
+
 for target in $targets; do
     echo "::group::fuzz $target (${budget}s)"
     if [ "$target" = operation_sequence ]; then
-        if ! bash scripts/fuzz-op-sequence.sh "$budget"; then
-            failed="$failed $target"
+        explorer=tmp/op-sequence-model/explorer
+        findings "$explorer" > "$scratch/before"
+        bash scripts/fuzz-op-sequence.sh "$budget"
+        status=$?
+        if [ "$status" -eq 0 ]; then
+            echo "$target: clean"
+        elif [ "$status" -eq 3 ]; then
+            echo "::error::fuzz target '$target' did not build"
+            not_built="$not_built $target"
+        elif new_finding "$explorer"; then
+            echo "::error::fuzz target '$target' found an input that crashed or hung"
+            crashed="$crashed $target"
+        else
+            echo "::error::fuzz target '$target' failed (exit $status) and left no reproducer"
+            other="$other $target"
         fi
+        echo "::endgroup::"
+        continue
+    fi
+
+    # Built on its own first, so a compile error is told apart from what
+    # the fuzzer finds. `fuzz run` reuses this build.
+    if ! cargo +nightly fuzz build "$target"; then
+        echo "::error::fuzz target '$target' did not build"
+        not_built="$not_built $target"
         echo "::endgroup::"
         continue
     fi
@@ -52,20 +98,29 @@ for target in $targets; do
     esac
 
     mkdir -p "$scratch/$target"
-    if cargo +nightly fuzz run "$target" "$scratch/$target" "fuzz/corpus/$seeds" \
-        -- -max_total_time="$budget" -timeout=60 -malloc_limit_mb=768; then
+    findings "fuzz/artifacts/$target" > "$scratch/before"
+    cargo +nightly fuzz run "$target" "$scratch/$target" "fuzz/corpus/$seeds" \
+        -- -max_total_time="$budget" -timeout=60 -malloc_limit_mb=768
+    status=$?
+    if [ "$status" -eq 0 ]; then
         echo "$target: clean"
-    else
+    elif new_finding "fuzz/artifacts/$target"; then
         echo "::error::fuzz target '$target' found an input that crashed or hung"
-        failed="$failed $target"
+        crashed="$crashed $target"
+    else
+        echo "::error::fuzz target '$target' failed (exit $status) and left no reproducer"
+        other="$other $target"
     fi
     echo "::endgroup::"
 done
 
-if [ -n "$failed" ]; then
-    echo "::error::fuzzing found crashes in:$failed"
-    echo "Each reproducer is under fuzz/artifacts/<target>/. Commit it to"
+[ -z "$not_built" ] || echo "::error::fuzzing failed to build:$not_built"
+if [ -n "$crashed" ]; then
+    echo "::error::fuzzing found crashes in:$crashed"
+    echo "Each reproducer is under fuzz/artifacts/<target>/, or for"
+    echo "operation_sequence under tmp/op-sequence-model/explorer/. Commit it to"
     echo "fuzz/corpus/<target>/ so tests/fuzz_decoders.rs replays it from now on."
-    exit 1
 fi
+[ -z "$other" ] || echo "::error::fuzzing failed without a reproducer in:$other"
+[ -z "$not_built$crashed$other" ] || exit 1
 echo "every target ran ${budget}s without finding a crash"
