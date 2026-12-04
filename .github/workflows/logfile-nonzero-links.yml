@@ -2,6 +2,7 @@ name: LogFile nonzero links
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   merge_group:
   push:
     branches: [main]
@@ -20,6 +21,7 @@ permissions:
 jobs:
 
   nonzero-links-gate:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -29,6 +31,7 @@ jobs:
         run: runner-gate pick linux-x64
 
   nonzero-links:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: immutable Windows nonzero link evidence
     needs: nonzero-links-gate
     runs-on: ${{ needs.nonzero-links-gate.outputs.runner }}
