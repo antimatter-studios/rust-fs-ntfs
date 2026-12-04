@@ -1386,11 +1386,13 @@ jobs:
             test-disks/usn-read-probe.wrong-id-control.tsv
           if-no-files-found: warn
           retention-days: 7
-      - name: Upload Windows-authored fixtures
-        uses: actions/upload-artifact@v4
-        with:
-          name: ntfs-windows-native-read-fixtures
-          path: |
+      # The upload's file list, and every file's SHA-256 for the consumers to
+      # check right after their download: download-artifact can report
+      # success with test-disks only partly written (run 47351656101).
+      - name: List the Windows-authored fixtures with their SHA-256
+        id: native-fixture-manifest
+        env:
+          NATIVE_READ_FIXTURES: |
             test-disks/usn-v2-capture.bin
             test-disks/usn-v2-capture.tsv
             test-disks/usn-journal-data.tsv
@@ -1428,6 +1430,13 @@ jobs:
             test-disks/ntfs-ls-recursive.windows.tsv
             test-disks/ntfs-i30-slack.img
             test-disks/ntfs-i30-slack.manifest.json
+        shell: pwsh
+        run: python scripts/fixture-manifest.py write test-disks/ntfs-windows-native-read-fixtures.sha256.tsv --paths-from-env NATIVE_READ_FIXTURES --github-output paths
+      - name: Upload Windows-authored fixtures
+        uses: actions/upload-artifact@v4
+        with:
+          name: ntfs-windows-native-read-fixtures
+          path: ${{ steps.native-fixture-manifest.outputs.paths }}
           if-no-files-found: error
           retention-days: 1
       - name: Upload the change journal measurements
@@ -1495,6 +1504,9 @@ jobs:
         with:
           name: ntfs-windows-native-read-fixtures
           path: test-disks
+      - name: The Windows-authored fixture download is complete
+        shell: pwsh
+        run: python scripts/fixture-manifest.py check test-disks/ntfs-windows-native-read-fixtures.sha256.tsv --artifact ntfs-windows-native-read-fixtures
       - name: The fixture producer has an independent process deadline
         shell: pwsh
         run: python tests/python/test_fixture_process.py
