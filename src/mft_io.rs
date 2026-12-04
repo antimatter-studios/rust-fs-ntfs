@@ -1021,16 +1021,17 @@ pub(crate) fn sync_mftmirr_record_with_io<T: BlockIo + ?Sized>(
     copy_record_to_mirror(io, params, record_number, false)
 }
 
-/// [`sync_mftmirr_record_io`], writing nothing when the mirror's copy of the
-/// record is already byte for byte the record. A `$LogFile` replay uses it for
-/// the records the log names and finds already written: their mirror copy is
-/// stale only when an earlier replay stopped before making it.
-pub fn sync_stale_mftmirr_record_io<T: BlockIo + ?Sized>(
+/// [`sync_mftmirr_record_with_io`], writing nothing when the mirror's copy of
+/// the record is already byte for byte the record. A `$LogFile` replay uses it
+/// for the records the log names and finds already written: their mirror copy
+/// is stale only when an earlier replay stopped before making it. A mirror copy
+/// that cannot be read counts as stale, and is written.
+pub(crate) fn sync_stale_mftmirr_record_with_io<T: BlockIo + ?Sized>(
     io: &mut T,
+    params: &BootParams,
     record_number: u64,
 ) -> Result<(), Error> {
-    let params = read_boot_params_io(io)?;
-    copy_record_to_mirror(io, &params, record_number, true)
+    copy_record_to_mirror(io, params, record_number, true)
 }
 
 fn copy_record_to_mirror<T: BlockIo + ?Sized>(
@@ -1089,8 +1090,7 @@ fn copy_record_to_mirror<T: BlockIo + ?Sized>(
     io.read_exact_at(source_at, &mut raw)?;
     if only_if_stale {
         let mut mirrored = vec![0u8; raw.len()];
-        io.read_exact_at(mirror_at, &mut mirrored)?;
-        if mirrored == raw {
+        if io.read_exact_at(mirror_at, &mut mirrored).is_ok() && mirrored == raw {
             return Ok(());
         }
     }
