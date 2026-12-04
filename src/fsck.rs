@@ -1273,7 +1273,14 @@ pub fn check_io<T: FsckIo>(io: &mut T) -> Result<CheckReport, Error> {
                     every_claim_known &=
                         claims_of(record, &rec, volume_clusters, &mut claims, &mut findings);
                 }
-                check_list_records(io, &bitmap, record, &rec, &mut findings);
+                check_list_records(
+                    io,
+                    &bitmap,
+                    record,
+                    &rec,
+                    &mut file_names.name_extensions,
+                    &mut findings,
+                );
                 check_extension_list(io, record, &rec, &mut findings);
                 check_link_count(record, &rec, &mut findings);
                 if account {
@@ -1347,6 +1354,7 @@ type DirectoryNames = BTreeMap<(u64, Vec<u8>), bool>;
 struct FileNameLinks {
     by_parent: BTreeMap<u64, DirectoryNames>,
     directories: Vec<u64>,
+    name_extensions: BTreeSet<(u64, u64)>,
 }
 
 impl FileNameLinks {
@@ -1412,11 +1420,30 @@ impl FileNameLinks {
                 _ => None,
             })
             .collect();
+        let unknown_names: BTreeSet<u64> = self
+            .name_extensions
+            .into_iter()
+            .filter_map(|(base, extension)| unreadable.contains(&extension).then_some(base))
+            .collect();
         for reference in self.directories {
             let parent = reference & RECORD_NUMBER_MASK;
             let mut names = self.by_parent.remove(&reference).unwrap_or_default();
-            if let Err(error) = check_directory_links(io, parent, &mut names, &unreadable, findings)
-            {
+            if let Err(error) = visit_directory_index_for_check(io, parent, |reference, name| {
+                let record = reference & RECORD_NUMBER_MASK;
+                if record < crate::read::FIRST_LISTED_RECORD || unreadable.contains(&record) {
+                    return false;
+                }
+                if let Some(indexed) = names.get_mut(&(reference, name.to_vec())) {
+                    *indexed = true;
+                } else if !unknown_names.contains(&reference) {
+                    findings.push(CheckFinding::IndexEntryMissingFileName {
+                        record,
+                        parent,
+                        name: display_link_name(name),
+                    });
+                }
+                false
+            }) {
                 findings.push(CheckFinding::DirectoryIndexUnreadable {
                     parent,
                     reason: error.to_string(),
@@ -1463,12 +1490,12 @@ fn display_link_name(name: &[u8]) -> String {
     .collect()
 }
 
-fn check_directory_links<T: FsckIo>(
+/// Visit directory entries from one index node at a time. The visitor
+/// returns true when it has found all the entries it needs.
+fn visit_directory_index_for_check<T: FsckIo>(
     io: &mut T,
     parent: u64,
-    names: &mut DirectoryNames,
-    unreadable: &BTreeSet<u64>,
-    findings: &mut Vec<CheckFinding>,
+    mut visit: impl FnMut(u64, &[u8]) -> bool,
 ) -> Result<(), Error> {
     use crate::mkfs::stream::I30;
     use crate::{idx_block, index_io};
@@ -1476,31 +1503,23 @@ fn check_directory_links<T: FsckIo>(
     let (_, _, directory, _) =
         crate::read::locate_attribute(io, parent, AttrType::IndexRoot, Some(I30))?
             .ok_or_else(|| Error::io("$INDEX_ROOT:$I30 not found"))?;
-    // Compare exact UTF-16 and the full target reference. An entry for a
-    // free record or a previous occupant of its slot has no matching name.
-    let mut compare = |reference, name: &[u8], _, _| {
-        let record = reference & RECORD_NUMBER_MASK;
-        if record < crate::read::FIRST_LISTED_RECORD || unreadable.contains(&record) {
-            return;
-        }
-        if let Some(indexed) = names.get_mut(&(reference, name.to_vec())) {
-            *indexed = true;
-        } else {
-            findings.push(CheckFinding::IndexEntryMissingFileName {
-                record,
-                parent,
-                name: display_link_name(name),
-            });
-        }
-    };
-    index_io::visit_index_root_entries(&directory, &mut compare)?;
-    if index_io::index_root_flags(&directory)
-        .is_some_and(|flags| flags & index_io::IH_FLAG_HAS_SUBNODES != 0)
+    let mut done = false;
+    index_io::visit_index_root_entries(&directory, |reference, name, _, _| {
+        done = done || visit(reference, name);
+    })?;
+    if !done
+        && index_io::index_root_flags(&directory)
+            .is_some_and(|flags| flags & index_io::IH_FLAG_HAS_SUBNODES != 0)
     {
         let allocation = idx_block::load_for_directory_check_io(io, parent, &directory)?;
         for ordinal in allocation.allocated_block_indices() {
             let block = idx_block::read_allocated_indx_block_io(io, &allocation, ordinal)?;
-            index_io::visit_indx_block_entries(&block, &mut compare)?;
+            index_io::visit_indx_block_entries(&block, |reference, name, _, _| {
+                done = done || visit(reference, name);
+            })?;
+            if done {
+                break;
+            }
         }
     }
     Ok(())
@@ -1563,10 +1582,28 @@ fn check_quota_usage<T: FsckIo>(
     use crate::write::{
         QUOTA_CONTROL_OWNER, QUOTA_DATA_BYTES_USED, QUOTA_DATA_FLAGS, QUOTA_FLAG_TRACKING_ENABLED,
     };
-    let quota_rec = match crate::write::resolve_path_to_record_number_io(io, QUOTA_PATH) {
-        Err(e) if e.kind() == Kind::NotFound => return Ok(()),
-        found => found?,
-    };
+    let upcase = crate::upcase::UpcaseTable::load_io(io)?;
+    let mut quota_rec = crate::read::ROOT_RECORD_NUMBER;
+    for component in QUOTA_PATH.trim_start_matches('/').split('/') {
+        let wanted: Vec<_> = component.encode_utf16().collect();
+        let mut child = None;
+        visit_directory_index_for_check(io, quota_rec, |reference, name| {
+            let units: Vec<_> = name
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            if upcase.cmp_names(&wanted, &units).is_eq() {
+                child = Some(reference);
+            }
+            child.is_some()
+        })?;
+        let Some(reference) = child else {
+            return Ok(());
+        };
+        quota_rec = reference & RECORD_NUMBER_MASK;
+        let (_, record) = crate::mft_io::read_mft_record_io(io, quota_rec)?;
+        crate::read::refuse_if_stale(&record, quota_rec, (reference >> 48) as u16, component)?;
+    }
     let field = |data: &[u8], at: usize, n: usize| -> Result<u64, Error> {
         let bytes = data.get(at..at + n).ok_or_else(|| {
             Error::io(format!("{QUOTA_PATH}: a $Q entry of {} bytes", data.len()))
@@ -1719,6 +1756,7 @@ fn check_list_records<T: FsckIo>(
     bitmap: &crate::mft_bitmap::MftBitmap,
     base: u64,
     rec: &[u8],
+    name_extensions: &mut BTreeSet<(u64, u64)>,
     findings: &mut Vec<CheckFinding>,
 ) {
     if u64_le(rec, REC_BASE_REFERENCE) != 0
@@ -1768,6 +1806,13 @@ fn check_list_records<T: FsckIo>(
             ));
         }
         let reference = u64_le(&value, at + LIST_ENTRY_REFERENCE);
+        let holder = reference & RECORD_NUMBER_MASK;
+        if ty == AttrType::FileName as u32 && holder != base {
+            // The list identifies the name attribute's holder and instance,
+            // but its parent and spelling live only in the holder's value.
+            let base_reference = base | (u64::from(crate::mft_io::record_sequence(rec)) << 48);
+            name_extensions.insert((base_reference, holder));
+        }
         if !references.contains(&reference) {
             references.push(reference);
         }
@@ -2639,24 +2684,24 @@ mod tests {
         dev
     }
 
-    #[test]
-    fn a_directory_with_a_split_index_allocation_checks_clean() {
+    fn populated_index(io: &mut MemDev, path: &str) {
+        for n in 0..90 {
+            crate::write::create_file_io(
+                io,
+                path,
+                &format!("long-name-for-a-spilled-directory-{n:03}"),
+            )
+            .unwrap();
+        }
+    }
+
+    fn split_index_allocation(io: &mut MemDev, parent: u64) {
         use crate::attr_list::ListedFile;
         use crate::data_runs::{encode_runs, DataRun};
         use crate::mkfs::stream::I30;
         use crate::record_build::build_nonresident_attribute;
 
-        let mut io = fresh_dev();
-        let parent = crate::write::mkdir_io(&mut io, "/", "d").unwrap();
-        for n in 0..90 {
-            crate::write::create_file_io(
-                &mut io,
-                "/d",
-                &format!("long-name-for-a-spilled-directory-{n:03}"),
-            )
-            .unwrap();
-        }
-        let allocation = crate::idx_block::load_for_directory_io(&mut io, parent).unwrap();
+        let allocation = crate::idx_block::load_for_directory_io(io, parent).unwrap();
         let clusters: Vec<_> = allocation
             .runs
             .iter()
@@ -2666,11 +2711,10 @@ mod tests {
             })
             .collect();
         assert!(clusters.len() > 1);
-        assert!(check_io(&mut io).unwrap().findings.is_empty());
 
         // Re-describe the same clusters as two extents in extension records.
         // The index entries and their block offsets stay exactly as written.
-        let mut listed = ListedFile::open(&mut io, parent).unwrap();
+        let mut listed = ListedFile::open(io, parent).unwrap();
         listed.remove(AttrType::IndexAllocation, I30).unwrap();
         let cluster_size = allocation.params.cluster_size;
         let instance = 0x100;
@@ -2697,11 +2741,123 @@ mod tests {
             )
             .unwrap();
             segment[0x10..0x18].copy_from_slice(&start_vcn.to_le_bytes());
-            listed.add_extent(&mut io, segment, instance).unwrap();
+            listed.add_extent(io, segment, instance).unwrap();
         }
-        listed.commit(&mut io).unwrap();
+        listed.commit(io).unwrap();
+    }
+
+    #[test]
+    fn a_directory_with_a_split_index_allocation_checks_clean() {
+        let mut io = fresh_dev();
+        let parent = crate::write::mkdir_io(&mut io, "/", "d").unwrap();
+        populated_index(&mut io, "/d");
+        assert!(check_io(&mut io).unwrap().findings.is_empty());
+        split_index_allocation(&mut io, parent);
         let report = check_io(&mut io).unwrap();
         assert!(report.findings.is_empty(), "{:?}", report.findings);
+    }
+
+    #[test]
+    fn quota_lookup_reads_a_split_root_index_allocation() {
+        let mut io = fresh_dev();
+        populated_index(&mut io, "/");
+        assert!(check_io(&mut io).unwrap().findings.is_empty());
+        split_index_allocation(&mut io, crate::read::ROOT_RECORD_NUMBER);
+        let report = check_io(&mut io).unwrap();
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+    }
+
+    #[test]
+    fn directory_bitmap_sizes_are_bounded_by_the_index_allocation() {
+        use crate::attr_io::{attr_off, find_attribute};
+        use crate::mkfs::stream::I30;
+
+        let mut io = fresh_dev();
+        let parent = crate::write::mkdir_io(&mut io, "/", "d").unwrap();
+        populated_index(&mut io, "/d");
+        let allocation = crate::idx_block::load_for_directory_io(&mut io, parent).unwrap();
+        crate::write::promote_attribute_to_nonresident_io(
+            &mut io,
+            "/d",
+            AttrType::Bitmap,
+            Some(I30),
+            &allocation.bitmap,
+        )
+        .unwrap();
+        assert!(check_io(&mut io).unwrap().findings.is_empty());
+
+        let valid_size = allocation.bitmap.len() as u64;
+        for (size, initialized) in [
+            (16 * 1024 * 1024u64, valid_size),
+            (valid_size, valid_size + 1),
+            (valid_size, 0),
+        ] {
+            crate::mft_io::update_mft_record_io(&mut io, parent, |rec| {
+                let attr = find_attribute(rec, AttrType::Bitmap, Some(I30)).unwrap();
+                for (field, value) in [
+                    (attr_off::NONRES_DATA_LENGTH, size),
+                    (attr_off::NONRES_INITIALIZED_LENGTH, initialized),
+                ] {
+                    let at = attr.attr_offset + field;
+                    rec[at..at + 8].copy_from_slice(&value.to_le_bytes());
+                }
+                Ok(())
+            })
+            .unwrap();
+            let report = check_io(&mut io).unwrap();
+            assert!(
+                report.findings.iter().any(|finding| matches!(
+                    finding, CheckFinding::DirectoryIndexUnreadable { parent: record, reason }
+                        if *record == parent && reason.contains("$Bitmap:$I30")
+                )),
+                "{:?}",
+                report.findings
+            );
+        }
+    }
+
+    #[test]
+    fn split_index_rejects_an_invalid_first_extent_header_or_span() {
+        use crate::attr_io::{attr_off, find_attribute};
+        use crate::mkfs::stream::I30;
+
+        let mut io = fresh_dev();
+        let parent = crate::write::mkdir_io(&mut io, "/", "d").unwrap();
+        populated_index(&mut io, "/d");
+        split_index_allocation(&mut io, parent);
+        let read = |io: &mut MemDev| {
+            crate::read::attribute_allocation_io(io, parent, AttrType::IndexAllocation, Some(I30))
+        };
+        assert!(read(&mut io).unwrap().is_some());
+        let list =
+            crate::read::read_attribute_value(&mut io, parent, AttrType::AttributeList, None)
+                .unwrap();
+        let holder = crate::read::parse_attribute_list(&list)
+            .unwrap()
+            .into_iter()
+            .find(|entry| {
+                entry.type_code == AttrType::IndexAllocation as u32 && entry.starting_vcn == 0
+            })
+            .unwrap()
+            .record_number;
+        for (lowest, highest) in [(1u64, 0u64), (0, 1)] {
+            crate::mft_io::update_mft_record_io(&mut io, holder, |rec| {
+                let attr = find_attribute(rec, AttrType::IndexAllocation, Some(I30)).unwrap();
+                for (field, value) in [
+                    (attr_off::NONRES_FIRST_VCN, lowest),
+                    (attr_off::NONRES_LAST_VCN, highest),
+                ] {
+                    let at = attr.attr_offset + field;
+                    rec[at..at + 8].copy_from_slice(&value.to_le_bytes());
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert!(
+                read(&mut io).is_err(),
+                "accepted first extent VCNs {lowest}..={highest}"
+            );
+        }
     }
 
     // --- is_dirty_io -------------------------------------------------------
