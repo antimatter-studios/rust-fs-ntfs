@@ -164,6 +164,41 @@ Check (($script:Log -join ' | ') -eq $Detach) "cleanup of a deleted .img still d
 $fill = Cleanup-Fill $true
 Check ($fill -eq 'C1') "cleanup with KeepImage copies the bytes after the detach (fill $fill)"
 
+# The copy back writes only the partition's blocks that hold data, into an
+# .img made sparse and emptied first, and hashes the result against the
+# partition. The partition here is data, zeros, data, then a short block of
+# zeros, over an .img holding stale bytes everywhere.
+$script:Sparse = 0
+function Set-FileSparse {
+    [CmdletBinding()] param([string]$Path)
+    if ($Path -eq $script:Img) { $script:Sparse++ }
+}
+function Observe-Blocks {
+    $savedSize = $script:ImgSize
+    $script:ImgSize = 3MB + 4096
+    try {
+        Reset-Scenario $false
+        $script:Sparse = 0
+        $part = [byte[]]::new($script:ImgSize)
+        $part[0] = 0x11; $part[1MB - 1] = 0x22; $part[2MB + 7] = 0x33
+        $bytes = [byte[]]::new($script:Offset + $script:ImgSize + 512)
+        [Array]::Copy($part, 0, $bytes, $script:Offset, $part.Length)
+        [IO.File]::WriteAllBytes($script:Vhd, $bytes)
+        $err = $null
+        $said = try {
+            (Sync-VhdToImg -Vhd $script:Vhd -ImagePath $script:Img 6>&1 | Out-String).Trim()
+        } catch { $err = "$_" }
+        $want = [BitConverter]::ToString([Security.Cryptography.SHA256]::HashData($part)).Replace('-', '').ToLowerInvariant()
+        $got = (Get-FileHash -LiteralPath $script:Img -Algorithm SHA256).Hash.ToLowerInvariant()
+        [pscustomobject]@{ Err = $err; Said = "$said"; Same = ($got -eq $want); Want = $want; Sparse = $script:Sparse }
+    } finally { $script:ImgSize = $savedSize }
+}
+$o = Observe-Blocks
+Check ($null -eq $o.Err) "a partition of data and zero blocks syncs (error: $($o.Err))"
+Check $o.Same 'the .img is the partition byte for byte, stale bytes under its zero blocks cleared'
+Check ($o.Said -eq "Sync-VhdToImg: wrote $(2MB) of $(3MB + 4096) bytes, sha256 $($o.Want)") "only the blocks holding data are written (said: $($o.Said))"
+Check ($o.Sparse -eq 1) "the .img is made sparse before it is written (calls: $($o.Sparse))"
+
 # Mutation controls: each mutant must break the property the real function
 # was just shown to hold.
 $real = ${function:Sync-VhdToImg}.ToString()
@@ -193,6 +228,23 @@ if (Use-Mutant 'failure ignored' $DetachLine 'Dismount-DiskImage -ImagePath $Vhd
 if (Use-Mutant 'copy before delete' 'if ($DetachOnly) { return }' '') {
     $fill = Cleanup-Fill $false
     Check ($fill -ne 'AA') "control: a cleanup that copies into an .img it deletes is caught (fill $fill)"
+}
+if (Use-Mutant 'not emptied' '$dst.SetLength(0)' '') {
+    $o = Observe-Blocks
+    Check ($o.Err -like '*hashes*the partition*') "control: stale bytes left under a zero block fail the hash check (error: $($o.Err))"
+}
+if (Use-Mutant 'hash not checked' 'if ($actual -ne $expected)' 'if ($false)') {
+    Set-Item -Path 'function:script:Sync-VhdToImg' -Value ([scriptblock]::Create($real.Replace('if ($actual -ne $expected)', 'if ($false)').Replace('$dst.SetLength(0)', '')))
+    $o = Observe-Blocks
+    Check (-not $o.Same) "control: without the hash check, stale bytes reach the .img unnoticed"
+}
+if (Use-Mutant 'zero blocks written' 'if (-not [VhdPartitionBlock]::IsZero($buf, $n))' 'if ($true)') {
+    $o = Observe-Blocks
+    Check ($o.Said -notlike '*wrote 2097152 of*') "control: writing every block is caught (said: $($o.Said))"
+}
+if (Use-Mutant 'not sparse' 'Set-FileSparse -Path $ImagePath' '') {
+    $o = Observe-Blocks
+    Check ($o.Sparse -eq 0) "control: an .img not made sparse is caught (calls: $($o.Sparse))"
 }
 Set-Item -Path 'function:script:Sync-VhdToImg' -Value ([scriptblock]::Create($real))
 
