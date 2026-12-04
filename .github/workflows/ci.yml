@@ -1965,6 +1965,21 @@ jobs:
       # test should lose the attribute. Advisory, because the ones left
       # are known-bad by construction and a permanent red gates nothing
       # and means nothing.
+      # TEST SCRATCH IMAGES ON A TMPFS. Every image a test generates goes
+      # through src/test_scratch.rs and lives only while its test (or its
+      # test program) runs, yet on the runner's disk each was written through
+      # (write_grow alone wrote 707 MiB of them, write_content 400 MiB,
+      # measured locally; both write nothing to disk on a tmpfs).
+      # FS_NTFS_TEST_SCRATCH moves them to
+      # a tmpfs. Its size caps the memory it can take from the job's 4 GiB:
+      # measured locally with four test programs running at once (four test
+      # threads each), the scratch images in use at once peaked at 439 MB.
+      # A test that outgrows it fails with ENOSPC, by name; nothing is skipped.
+      - name: Test scratch images on a tmpfs
+        run: |
+          sudo mkdir -p /mnt/fs-ntfs-test-scratch
+          sudo mount -t tmpfs -o size=1g,mode=1777 fs-ntfs-test-scratch /mnt/fs-ntfs-test-scratch
+          echo "FS_NTFS_TEST_SCRATCH=/mnt/fs-ntfs-test-scratch" >> "$GITHUB_ENV"
       - name: known defects (the ignored tests)
         continue-on-error: true
         run: chore test:ignored

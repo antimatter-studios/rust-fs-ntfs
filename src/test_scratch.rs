@@ -29,7 +29,8 @@ thread_local! {
     static TEMP_IMAGES: TempImages = const { TempImages(RefCell::new(Vec::new())) };
 }
 
-/// Allocate a collision-safe, panic-cleaned image path under `test-disks/`.
+/// Allocate a collision-safe, panic-cleaned image path in the scratch
+/// directory (`test-disks/` unless `FS_NTFS_TEST_SCRATCH` says otherwise).
 pub fn temp_image_path(stem: impl AsRef<str>) -> String {
     let path = allocate(stem.as_ref());
     TEMP_IMAGES.with(|images| images.0.borrow_mut().push(path.clone()));
@@ -38,7 +39,7 @@ pub fn temp_image_path(stem: impl AsRef<str>) -> String {
         .expect("temporary image path is UTF-8")
 }
 
-/// Allocate a collision-safe image path under `test-disks/` that every test
+/// Allocate a collision-safe image path in the scratch directory that every test
 /// in this process may use, removed when the process exits.
 ///
 /// [`temp_image_path`] removes its image when the test that asked for it
@@ -113,11 +114,22 @@ fn allocate(stem: &str) -> PathBuf {
         "temporary image stem contains a path separator or unsupported byte: {stem:?}"
     );
 
-    std::fs::create_dir_all("test-disks").expect("create test-disks directory");
+    let directory = scratch_directory();
+    std::fs::create_dir_all(&directory).expect("create the test scratch directory");
     let serial = NEXT.fetch_add(1, Ordering::Relaxed);
-    PathBuf::from(format!(
-        "test-disks/_{stem}_{}_{}.img",
-        std::process::id(),
-        serial
-    ))
+    directory.join(format!("_{stem}_{}_{}.img", std::process::id(), serial))
+}
+
+/// Where generated images go: `test-disks/` unless `FS_NTFS_TEST_SCRATCH`
+/// names another directory.
+///
+/// CI points it at a tmpfs. A test's images live only while the test runs,
+/// yet on a disk each one was written through to it, gigabytes per run of the
+/// full suite on a runner whose NVMe is saturated. The
+/// names, the cleanup and the isolation are the same wherever they go.
+fn scratch_directory() -> PathBuf {
+    match std::env::var_os("FS_NTFS_TEST_SCRATCH") {
+        Some(directory) if !directory.is_empty() => PathBuf::from(directory),
+        _ => PathBuf::from("test-disks"),
+    }
 }
