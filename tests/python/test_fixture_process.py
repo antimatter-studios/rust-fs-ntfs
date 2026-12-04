@@ -10,6 +10,13 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 RUNNER = ROOT / "scripts/run-fixture-process.py"
+# How long the watchdog may take, past its own deadline, to start, kill the
+# child's tree and return. Its own termination waits up to 10 s (the job's
+# grace, then the process wait), and a slow Windows runner with real-time
+# scanning starts each interpreter in seconds. These tests are about the
+# watchdog's deadline, so the outer bound must never be the one that fires:
+# run 47368627073 gave it 5 s past a 20 s deadline, and that ran out first.
+KILL_ALLOWANCE_SECONDS = 60
 
 
 class FixtureProcess(unittest.TestCase):
@@ -28,12 +35,17 @@ class FixtureProcess(unittest.TestCase):
         arguments = [executable, str(script)]
         if suffix == ".ps1":
             arguments = [executable, "-NoProfile", "-File", str(script)]
-        return subprocess.run(
-            [sys.executable, str(RUNNER), "--timeout-seconds", str(timeout),
-             "--log-dir", str(self.logs), "--lifecycle", str(self.lifecycle),
-             "--", *arguments],
-            capture_output=True, text=True, timeout=25,
-        )
+        outer = max(timeout, 1) + KILL_ALLOWANCE_SECONDS
+        try:
+            return subprocess.run(
+                [sys.executable, str(RUNNER), "--timeout-seconds", str(timeout),
+                 "--log-dir", str(self.logs), "--lifecycle", str(self.lifecycle),
+                 "--", *arguments],
+                capture_output=True, text=True, timeout=outer,
+            )
+        except subprocess.TimeoutExpired as error:
+            self.fail(f"the watchdog did not return within {KILL_ALLOWANCE_SECONDS}s of its "
+                      f"{timeout}s deadline: {error.stdout!r} {error.stderr!r}")
 
     def report(self):
         return json.loads((self.logs / "result.json").read_text(encoding="utf-8"))
@@ -65,10 +77,11 @@ class FixtureProcess(unittest.TestCase):
             "    [Threading.Thread]::Sleep(30000)\n"
             "}\n"
         )
+        deadline = 20
         started = time.monotonic()
-        result = self.run_child(source, timeout=20, executable=pwsh)
+        result = self.run_child(source, timeout=deadline, executable=pwsh)
         self.assertEqual(result.returncode, 124, result.stdout + result.stderr)
-        self.assertLess(time.monotonic() - started, 60)
+        self.assertLess(time.monotonic() - started, deadline + KILL_ALLOWANCE_SECONDS)
         self.assertTrue(self.report()["timed_out"])
         self.assertIsNotNone(self.report()["exit_code"])
         self.assertIn("phase=blocking-storage state=started", self.lifecycle.read_text())
