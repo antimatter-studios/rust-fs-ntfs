@@ -1,14 +1,9 @@
 //! `fsck.ntfs`: check an NTFS volume, and repair the two things the library
 //! knows how to repair safely.
 //!
-//! WHAT IT CHECKS is `fs_ntfs::fsck::check_io`: the dirty flag, whether
-//! `$LogFile` records anything to replay (empty, clean, or records),
-//! `$MFTMirr` against `$MFT`, the header of every MFT record the bitmap
-//! marks in use, and `$Bitmap` against the clusters every run list in those
-//! records claims (#517). It does not follow indexes, or look at attributes
-//! beyond their run lists. The report says so in `checks` and `scope`, so
-//! nobody reads exit 0 as "chkdsk would agree": Windows' chkdsk is the
-//! authority.
+//! WHAT IT CHECKS is `fs_ntfs::fsck::check_io`. The report lists its
+//! checks and scope. Windows' chkdsk remains the authority for a full
+//! structural check.
 //!
 //! WHAT IT REPAIRS, with `-y` (or `-p`): a `$LogFile` that holds work, by
 //! replaying it (#137); a clean log is kept as it is. A log that cannot be
@@ -120,6 +115,7 @@ const CHECKS: &[&str] = &[
     "mft_mirror",
     "mft_records",
     "cluster_allocation",
+    "file_name_index",
 ];
 
 /// Why `-y` leaves the dirty flag set, and how to clear it (#519).
@@ -136,9 +132,9 @@ const IN_PLACE_DIRTY: &str = "left set: an in-place repair leaves the dirty flag
 
 /// The sentence that stops exit 0 being read as more than it is.
 const SCOPE: &str = "the dirty flag, whether $LogFile is empty, $MFTMirr against $MFT, the \
-                     header of every in-use MFT record, and $Bitmap against every run list; not \
-                     a full structural check (indexes, and attributes beyond their run lists, \
-                     are not examined): Windows' chkdsk is the authority";
+                     in-use MFT records, $Bitmap against every run list, and $FILE_NAME linkage \
+                     with directory indexes. This is not a full structural check. \
+                     Windows' chkdsk is the authority";
 
 pub const TOOL: Tool = Tool {
     name: "fsck.ntfs",
@@ -156,7 +152,8 @@ fn command() -> Cmd {
         .long_about(
             "Check an NTFS image or device: the dirty flag, whether $LogFile is empty, \
              $MFTMirr against $MFT, the header of every in-use MFT record, and $Bitmap \
-             against the clusters every run list claims. This is not a full structural \
+             against the clusters every run list claims. It also compares $FILE_NAME attributes \
+             with directory index entries. This is not a full structural \
              check, and the report says so: Windows' chkdsk is the authority.\n\n\
              Nothing is written unless -y (or -p) is given. Then a $LogFile that holds \
              work is replayed; a log that cannot be replayed in full is left as it is, \
@@ -1183,5 +1180,31 @@ fn finding(f: &CheckFinding) -> Json {
             ("names", Json::from(u64::from(*names))),
             ("repairable", Json::from(false)),
         ]),
+        CheckFinding::IndexEntryMissingFileName {
+            record,
+            parent,
+            name,
+        } => file_name_link_finding("index_entry_missing_file_name", *record, *parent, name),
+        CheckFinding::FileNameMissingIndexEntry {
+            record,
+            parent,
+            name,
+        } => file_name_link_finding("file_name_missing_index_entry", *record, *parent, name),
+        CheckFinding::DirectoryIndexUnreadable { parent, reason } => Json::object([
+            ("kind", Json::from("directory_index_unreadable")),
+            ("parent", Json::from(*parent)),
+            ("why", Json::from(reason.as_str())),
+            ("repairable", Json::from(false)),
+        ]),
     }
+}
+
+fn file_name_link_finding(kind: &str, record: u64, parent: u64, name: &str) -> Json {
+    Json::object([
+        ("kind", Json::from(kind)),
+        ("record", Json::from(record)),
+        ("parent", Json::from(parent)),
+        ("name", Json::from(name)),
+        ("repairable", Json::from(false)),
+    ])
 }
