@@ -1294,12 +1294,20 @@ jobs:
           cargo test --locked --test main -- check_io_attribute_list_attributes:: --show-output
           if ($LASTEXITCODE -ne 0) { throw 'attribute-list checker disagreed with its cases' }
           foreach ($case in @('clean', 'type', 'name', 'vcn', 'instance', 'unlisted-attribute', 'unlisted-record', 'self-entry', 'order-type')) {
-            $shape = if ($case -eq 'clean') { 'Clean' } else { 'Damaged' }
+            # Clean records a single raw verdict. The grader below checks
+            # the report for the expected damage, without a repair or rescan.
+            $started = Get-Date
             pwsh -File scripts/fs-windows-test-harness/win-chkdsk.ps1 `
               -ImagePath (Join-Path $PWD "tmp/list-check/$case.img") `
-              -Diag "tmp/list-check/$case" -Modes readonly -VerdictShape $shape
-            if ($LASTEXITCODE -ne 0) { throw "chkdsk disagreed with $case" }
+              -Diag "tmp/list-check/$case" -Modes readonly -VerdictShape Clean
+            Write-Host "${case}: harness exited $LASTEXITCODE after $((Get-Date) - $started)"
+            if ($LASTEXITCODE -notin @(0, 1)) { throw "${case}: harness exited $LASTEXITCODE" }
           }
+          exit 0
+      - name: Every attribute-list entry copy has a matching Windows verdict
+        if: always()
+        shell: bash
+        run: python3 scripts/check-attrlist-records-chkdsk.py --entries
       - name: Retain both checkers' attribute-list findings
         if: always()
         uses: actions/upload-artifact@v4
@@ -1307,6 +1315,7 @@ jobs:
           name: attribute-list-entry-checks
           path: |
             tmp/list-check/*.txt
+            tmp/list-check/comparisons.json
             tmp/list-check/*/*.txt
             tmp/list-check/*/verdict.json
           if-no-files-found: error

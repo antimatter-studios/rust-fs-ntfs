@@ -68,7 +68,11 @@ fn write_list(io: &mut PathIo, base: u64, value: &[u8]) {
 fn the_untouched_windows_attribute_list_is_clean() {
     let (img, _, _) = copy("clean");
     let mut io = PathIo::open_ro(&img).unwrap();
-    assert!(fsck::check_io(&mut io).unwrap().findings.is_empty());
+    let report = fsck::check_io(&mut io).unwrap();
+    if std::env::var_os("NTFS_LIST_CHECK_IMAGES").is_some() {
+        std::fs::write(img.with_extension("findings.txt"), format!("{report:#?}")).unwrap();
+    }
+    assert!(report.findings.is_empty());
 }
 
 #[test]

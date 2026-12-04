@@ -35,9 +35,9 @@ class Grades(unittest.TestCase):
         (folder / "chkdsk-readonly.txt").write_text("Errors found.  CHKDSK cannot continue in read-only mode." if damaged else "Windows has scanned the file system and found no problems.")
         (self.root / f"{case}.findings.txt").write_text("BadAttributeList" if case != "clean" else "CheckReport { findings: [] }")
 
-    def grade(self):
+    def grade(self, cases=grader.CASES):
         with contextlib.redirect_stdout(io.StringIO()):
-            return grader.grade(self.root)
+            return grader.grade(self.root, cases)
 
     def test_four_complete_grades_pass(self):
         self.assertTrue(self.grade())
@@ -61,6 +61,17 @@ class Grades(unittest.TestCase):
                 self.assertEqual(result["actual"], "clean")
                 self.assertFalse(result["agrees"])
                 self.evidence(case, True)
+
+    def test_entry_cases_require_all_nine_readonly_grades(self):
+        for case in grader.ENTRY_CASES:
+            self.evidence(case, case != "clean")
+        self.assertTrue(self.grade(grader.ENTRY_CASES))
+        self.evidence("order-type", False)
+        self.assertFalse(self.grade(grader.ENTRY_CASES))
+        result = json.loads((self.root / "comparisons.json").read_text())
+        self.assertEqual(len(result), 9)
+        self.assertEqual(result[-1]["actual"], "clean")
+        self.assertFalse(result[-1]["agrees"])
 
     def test_damaged_control_fails(self):
         self.evidence("clean", True)
