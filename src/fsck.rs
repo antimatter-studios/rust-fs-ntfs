@@ -2547,6 +2547,22 @@ mod tests {
     }
 
     #[test]
+    fn check_reads_quota_from_extend_beside_a_regular_file_named_extend() {
+        // #1509: a regular root file `$EXTEND` must not stand in for `$Extend`.
+        let mut dev = crate::test_extend_decoy::volume();
+        let report = check_io(&mut dev).unwrap();
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+    }
+
+    #[test]
+    fn retire_usn_journal_looks_in_extend_beside_a_regular_file_named_extend() {
+        // #1509: no journal in `$Extend`, so nothing to retire, not an error
+        // from looking inside the regular file `$EXTEND`.
+        let mut dev = crate::test_extend_decoy::volume();
+        assert!(!retire_usn_journal_io(&mut dev).unwrap());
+    }
+
+    #[test]
     fn upgrade_flips_fresh_mkfs_volume_to_3_1_and_clears_flag() {
         // S3.1 2026-05-24: fresh mkfs volumes stamp 3.1 + 0x0080 (no
         // UPGRADE_ON_MOUNT). `upgrade_volume_version_io` exists to
