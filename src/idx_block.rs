@@ -160,57 +160,10 @@ pub(crate) fn load_index_io<T: BlockIo + ?Sized>(
     // of them into an extension record (#471).
     let (params, record) = crate::read::read_index_record_io(io, parent_record_number, index_name)?;
 
-    // Get block_size from $INDEX_ROOT:$I30.
-    let ir = attr_io::find_attribute(&record, AttrType::IndexRoot, Some(index_name))
-        .ok_or_else(|| Error::io(format!("$INDEX_ROOT:{index_name} not found on parent")))?;
-    let ir_val_off = ir
-        .resident_value_offset
-        .ok_or(Error::io("no value_offset"))? as usize;
-    let ir_val_len = ir
-        .resident_value_length
-        .ok_or(Error::io("no value_length"))? as usize;
-    // The block size sits at 0x08..0x0C of the $INDEX_ROOT value, so
-    // there has to be that much value to read it from.
-    if ir_val_len < 0x10 {
-        return Err(Error::io(format!(
-            "$INDEX_ROOT:{index_name} value is {ir_val_len} bytes, too short to hold an index header"
-        )));
-    }
-    let ir_data_start = ir.attr_offset + ir_val_off;
-    let block_size = u32::from_le_bytes([
-        record[ir_data_start + 0x08],
-        record[ir_data_start + 0x09],
-        record[ir_data_start + 0x0A],
-        record[ir_data_start + 0x0B],
-    ]) as u64;
-    // An index block is read whole into a buffer sized from this, and
-    // it was checked only against zero: 0xFFFFFFFF is a 4 GiB
-    // allocation per block, and anything below four bytes panics on
-    // `&buf[0..4]` before the magic can be checked. NTFS index blocks
-    // are between one sector and 64 KiB, in powers of two.
-    if !(u64::from(params.bytes_per_sector)..=MAX_INDEX_BLOCK_SIZE).contains(&block_size)
-        || !block_size.is_power_of_two()
-    {
-        return Err(Error::io(format!(
-            "$INDEX_ROOT:{index_name} says its blocks are {block_size} bytes, which is not an \
-             index block size"
-        )));
-    }
-
-    // Get $INDEX_ALLOCATION:$I30 data runs.
+    let block_size = index_block_size(&record, index_name, params.bytes_per_sector)?;
     let ia = attr_io::find_attribute(&record, AttrType::IndexAllocation, Some(index_name))
         .ok_or_else(|| Error::io(format!("$INDEX_ALLOCATION:{index_name} not found")))?;
-    if ia.is_resident {
-        return Err(Error::io("$INDEX_ALLOCATION unexpectedly resident"));
-    }
-    let mpo = ia
-        .non_resident_mapping_pairs_offset
-        .ok_or(Error::io("no mapping_pairs_offset"))? as usize;
-    let runs =
-        data_runs::decode_runs(&record[ia.attr_offset + mpo..ia.attr_offset + ia.attr_length])?;
-    let data_length = ia
-        .non_resident_value_length
-        .ok_or(Error::io("no value_length"))?;
+    let (runs, data_length) = index_allocation_runs(&record, &ia)?;
 
     // Get $Bitmap:$I30.
     let bm_attr = attr_io::find_attribute(&record, AttrType::Bitmap, Some(index_name))
@@ -268,6 +221,89 @@ pub(crate) fn load_index_io<T: BlockIo + ?Sized>(
         root_children,
         node_keys,
     })
+}
+
+/// Load an index for a read-only linkage check. The attribute reader joins
+/// split allocation runs without reading the allocation's value.
+pub(crate) fn load_for_directory_check_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    parent: u64,
+    root: &[u8],
+) -> Result<IndexAllocation, Error> {
+    let (params, _, record, loc) =
+        crate::read::locate_attribute(io, parent, AttrType::IndexAllocation, Some(stream::I30))?
+            .ok_or_else(|| Error::io("$INDEX_ALLOCATION:$I30 not found"))?;
+    let block_size = index_block_size(root, stream::I30, params.bytes_per_sector)?;
+    let (runs, data_length) = index_allocation_runs(&record, &loc)?;
+    let bitmap =
+        crate::read::read_attribute_value(io, parent, AttrType::Bitmap, Some(stream::I30))?;
+    Ok(IndexAllocation {
+        params,
+        block_size,
+        runs,
+        bitmap,
+        data_length,
+    })
+}
+
+fn index_block_size(record: &[u8], index_name: &str, bytes_per_sector: u16) -> Result<u64, Error> {
+    // Get block_size from $INDEX_ROOT:$I30.
+    let ir = attr_io::find_attribute(record, AttrType::IndexRoot, Some(index_name))
+        .ok_or_else(|| Error::io(format!("$INDEX_ROOT:{index_name} not found on parent")))?;
+    let ir_val_off = ir
+        .resident_value_offset
+        .ok_or(Error::io("no value_offset"))? as usize;
+    let ir_val_len = ir
+        .resident_value_length
+        .ok_or(Error::io("no value_length"))? as usize;
+    // The block size sits at 0x08..0x0C of the $INDEX_ROOT value, so
+    // there has to be that much value to read it from.
+    if ir_val_len < 0x10 {
+        return Err(Error::io(format!(
+            "$INDEX_ROOT:{index_name} value is {ir_val_len} bytes, too short to hold an index header"
+        )));
+    }
+    let ir_data_start = ir.attr_offset + ir_val_off;
+    let block_size = u32::from_le_bytes([
+        record[ir_data_start + 0x08],
+        record[ir_data_start + 0x09],
+        record[ir_data_start + 0x0A],
+        record[ir_data_start + 0x0B],
+    ]) as u64;
+    // An index block is read whole into a buffer sized from this, and
+    // it was checked only against zero: 0xFFFFFFFF is a 4 GiB
+    // allocation per block, and anything below four bytes panics on
+    // `&buf[0..4]` before the magic can be checked. NTFS index blocks
+    // are between one sector and 64 KiB, in powers of two.
+    if !(u64::from(bytes_per_sector)..=MAX_INDEX_BLOCK_SIZE).contains(&block_size)
+        || !block_size.is_power_of_two()
+    {
+        return Err(Error::io(format!(
+            "$INDEX_ROOT:{index_name} says its blocks are {block_size} bytes, which is not an \
+             index block size"
+        )));
+    }
+
+    Ok(block_size)
+}
+
+fn index_allocation_runs(
+    record: &[u8],
+    ia: &attr_io::AttrLocation,
+) -> Result<(Vec<DataRun>, u64), Error> {
+    if ia.is_resident {
+        return Err(Error::io("$INDEX_ALLOCATION unexpectedly resident"));
+    }
+    let mpo = ia
+        .non_resident_mapping_pairs_offset
+        .ok_or(Error::io("no mapping_pairs_offset"))? as usize;
+    let runs =
+        data_runs::decode_runs(&record[ia.attr_offset + mpo..ia.attr_offset + ia.attr_length])?;
+    let data_length = ia
+        .non_resident_value_length
+        .ok_or(Error::io("no value_length"))?;
+
+    Ok((runs, data_length))
 }
 
 /// Translate a VCN (relative to the start of `$INDEX_ALLOCATION`) to
