@@ -60,10 +60,7 @@ vars:
   # The Windows-VM test harness. Not a cargo dependency — a tool this
   # repo's scripts invoke — so nothing but this pin governs which
   # version runs the matrix.
-  #
-  # v4.4.0 is the release whose persistent QEMU guest (scripts/local-vm.py)
-  # is the local Windows VM; the vm:* tasks below run it in place.
-  HARNESS_REF: v4.4.0
+  HARNESS_REF: v4.7.0
 
   # The Linux test VM (fs-linux-test-harness): where Linux's own ntfs3
   # mounts what this crate writes, `chore test:kernel` (#486). Not a cargo
@@ -450,11 +447,11 @@ tasks:
     cmds: [scripts/vm.sh exec -- bash scripts/setup-windows-vm.sh]
 
   vm:down:
-    desc: Shut the Windows test VM down cleanly, and wait for QEMU to exit
+    desc: Shut down the Windows test VM (pass -- --save to keep guest changes)
     silent: true
-    timeout: 5m
+    timeout: 15m
     deps: [siblings:gate]
-    cmds: [scripts/vm.sh down]
+    cmds: ['scripts/vm.sh down {{.CLI_ARGS}}']
 
   lint:
     desc: Formatting and clippy, exactly as CI runs them
