@@ -331,6 +331,12 @@ fn command() -> Cmd {
             Cmd::new("write")
                 .about("Create or replace a file, or patch an existing file with --at")
                 .arg(
+                    Arg::new("atomic")
+                        .long("atomic")
+                        .action(ArgAction::SetTrue)
+                        .help("Require atomic replacement (refused on NTFS)"),
+                )
+                .arg(
                     Arg::new("at")
                         .long("at")
                         .value_name("BYTES")
@@ -348,8 +354,14 @@ fn command() -> Cmd {
                      tar cf - ./dir | fs.ntfs disk.img write /backup.tar\n  \
                      fs.ext4 src.img read /f | fs.ntfs dst.img write /f\n  \
                      fs.ntfs disk.img write --at 4095 /notes.txt < patch.bin\n\n\
-                     Plain write creates or replaces; the parent must exist. With --at, \
-                     PATH must already be a regular file. Its prefix and suffix are kept; \
+                     Plain write creates a file or overwrites it in place. The parent must exist. \
+                     --atomic exits 3 before reading stdin or opening TARGET. This driver \
+                     does not log its own changes in $LogFile, so it cannot replace a file \
+                     in one step.\n\n\
+                     `write --at` changes the file in place. A crash or power loss part-way \
+                     through can leave that range half written: part old bytes, part new. \
+                     `--atomic` does not apply to it.\n\n\
+                     With --at, PATH must already be a regular file. Its prefix and suffix are kept; \
                      a write past EOF grows the file and fills any gap with zeros. Empty \
                      input changes nothing, even past EOF. Directories, missing files and \
                      read-only files fail; symbolic links and other reparse points are \
@@ -683,6 +695,10 @@ fn run(matches: &ArgMatches) -> Result<Outcome, CliError> {
         }
         "rescue" => super::rescue::run(target, offset, sub),
         "set" => set(target, offset, sub),
+        "write" if sub.get_flag("atomic") => Err(CliError::refused(
+            "--atomic: NTFS cannot replace a file in one step with this driver \
+             (it does not log its own changes in $LogFile); nothing was written",
+        )),
         "write" => match sub.get_one::<u64>("at") {
             Some(at) => write_at(target, offset, path_arg(sub)?, *at),
             None => write(target, offset, path_arg(sub)?),
