@@ -57,6 +57,8 @@ pub mod block_io;
 mod c_abi_layout;
 #[cfg(test)]
 mod capi_callback_faults;
+#[cfg(test)]
+mod capi_contracts;
 pub mod capi_sd;
 pub mod compression;
 pub mod data_runs;
