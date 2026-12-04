@@ -155,10 +155,18 @@ public static class VhdPartitionBlock
 # in the same scenario ran with KeepImage=true), the create+stream
 # phase is skipped and we just return the existing Vhd path. The
 # caller still needs to call Mount-VhdAndGetLetter to get a letter.
+#
+# `Disposable`: the caller deletes the .img and the .vhd when it is done
+# (KeepImage false), so nothing is ever copied back out of the wrapper. The
+# wrapper is then a dynamic VHD, which allocates only the blocks the image has
+# data in; a fixed one is written in full before the image goes in. A kept
+# wrapper stays fixed, because Sync-VhdToImg reads the partition straight out
+# of the file.
 function Initialize-VhdFromImg {
     param(
         [Parameter(Mandatory=$true)] [string]$ImagePath,
-        [Parameter(Mandatory=$true)] [string]$Diag
+        [Parameter(Mandatory=$true)] [string]$Diag,
+        [switch]$Disposable
     )
 
     if (-not (Test-Path $ImagePath)) {
@@ -211,7 +219,8 @@ function Initialize-VhdFromImg {
     $wrapperMb        = $rawSizeMb + 64
     $wrapperSizeBytes = [int64]$wrapperMb * 1MB
 
-    & rust-img-vhd img $Vhd create $wrapperSizeBytes --type fixed *> "$Diag\wrapper-create.txt"
+    $wrapperType = if ($Disposable) { 'dynamic' } else { 'fixed' }
+    & rust-img-vhd img $Vhd create $wrapperSizeBytes --type $wrapperType *> "$Diag\wrapper-create.txt"
     if ($LASTEXITCODE -ne 0) {
         throw "rust-img-vhd img create failed exit=$LASTEXITCODE (see wrapper-create.txt)"
     }

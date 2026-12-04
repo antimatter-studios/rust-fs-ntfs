@@ -71,7 +71,7 @@ $Vhd = Get-VhdPathFor -ImagePath $ImagePath
 $report = "$Diag\quota-enforce.txt"
 
 try {
-    $state = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag
+    $state = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag -Disposable:(-not $KeepImageBool)
     $letter = Mount-VhdAndGetLetter -Vhd $state.Vhd
 
     $out = & fsutil.exe quota enforce "${letter}:" 2>&1
