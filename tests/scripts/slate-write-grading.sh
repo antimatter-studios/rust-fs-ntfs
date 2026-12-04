@@ -51,12 +51,12 @@ for want, why in [
     (r"\n    if: \$\{\{ !cancelled\(\) \}\}\n", "is skipped when the comparison disagreed"),
     (r"\n    runs-on: \$\{\{ needs\.slate-writes-windows-gate\.outputs\.runner \|\| 'windows-latest' \}\}\n", "does not run on Windows"),
     (r"\n    timeout-minutes: \d+\n", "has no timeout"),
-    (r"name: slate-oracle-writes-\$\{\{ github\.sha \}\}\n\s+path: tmp/slate-writes-input\n",
-     "does not download the slate-oracle-writes artifact"),
+    (r"name: slate-oracle-writes-\$\{\{ github\.sha \}\}\n\s+path: tmp/slate-writes-input/writes\n",
+     "does not download the slate-oracle-writes artifact into tmp/slate-writes-input/writes"),
     (r"build-slate-oracle-cases\.ps1\s+-OutDir tmp/slate-write-grades\s+"
      r"-SlateWrites tmp/slate-writes-input/writes/slate-writes\.tsv\s+"
-     r"-SlateWriteImages tmp/slate-writes-input/writes/images\n",
-     "does not grade the writer table's copies with build-slate-oracle-cases.ps1 -SlateWrites"),
+     r"-SlateWriteImages tmp/slate-writes-input/writes/images\s+-MoveWriterInputs\n",
+     "does not grade the writer table's copies with build-slate-oracle-cases.ps1 -SlateWrites, moving the downloaded copies"),
 ]:
     if not re.search(want, job):
         problems.append(f"the slate-writes-windows job {why}")

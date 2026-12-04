@@ -3,9 +3,10 @@
 # captured write-at image (#863, part of #690), from the committed write
 # table tests/slate-writes.tsv. Each row's expected bytes are the bytes the
 # write-at recipe in cli-oracle.sh leaves at that offset, the floor counts
-# every row, and the step uploads the source images, the written copies and
-# slate-writes.tsv. This reads the table, the workflow and cli-oracle.sh as
-# data; the write step itself is tests/scripts/slate-oracle.sh's contract.
+# every row, and the step uploads the written copies and slate-writes.tsv,
+# and the source images as a second artifact. This reads the table, the
+# workflow and cli-oracle.sh as data; the write step itself is
+# tests/scripts/slate-oracle.sh's contract.
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 fails=0
@@ -107,14 +108,23 @@ if not run:
     problems.append("the slate-check job does not run the write step on tests/slate-writes.tsv")
 elif int(run.group(1)) != len(rows):
     problems.append(f"write floor {run.group(1)} is not the {len(rows)} rows of the write table")
-upload = re.search(r"name: slate-oracle-writes-\$\{\{ github\.sha \}\}\n(.*?)if-no-files-found: error", job, re.S)
-if not upload:
-    problems.append("the slate-check job does not upload slate-oracle-writes")
-else:
-    for want in ["tmp/slate-oracle/writes/", "tmp/slate-oracle/images/cli-write-at-win-verify-chkdsk.img",
-                 "tmp/slate-oracle/images/slate-write-lab-source.img"]:
+# The written copies and their sources are two artifacts, so the Windows job
+# that grades the copies downloads only them.
+for name, wants in [
+    ("slate-oracle-writes", ["tmp/slate-oracle/writes/"]),
+    ("slate-oracle-write-sources", ["tmp/slate-oracle/images/cli-write-at-win-verify-chkdsk.img",
+                                    "tmp/slate-oracle/images/slate-write-lab-source.img"]),
+]:
+    upload = re.search(r"name: " + re.escape(name) + r"-\$\{\{ github\.sha \}\}\n(.*?)if-no-files-found: error",
+                       job, re.S)
+    if not upload:
+        problems.append(f"the slate-check job does not upload {name}")
+        continue
+    for want in wants:
         if want not in upload.group(1):
-            problems.append(f"the writes artifact does not carry {want}")
+            problems.append(f"the {name} artifact does not carry {want}")
+    if name == "slate-oracle-writes" and "tmp/slate-oracle/images/" in upload.group(1):
+        problems.append("the slate-oracle-writes artifact carries source images the Windows grading job never reads")
 if "bash scripts/slate-lab-source.sh" not in workflow or "-LabSource tmp/writer-input/slate-writer/lab-source/slate-write-lab-source.img" not in workflow:
     problems.append("the lab source is not prepared and independently graded by Windows before Slate writes")
 if "bash scripts/slate-lab-source.sh verify tmp/slate-oracle/cases.tsv tmp/slate-oracle/images/slate-write-lab-source.img" not in job:
