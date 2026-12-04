@@ -144,6 +144,26 @@ Reset-Scenario $false
 Dismount-VhdAndCleanup -Vhd $script:Vhd -ImagePath $script:Img | Out-Null
 Check (($script:Log -join ' | ') -eq $Detach) "cleanup after a successful sync detaches nothing more (saw: $($script:Log -join ' | '))"
 
+# An image the cleanup deletes is never written; one it keeps holds the
+# bytes after the detach. The bytes are read at the moment cleanup would
+# delete the .img, through a stand-in for Remove-Item.
+function Cleanup-Fill([bool]$keep) {
+    Reset-Scenario $false
+    $script:FillAtDelete = 'not deleted'
+    function Remove-Item {
+        [CmdletBinding()] param([string]$LiteralPath, [switch]$Force)
+        if ($LiteralPath -eq $script:Img) { $script:FillAtDelete = Img-Fill }
+        [IO.File]::Delete($LiteralPath)
+    }
+    Dismount-VhdAndCleanup -Vhd $script:Vhd -ImagePath $script:Img -KeepImage $keep | Out-Null
+    if ($keep) { Img-Fill } else { $script:FillAtDelete }
+}
+$fill = Cleanup-Fill $false
+Check ($fill -eq 'AA') "cleanup copies nothing into an .img it deletes (fill $fill)"
+Check (($script:Log -join ' | ') -eq $Detach) "cleanup of a deleted .img still detaches once (saw: $($script:Log -join ' | '))"
+$fill = Cleanup-Fill $true
+Check ($fill -eq 'C1') "cleanup with KeepImage copies the bytes after the detach (fill $fill)"
+
 # Mutation controls: each mutant must break the property the real function
 # was just shown to hold.
 $real = ${function:Sync-VhdToImg}.ToString()
@@ -169,6 +189,10 @@ if (Use-Mutant 'forced dismount' $SrcOpen ("& fsutil volume dismount E: | Out-Nu
 if (Use-Mutant 'failure ignored' $DetachLine 'Dismount-DiskImage -ImagePath $Vhd -ErrorAction SilentlyContinue | Out-Null') {
     $o = Observe $true
     Check (-not (Failure-Holds $o)) "control: a sync that reads past a failed detach is caught (saw: $($o.Order); fill $($o.Fill))"
+}
+if (Use-Mutant 'copy before delete' 'if ($DetachOnly) { return }' '') {
+    $fill = Cleanup-Fill $false
+    Check ($fill -ne 'AA') "control: a cleanup that copies into an .img it deletes is caught (fill $fill)"
 }
 Set-Item -Path 'function:script:Sync-VhdToImg' -Value ([scriptblock]::Create($real))
 
