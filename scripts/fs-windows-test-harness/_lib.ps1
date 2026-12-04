@@ -77,6 +77,75 @@ function Get-VhdPathFor {
     return [System.IO.Path]::ChangeExtension($ImagePath, ".vhd")
 }
 
+# Copy the .img to the partition at Offset, 1 MiB at a time. A block of
+# zeros is written only where the destination does not already read as
+# zeros: a new fixed VHD does, and most of each image is zeros. The
+# destination is read rather than trusted, so it ends up byte for byte the
+# image whatever it held before.
+function Write-VhdPartitionFromImage {
+    param([string]$ImagePath, [string]$Destination, [long]$Offset, [int]$SectorSize)
+
+    if (-not ('VhdPartitionBlock' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System.IO;
+
+public static class VhdPartitionBlock
+{
+    // Streams may return short reads; a block is whole unless the end came.
+    public static int Read(Stream source, byte[] buffer, int length)
+    {
+        int count = 0;
+        while (count < length)
+        {
+            int read = source.Read(buffer, count, length - count);
+            if (read == 0) break;
+            count += read;
+        }
+        return count;
+    }
+
+    public static bool IsZero(byte[] buffer, int count)
+    {
+        for (int i = 0; i < count; i++)
+            if (buffer[i] != 0) return false;
+        return true;
+    }
+}
+'@
+    }
+    $src = [System.IO.File]::Open($ImagePath, [System.IO.FileMode]::Open,
+        [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+    try {
+        $dst = [System.IO.File]::Open($Destination, [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::ReadWrite)
+        try {
+            $buffer = New-Object byte[] 1MB
+            $existing = New-Object byte[] 1MB
+            $position = $Offset
+            [long]$written = 0
+            while (($count = [VhdPartitionBlock]::Read($src, $buffer, $buffer.Length)) -gt 0) {
+                # Pad the last block with zeros to a whole sector.
+                $aligned = [int][Math]::Ceiling($count / $SectorSize) * $SectorSize
+                if ($aligned -gt $count) { [Array]::Clear($buffer, $count, $aligned - $count) }
+                $write = $true
+                if ([VhdPartitionBlock]::IsZero($buffer, $aligned)) {
+                    $dst.Seek($position, [System.IO.SeekOrigin]::Begin) | Out-Null
+                    $had = [VhdPartitionBlock]::Read($dst, $existing, $aligned)
+                    $write = $had -ne $aligned -or -not [VhdPartitionBlock]::IsZero($existing, $aligned)
+                }
+                if ($write) {
+                    $dst.Seek($position, [System.IO.SeekOrigin]::Begin) | Out-Null
+                    $dst.Write($buffer, 0, $aligned)
+                    $written += $aligned
+                }
+                $position += $aligned
+            }
+            $dst.Flush($true)
+            Write-Host "VHD partition stream: wrote $written of $($position - $Offset) bytes"
+        } finally { $dst.Close() }
+    } finally { $src.Close() }
+}
+
 # Wrap an .img into a fixed VHD, mount, GPT-init, partition, and stream
 # the .img bytes into the partition's offset. Returns @{ Vhd; Disk; }
 # (the caller passes Vhd through to Mount-VhdAndGetLetter and Disk
@@ -171,36 +240,12 @@ function Initialize-VhdFromImg {
     $writeFailed = $false
     try {
         $rawPath = "\\.\PhysicalDrive$($disk.Number)"
-        $src = [System.IO.File]::Open($ImagePath, [System.IO.FileMode]::Open,
-            [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
-        try {
-            try {
-                $dst = [System.IO.File]::Open($rawPath, [System.IO.FileMode]::Open,
-                    [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::ReadWrite)
-                try {
-                    $dst.Seek($part.Offset, [System.IO.SeekOrigin]::Begin) | Out-Null
-                    # Pad the trailing chunk's `[n, aligned)` window with
-                    # zeros so each Write is a multiple of the physical
-                    # sector size; Read rewrote `[0, n)` already.
-                    $sectorSize = $disk.PhysicalSectorSize
-                    $bufSize = 16MB
-                    $buf = New-Object byte[] $bufSize
-                    while ($true) {
-                        $n = $src.Read($buf, 0, $bufSize)
-                        if ($n -le 0) { break }
-                        $aligned = [int][Math]::Ceiling($n / $sectorSize) * $sectorSize
-                        if ($aligned -gt $n) {
-                            [Array]::Clear($buf, $n, $aligned - $n)
-                        }
-                        $dst.Write($buf, 0, $aligned)
-                    }
-                    $dst.Flush($true)
-                } finally { $dst.Close() }
-            } catch {
-                $writeFailed = $true
-                throw
-            }
-        } finally { $src.Close() }
+        # Raw device writes are padded to the disk's physical sector size.
+        Write-VhdPartitionFromImage -ImagePath $ImagePath -Destination $rawPath `
+            -Offset $part.Offset -SectorSize $disk.PhysicalSectorSize
+    } catch {
+        $writeFailed = $true
+        throw
     } finally {
         if ($writeFailed) {
             Set-Disk -Number $disk.Number -IsOffline $false -EA SilentlyContinue

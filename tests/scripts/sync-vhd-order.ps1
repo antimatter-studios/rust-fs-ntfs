@@ -196,6 +196,61 @@ if (Use-Mutant 'copy before delete' 'if ($DetachOnly) { return }' '') {
 }
 Set-Item -Path 'function:script:Sync-VhdToImg' -Value ([scriptblock]::Create($real))
 
+# Write-VhdPartitionFromImage, on ordinary files: the partition becomes the
+# image byte for byte, zero blocks are not written over zeros, and stale
+# bytes under a zero block are cleared. The image is data, zeros, data,
+# data, then a short block whose sector padding must be cleared too.
+$script:PartOffset = 12800
+$imageBytes = [byte[]]::new(4MB + 1000)
+$imageBytes[0] = 0x11; $imageBytes[2MB + 5] = 0x22; $imageBytes[3MB - 1] = 0x33
+$imageBytes[3MB + 1010] = 0x55; $imageBytes[4MB + 999] = 0x44
+$padded = 4MB + 1024
+function Hash([byte[]]$bytes) { [BitConverter]::ToString([Security.Cryptography.SHA256]::HashData($bytes)) }
+function Stream-Partition([byte]$before) {
+    [IO.File]::WriteAllBytes($script:Img, $imageBytes)
+    $disk = [byte[]]::new($script:PartOffset + $padded + 512)
+    [Array]::Fill($disk, $before)
+    [IO.File]::WriteAllBytes($script:Vhd, $disk)
+    $said = (Write-VhdPartitionFromImage -ImagePath $script:Img -Destination $script:Vhd `
+        -Offset $script:PartOffset -SectorSize 512 6>&1 | Out-String).Trim()
+    $expected = [byte[]]::new($disk.Length)
+    [Array]::Copy($disk, $expected, $disk.Length)
+    [Array]::Clear($expected, $script:PartOffset, $padded)
+    [Array]::Copy($imageBytes, 0, $expected, $script:PartOffset, $imageBytes.Length)
+    [pscustomobject]@{
+        Same = (Hash ([IO.File]::ReadAllBytes($script:Vhd))) -eq (Hash $expected); Said = $said
+    }
+}
+function Wrote($bytes) { "VHD partition stream: wrote $bytes of $padded bytes" }
+$o = Stream-Partition 0
+Check $o.Same 'a blank partition becomes the image byte for byte'
+Check ($o.Said -eq (Wrote (3MB + 1024))) "only the blocks holding data are written to a blank partition (said: $($o.Said))"
+$o = Stream-Partition 0xEE
+Check $o.Same 'a partition holding stale bytes becomes the image byte for byte, and nothing around it changes'
+Check ($o.Said -eq (Wrote $padded)) "every block is written over stale bytes (said: $($o.Said))"
+
+$realStream = ${function:Write-VhdPartitionFromImage}.ToString()
+foreach ($mutant in @(
+        @('zero blocks trusted without a read', '$write = $had -ne $aligned -or -not [VhdPartitionBlock]::IsZero($existing, $aligned)', '$write = $false', 0xEE),
+        @('position not advanced', '$position += $aligned', '$position += 0', 0),
+        @('padding not cleared', '[Array]::Clear($buffer, $count, $aligned - $count)', '', 0))) {
+    if (-not $realStream.Contains($mutant[1])) { Fail "mutant '$($mutant[0])' no longer matches"; continue }
+    Set-Item -Path 'function:script:Write-VhdPartitionFromImage' -Value ([scriptblock]::Create($realStream.Replace($mutant[1], $mutant[2])))
+    $o = Stream-Partition $mutant[3]
+    Check (-not $o.Same) "control: $($mutant[0]) is caught"
+}
+if ($realStream.Contains('$write = $true')) {
+    Set-Item -Path 'function:script:Write-VhdPartitionFromImage' -Value ([scriptblock]::Create($realStream.Replace('if ($write)', 'if ($true)')))
+    $o = Stream-Partition 0
+    Check ($o.Said -ne (Wrote (3MB + 1024))) 'control: writing every block is caught'
+}
+Set-Item -Path 'function:script:Write-VhdPartitionFromImage' -Value ([scriptblock]::Create($realStream))
+
+# Initialize-VhdFromImg streams through it, with the disk offline, and a
+# failed stream is thrown with the disk back online.
+$init = ${function:Initialize-VhdFromImg}.ToString()
+Check ($init -match '(?s)IsOffline \$true.*Write-VhdPartitionFromImage.*catch \{\s*\$writeFailed = \$true\s*throw.*IsOffline \$false') 'the wrapper is streamed while the disk is offline, and a failed stream is thrown'
+
 [IO.Directory]::Delete($script:Work, $true)
 
 if ($script:fails -gt 0) {
