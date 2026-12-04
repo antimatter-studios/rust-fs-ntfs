@@ -111,6 +111,21 @@ fn selector_controls_accept_complete_metadata_and_reject_incomplete_sets() {
 }
 
 #[test]
+fn selector_controls_reject_a_record_whose_client_data_spans_pages() {
+    // The physical proof reads each record from one unprotected page, so a
+    // source or target that continues in the following page is no pair. A
+    // fresh capture (run 47271809018) picked a target with flags 0x1.
+    let records = controlled_pair();
+    assert!(records.iter().all(|r| !r.spans_pages()));
+    for index in [0, 1] {
+        let mut spanning = records.clone();
+        spanning[index].flags |= 1;
+        assert!(spanning[index].spans_pages());
+        assert!(complete_pair(&spanning, MAX_LOG_BYTES, 0).is_err());
+    }
+}
+
+#[test]
 fn selector_controls_reject_an_actual_independent_pointer_without_its_target() {
     let source = decoded_seed()
         .records
