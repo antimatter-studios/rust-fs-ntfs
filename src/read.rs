@@ -423,7 +423,7 @@ fn refuse_wof_compressed<T: BlockIo + ?Sized>(
 /// record's copy of an attribute is one segment among several, and
 /// finding it there says nothing about whether it is the whole thing.
 #[allow(clippy::type_complexity)]
-fn locate_attribute<T: BlockIo + ?Sized>(
+pub(crate) fn locate_attribute<T: BlockIo + ?Sized>(
     io: &mut T,
     record_number: u64,
     attr_type: AttrType,
