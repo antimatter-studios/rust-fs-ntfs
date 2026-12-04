@@ -77,6 +77,169 @@ function Get-VhdPathFor {
     return [System.IO.Path]::ChangeExtension($ImagePath, ".vhd")
 }
 
+# The exit code of a finished `Start-Process -PassThru` process. Windows
+# PowerShell 5.1 leaves it empty unless the caller read the process's Handle
+# while it ran, so each caller does that right after the start. An empty code
+# says nothing about success: it is an error, never a zero.
+function Get-FinishedExitCode($Process, [string]$What) {
+    $Process.WaitForExit()
+    $code = $Process.ExitCode
+    if ($null -eq $code) { throw "$What finished, but its exit code is missing" }
+    [int]$code
+}
+
+# Detach a scratch VHD with diskpart, run as its own process with its own
+# deadline, its output kept in a file and its duration logged. The detach
+# outlasted a 30 s cleanup deadline on a different fixture in each of runs
+# 38874733868, 38897625186, 38904454140 (Dismount-DiskImage) and 38906122818
+# (diskpart run inline), so a stall now reports what diskpart printed and
+# how long it had run.
+function Dismount-ScratchVhd {
+    param([Parameter(Mandatory=$true)] [string]$Vhd, [int]$TimeoutSeconds = 120)
+    $tempRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
+    $stem = Join-Path $tempRoot ("detach-" + [guid]::NewGuid())
+    Set-Content -LiteralPath "$stem.txt" -Encoding ascii -Value @(
+        "select vdisk file=`"$Vhd`"", 'detach vdisk')
+    try {
+        $watch = [System.Diagnostics.Stopwatch]::StartNew()
+        $p = Start-Process -FilePath "$env:SystemRoot\System32\diskpart.exe" `
+            -ArgumentList '/s', "`"$stem.txt`"" -NoNewWindow -PassThru `
+            -RedirectStandardOutput "$stem.out" -RedirectStandardError "$stem.err"
+        # Keeps the exit code: see Get-FinishedExitCode.
+        $null = $p.Handle
+        if (-not $p.WaitForExit($TimeoutSeconds * 1000)) {
+            $p.Kill()
+            $null = $p.WaitForExit(5000)
+            throw ("diskpart detach vdisk did not exit within $TimeoutSeconds s: " +
+                (Get-Content -Raw -LiteralPath "$stem.out" -ErrorAction SilentlyContinue))
+        }
+        $code = Get-FinishedExitCode $p 'diskpart detach vdisk'
+        $out = Get-Content -Raw -LiteralPath "$stem.out" -ErrorAction SilentlyContinue
+        Write-Host ("diskpart detach exited {0} after {1} ms" -f $code, [int]$watch.Elapsed.TotalMilliseconds)
+        if ($code -ne 0) { throw "diskpart detach vdisk exited ${code}: $out" }
+    } finally {
+        Remove-Item -LiteralPath "$stem.txt", "$stem.out", "$stem.err" -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Test-VhdAttached([string]$Vhd) {
+    $image = Get-DiskImage -ImagePath $Vhd -ErrorAction Stop
+    if ($image.Attached -isnot [bool]) { throw "Cannot determine VHD attachment state: $Vhd" }
+    $image.Attached
+}
+
+function Assert-VhdDetached([string]$Vhd) {
+    if (Test-VhdAttached $Vhd) { throw "Disposable VHD remains attached: $Vhd" }
+}
+
+function Remove-DisposableVhd([string]$Vhd) {
+    if (-not (Test-Path -LiteralPath $Vhd)) { return }
+    if (Test-VhdAttached $Vhd) { Dismount-ScratchVhd -Vhd $Vhd -TimeoutSeconds 120 }
+    Assert-VhdDetached $Vhd
+    Remove-Item -LiteralPath $Vhd -Force -ErrorAction Stop
+    if (Test-Path -LiteralPath $Vhd) { throw "Disposable VHD was not deleted: $Vhd" }
+}
+
+# Use the CLI's binary pipes directly, since PowerShell 5.1 pipelines
+# transcode native output. The dynamic VHD is an ordinary file with
+# omitted blocks represented by its internal allocation table.
+$script:SlateVhdBlockSize = 2MB
+
+function Start-SlateVhdIo([string]$Vhd, [string]$Operation, [long]$Offset, [long]$Length) {
+    $tool = Get-Command rust-img-vhd -CommandType Application -ErrorAction Stop | Select-Object -First 1
+    $info = [Diagnostics.ProcessStartInfo]::new()
+    $info.FileName = $tool.Source
+    $info.Arguments = "img `"$Vhd`" $Operation --offset $Offset"
+    if ($Operation -eq 'read') { $info.Arguments += " --length $Length" }
+    $info.UseShellExecute = $false
+    $info.RedirectStandardInput = $Operation -eq 'write'
+    $info.RedirectStandardOutput = $true
+    # Windows PowerShell opens the child's stdin with the console's encoding and
+    # sends that encoding's byte order mark at once, even when only BaseStream is
+    # used. A UTF-8 console would put three bytes before the image's own.
+    $inputEncoding = [Console]::InputEncoding
+    try {
+        if ($inputEncoding.GetPreamble().Length) {
+            [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+        }
+        [Diagnostics.Process]::Start($info)
+    } finally {
+        if ($inputEncoding.GetPreamble().Length) { [Console]::InputEncoding = $inputEncoding }
+    }
+}
+
+function Write-DynamicVhdPartition {
+    param([string]$ImagePath, [string]$Vhd, [long]$Offset)
+
+    . "$PSScriptRoot/slate-blocks.ps1"
+    Initialize-SlateBlockReader
+    $source = [IO.File]::OpenRead($ImagePath)
+    try {
+        $buffer = [byte[]]::new($script:SlateVhdBlockSize)
+        $position = $Offset
+        [long]$written = 0
+        while ($true) {
+            # Split at virtual block boundaries even when the GPT partition
+            # starts in the middle of a block. Skip only all-zero slices of
+            # this freshly made blank partition.
+            $limit = $buffer.Length - ($position % $buffer.Length)
+            $count = [SlateBlockReader]::Read($source, $buffer, $limit)
+            if ($count -eq 0) { break }
+            if ([SlateBlockReader]::HasData($buffer, $count)) {
+                $process = Start-SlateVhdIo -Vhd $Vhd -Operation write -Offset $position
+                try {
+                    $inputPipe = $process.StandardInput.BaseStream
+                    try { $inputPipe.Write($buffer, 0, $count) } finally { $inputPipe.Dispose() }
+                    # The CLI syncs its writes before returning the receipt.
+                    $receipt = $process.StandardOutput.ReadToEnd()
+                    $process.WaitForExit()
+                    if ($process.ExitCode -ne 0 -or ($receipt | ConvertFrom-Json).bytes -ne $count) {
+                        throw "rust-img-vhd write failed at $position in ${Vhd}: exit $($process.ExitCode), $receipt"
+                    }
+                } finally { $process.Dispose() }
+                $written += $count
+            }
+            $position += $count
+        }
+        Write-Host "VHD partition stream: $written bytes sent for $($position - $Offset) logical bytes ($Vhd)"
+    } finally { $source.Dispose() }
+}
+
+function Get-SlateStreamHash {
+    param([IO.Stream]$Stream, [long]$Length, [string]$Description)
+
+    $hash = [Security.Cryptography.IncrementalHash]::CreateHash(
+        [Security.Cryptography.HashAlgorithmName]::SHA256)
+    try {
+        $buffer = [byte[]]::new(1MB)
+        $remaining = $Length
+        while ($remaining -gt 0) {
+            $count = $Stream.Read($buffer, 0, [int][Math]::Min($buffer.Length, $remaining))
+            if ($count -eq 0) { throw "SHA-256: short read from $Description" }
+            $hash.AppendData($buffer, 0, $count)
+            $remaining -= $count
+        }
+        [BitConverter]::ToString($hash.GetHashAndReset()).Replace('-', '')
+    } finally { $hash.Dispose() }
+}
+
+function Get-DynamicVhdPartitionHash {
+    param([string]$Vhd, [long]$Offset, [long]$Length)
+
+    $process = Start-SlateVhdIo -Vhd $Vhd -Operation read -Offset $Offset -Length $Length
+    $pipe = $process.StandardOutput.BaseStream
+    try {
+        $digest = Get-SlateStreamHash -Stream $pipe -Length $Length -Description $Vhd
+        if ($pipe.ReadByte() -ne -1) { throw "rust-img-vhd read exceeded $Length bytes from $Vhd" }
+        $process.WaitForExit()
+        if ($process.ExitCode -ne 0) { throw "rust-img-vhd read exited $($process.ExitCode): $Vhd" }
+        $digest
+    } finally {
+        $pipe.Dispose()
+        $process.Dispose()
+    }
+}
+
 # Copy the .img to the partition at Offset, 1 MiB at a time. A block of
 # zeros is written only where the destination does not already read as
 # zeros: a new fixed VHD does, and most of each image is zeros. The
@@ -146,7 +309,7 @@ public static class VhdPartitionBlock
     } finally { $src.Close() }
 }
 
-# Wrap an .img into a fixed VHD, mount, GPT-init, partition, and stream
+# Wrap an .img into a VHD, mount, GPT-init, partition, and stream
 # the .img bytes into the partition's offset. Returns @{ Vhd; Disk; }
 # (the caller passes Vhd through to Mount-VhdAndGetLetter and Disk
 # isn't used after this — kept for diag/debugging).
@@ -166,14 +329,27 @@ function Initialize-VhdFromImg {
     param(
         [Parameter(Mandatory=$true)] [string]$ImagePath,
         [Parameter(Mandatory=$true)] [string]$Diag,
-        [switch]$Disposable
+        [switch]$Disposable,
+        [string]$ScratchVhd,
+        [string]$ExpectedImageSha256
     )
 
     if (-not (Test-Path $ImagePath)) {
         throw "image not found on VM: $ImagePath"
     }
 
-    $Vhd = Get-VhdPathFor -ImagePath $ImagePath
+    # An explicit scratch path belongs to a single check. Never reuse a
+    # wrapper that Windows has already mounted or may have changed.
+    if ($ScratchVhd -and $ExpectedImageSha256 -notmatch '^[0-9a-f]{64}$') {
+        throw '-ScratchVhd requires -ExpectedImageSha256'
+    }
+    if ($ExpectedImageSha256 -and -not $ScratchVhd) {
+        throw '-ExpectedImageSha256 requires -ScratchVhd'
+    }
+    $Vhd = if ($ScratchVhd) { $ScratchVhd } else { Get-VhdPathFor -ImagePath $ImagePath }
+    if ($ScratchVhd -and (Test-Path -LiteralPath $Vhd)) {
+        throw "Disposable VHD already exists: $Vhd"
+    }
 
     # Belt-and-braces: tear down any orphaned mount of this Vhd path
     # before we look at the file. A crashed prior run could leave the
@@ -181,11 +357,13 @@ function Initialize-VhdFromImg {
     # would then return early and the caller's Mount-VhdAndGetLetter
     # would fail trying to remount an already-attached image. Run this
     # before the existence check so both paths self-heal.
-    try {
-        Get-DiskImage -ImagePath $Vhd -EA SilentlyContinue |
-            Where-Object Attached |
-            Dismount-DiskImage -EA SilentlyContinue | Out-Null
-    } catch { }
+    if (-not $ScratchVhd) {
+        try {
+            Get-DiskImage -ImagePath $Vhd -EA SilentlyContinue |
+                Where-Object Attached |
+                Dismount-DiskImage -EA SilentlyContinue | Out-Null
+        } catch { }
+    }
 
     # Already-streamed VHD from a prior op — fast path: skip the
     # rust-img-vhd + stream phase, just return the path.
@@ -219,12 +397,18 @@ function Initialize-VhdFromImg {
     $wrapperMb        = $rawSizeMb + 64
     $wrapperSizeBytes = [int64]$wrapperMb * 1MB
 
-    $wrapperType = if ($Disposable) { 'dynamic' } else { 'fixed' }
-    & rust-img-vhd img $Vhd create $wrapperSizeBytes --type $wrapperType *> "$Diag\wrapper-create.txt"
+    $formatArgs = if ($ScratchVhd) {
+        @('--block-size', $script:SlateVhdBlockSize, '--type', 'dynamic')
+    } elseif ($Disposable) {
+        @('--type', 'dynamic')
+    } else {
+        @('--type', 'fixed')
+    }
+    & rust-img-vhd img $Vhd create $wrapperSizeBytes @formatArgs *> "$Diag\wrapper-create.txt"
     if ($LASTEXITCODE -ne 0) {
         throw "rust-img-vhd img create failed exit=$LASTEXITCODE (see wrapper-create.txt)"
     }
-    fsutil sparse setflag $Vhd 0 | Out-Null
+    if (-not $ScratchVhd) { fsutil sparse setflag $Vhd 0 | Out-Null }
 
     # PowerShell variable names are case-insensitive — assigning the
     # Mount-DiskImage CimInstance to `$vhd` would silently overwrite
@@ -239,6 +423,19 @@ function Initialize-VhdFromImg {
     $part = New-Partition -DiskNumber $mountedImg.Number -UseMaximumSize -AssignDriveLetter:$false
     if ($part.Size -lt $rawSize) {
         throw "partition smaller than raw image ($($part.Size) < $rawSize)"
+    }
+
+    if ($ScratchVhd) {
+        # Windows assigned the GPT offset while the partition was blank.
+        # Keep the dynamic carrier detached for both the copy and its hash so
+        # ntfs.sys can first see the data only after it has been verified.
+        Dismount-ScratchVhd -Vhd $Vhd -TimeoutSeconds 120
+        Assert-VhdDetached $Vhd
+        Write-DynamicVhdPartition -ImagePath $ImagePath -Vhd $Vhd -Offset $part.Offset
+        if ((Get-DynamicVhdPartitionHash -Vhd $Vhd -Offset $part.Offset -Length $rawSize) -ne $ExpectedImageSha256) {
+            throw "VHD partition differs from source image: $ImagePath"
+        }
+        return @{ Vhd = $Vhd; Disk = $disk }
     }
 
     # Take the disk offline before opening the raw `\\.\PhysicalDriveN`
@@ -436,13 +633,21 @@ function Sync-VhdToImg {
 # the default is safe-and-redundant rather than fast-and-wrong. Without
 # `KeepImage` the .img is deleted below, so nothing is copied into it: the
 # sync only detaches, and reports a failure as it always did.
+# **`PreserveSource`** discards a disposable wrapper and leaves the
+# original image untouched, including any mount-time metadata changes.
 function Dismount-VhdAndCleanup {
     param(
         [Parameter(Mandatory=$true)] [string]$Vhd,
         [Parameter(Mandatory=$true)] [string]$ImagePath,
         [bool]$KeepImage = $false,
-        [bool]$SyncBack = $true
+        [bool]$SyncBack = $true,
+        [bool]$PreserveSource = $false
     )
+
+    if ($PreserveSource) {
+        Remove-DisposableVhd $Vhd
+        return
+    }
 
     if ($SyncBack) {
         try {
