@@ -215,3 +215,31 @@ fn unreadable_files_and_directories_do_not_create_follow_on_link_findings() {
         assert!(found.is_empty(), "unreadable record {record}: {found:?}");
     }
 }
+
+#[test]
+fn an_unreadable_name_extension_does_not_create_follow_on_link_findings() {
+    let (img, file, _) = volume("unreadable_extension", false, true);
+    let mut io = open(&img);
+    let value = read::read_attribute_value(&mut io, file, AttrType::AttributeList, None).unwrap();
+    let extension = read::parse_attribute_list(&value)
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.type_code == AttrType::FileName as u32 && entry.record_number != file)
+        .unwrap()
+        .record_number;
+    let params = mft_io::read_boot_params_io(&mut io).unwrap();
+    let offset = mft_io::mft_record_offset_io(&mut io, &params, extension).unwrap();
+    io.write_all_at(offset, b"FAIL").unwrap();
+    let mut found = fsck::check_io(&mut io).unwrap().findings;
+    drop(io);
+    std::fs::remove_file(img).unwrap();
+
+    assert!(found.iter().any(|f| matches!(f, CheckFinding::BadRecord {
+        record, ..
+    } if *record == extension)));
+    found.retain(is_link_finding);
+    assert!(
+        found.is_empty(),
+        "unreadable extension {extension}: {found:?}"
+    );
+}
