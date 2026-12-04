@@ -106,7 +106,8 @@ for job in ("changes", "interrupted-bootstrap", "python-abi", "readonly-file-nam
     assert picked(ci, f"{job}-gate") == ["linux-x64"], job
 # ci-ok and the Windows verdict run after everything, whatever happened to it.
 for job in ("ci-ok", "validate-mkfs-windows"):
-    assert ci[f"{job}-gate"]["if"] == "always()" and ci[job]["if"] == "always()", job
+    always = "(github.event_name != 'pull_request' || !github.event.pull_request.draft) && always()"
+    assert ci[f"{job}-gate"]["if"] == always and ci[job]["if"] == always, job
 assert "ci-ok-gate" in listed(ci["ci-ok"]["needs"]), "ci-ok takes its runner from ci-ok-gate"
 print(f"runner gate: {checked} of {jobs_total} jobs take their runner from a gate job, all built to one shape")
 PY
