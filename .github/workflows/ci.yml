@@ -1975,11 +1975,17 @@ jobs:
       # measured locally with four test programs running at once (four test
       # threads each), the scratch images in use at once peaked at 439 MB.
       # A test that outgrows it fails with ENOSPC, by name; nothing is skipped.
+      # FOUR TEST THREADS, because the scratch in use grows with them: libtest
+      # starts one per CPU the pod reports, and the first run of this step
+      # without a cap filled 1 GiB (60 tests failed with ENOSPC, run
+      # 47397572555). The job uses about one core on average (88 CPU-minutes
+      # in 103 minutes), so more threads than four only add scratch.
       - name: Test scratch images on a tmpfs
         run: |
           sudo mkdir -p /mnt/fs-ntfs-test-scratch
           sudo mount -t tmpfs -o size=1g,mode=1777 fs-ntfs-test-scratch /mnt/fs-ntfs-test-scratch
           echo "FS_NTFS_TEST_SCRATCH=/mnt/fs-ntfs-test-scratch" >> "$GITHUB_ENV"
+          echo "RUST_TEST_THREADS=4" >> "$GITHUB_ENV"
       - name: known defects (the ignored tests)
         continue-on-error: true
         run: chore test:ignored
