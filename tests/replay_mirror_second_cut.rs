@@ -24,10 +24,23 @@ struct CutMem {
     bytes: Vec<u8>,
     writes: usize,
     stop_after: Option<usize>,
+    /// Bytes whose reads fail, and whether their writes fail too.
+    broken: Option<(std::ops::Range<u64>, bool)>,
+}
+
+impl CutMem {
+    fn broken_at(&self, offset: u64, len: usize, writing: bool) -> bool {
+        self.broken.as_ref().is_some_and(|(range, writes)| {
+            (!writing || *writes) && offset < range.end && range.start < offset + len as u64
+        })
+    }
 }
 
 impl BlockIo for CutMem {
     fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
+        if self.broken_at(offset, buf.len(), false) {
+            return Err("a bad sector".into());
+        }
         let o = offset as usize;
         buf.copy_from_slice(
             self.bytes
@@ -39,6 +52,9 @@ impl BlockIo for CutMem {
     fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), String> {
         if self.stop_after.is_some_and(|n| self.writes >= n) {
             return Err("the power was cut".into());
+        }
+        if self.broken_at(offset, buf.len(), true) {
+            return Err("a bad sector".into());
         }
         self.writes += 1;
         let o = offset as usize;
@@ -120,6 +136,7 @@ fn sweep(only: Option<u64>) -> usize {
             bytes: image(name),
             writes: 0,
             stop_after: None,
+            broken: None,
         };
         let mut whole = base.clone();
         if fsck::fsck_io(&mut whole, None).is_err() {
@@ -168,4 +185,73 @@ fn sweep(only: Option<u64>) -> usize {
     eprintln!("captures judged: {judged}");
     assert!(bad.is_empty(), "{}", bad.join("\n"));
     judged
+}
+
+/// A mirror copy the replay cannot read counts as stale and is written. One it
+/// can neither read nor write is left as it is, and the replay still finishes,
+/// as every replay did before it made these copies: only a record this replay
+/// changes needs its mirror copy written, as it always has.
+#[test]
+fn a_replay_finishes_when_the_mirror_cannot_be_read_or_written() {
+    let (mut unreadable, mut unusable) = (0usize, 0usize);
+    for name in captures() {
+        let base = CutMem {
+            bytes: image(&name),
+            writes: 0,
+            stop_after: None,
+            broken: None,
+        };
+        let mut whole = base.clone();
+        if fsck::replay_logfile_io(&mut whole).is_err() {
+            continue;
+        }
+        let params = mft_io::read_boot_params_io(&mut whole).expect("boot parameters");
+        let bound = mft_io::mirror_records_bound(&params);
+        let mirror_at = params.mft_mirror_offset().expect("mirror offset");
+        let mirror = mirror_at..mirror_at + bound * params.file_record_size;
+        let mut before = base.clone();
+        let mirror_changes =
+            (0..bound).any(|n| copies(&mut before, n).1 != copies(&mut whole, n).1);
+
+        let mut cut = base.clone();
+        cut.broken = Some((mirror.clone(), false));
+        if let Err(e) = fsck::replay_logfile_io(&mut cut) {
+            panic!("{name}: a replay whose mirror cannot be read refused: {e}");
+        }
+        cut.broken = None;
+        for n in 0..bound {
+            assert!(
+                copies(&mut cut, n) == copies(&mut whole, n),
+                "{name}: with the mirror unreadable, record {n} or its mirror is not what a \
+                 replay that could read it leaves"
+            );
+        }
+        unreadable += 1;
+
+        if !mirror_changes {
+            let mut cut = base.clone();
+            cut.broken = Some((mirror, true));
+            if let Err(e) = fsck::replay_logfile_io(&mut cut) {
+                panic!("{name}: a replay whose mirror cannot be read or written refused: {e}");
+            }
+            unusable += 1;
+        }
+    }
+    eprintln!("unreadable mirror: {unreadable} captures; unreadable and unwritable: {unusable}");
+    assert!(unreadable > 0 && unusable > 0, "nothing was judged");
+}
+
+/// Every Windows-interrupted capture, by name.
+fn captures() -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir("test-disks")
+        .expect("test-disks")
+        .filter_map(|entry| {
+            let file = entry.ok()?.file_name().into_string().ok()?;
+            let name = file.strip_suffix(".img.gz")?;
+            (name.starts_with("windows-interrupted-") && !name.ends_with(".recovered"))
+                .then(|| name.to_string())
+        })
+        .collect();
+    names.sort();
+    names
 }
