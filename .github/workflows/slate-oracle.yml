@@ -119,16 +119,50 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: slate-writer-cases-${{ github.sha }}
+          path: tmp/writer-input
+      # On homelab Windows the download step has returned success with a
+      # partially extracted archive. Check the inventory before builds or
+      # scratch volumes. The grader still checks each assigned image's hash.
+      - name: Check the Slate writer artifact
+        shell: bash
+        env:
+          WRITER_ARTIFACT: slate-writer-cases-${{ github.sha }}
+        run: |
+          root=tmp/writer-input/slate-writer
+          manifest="$root/captures.tsv"
+          missing() {
+            printf 'Incomplete %s download: %s\n' "$WRITER_ARTIFACT" "$1" >&2
+            exit 1
+          }
+          [[ -s "$manifest" ]] || missing "missing or empty manifest at $manifest"
+          {
+            IFS= read -r header || missing "truncated header in $manifest"
+            [[ ${header%$'\r'} == $'case\tscenario\timage\tsha256' ]] ||
+              missing "invalid header in $manifest"
+            count=0
+            while IFS=$'\t' read -r name _scenario image _digest || [[ -n "$name" ]]; do
+              [[ "$name" =~ ^[A-Za-z0-9_-]+$ && "$image" == "$name.img" ]] ||
+                missing "invalid capture row for '$name' in $manifest"
+              path="$root/images/$image"
+              [[ -s "$path" ]] || missing "producer case '$name' has a missing or empty image at $path"
+              count=$((count + 1))
+            done
+            [[ "$count" -gt 0 ]] || missing "no capture rows in $manifest"
+          } < "$manifest"
+          lab="$root/lab-source/slate-write-lab-source.img"
+          for path in "$lab" "$lab.json"; do
+            [[ -s "$path" ]] ||
+              missing "producer case 'cli-write-at-win-verify-chkdsk' has a missing or empty lab input at $path"
+          done
       # The contracts below grade scratch volumes of their own, not the cases, so one
       # shard runs them.
       - name: Windows namespace and stream manifest contracts (floor 14)
         if: matrix.shard == 0
         shell: pwsh
         run: ./tests/scripts/slate-windows-manifest.ps1
-      - uses: actions/download-artifact@v4
-        with:
-          name: slate-writer-cases-${{ github.sha }}
-          path: tmp/writer-input
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.95.0

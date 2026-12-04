@@ -187,8 +187,11 @@ if ($WriterCases) {
         $seen[$capture.case] = $true
         if (-not (Test-InShard $capture.case)) { continue }
         $source = Join-Path $WriterImages $capture.image
+        if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+            throw "Writer artifact is missing the image for producer case '$($capture.case)' at $source"
+        }
         if ((Get-Sha256 $source) -ne $capture.sha256) {
-            throw "Writer capture $($capture.case) is not the SHA-256 exported by the matrix recipe"
+            throw "Writer artifact image for producer case '$($capture.case)' at $source has a different SHA-256 than the matrix recipe exported"
         }
         $image = Join-Path $images $capture.image
         Copy-Item -LiteralPath $source -Destination $image -Force
