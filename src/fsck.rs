@@ -56,6 +56,7 @@
 //! C ABI `fs_ntfs_fsck_with_callbacks` for the external entry point.
 
 use crate::error::{Error, Kind};
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -1113,6 +1114,22 @@ pub enum CheckFinding {
     /// extension records, and a record with no `$FILE_NAME` at all are not
     /// compared.
     LinkCountDrift { record: u64, links: u16, names: u16 },
+    /// Directory `parent` indexes `name` for `record`, whose base and
+    /// extension records have no matching `$FILE_NAME`.
+    IndexEntryMissingFileName {
+        record: u64,
+        parent: u64,
+        name: String,
+    },
+    /// File `record` has a `$FILE_NAME` for `name` under `parent`,
+    /// whose `$I30` has no matching entry for that name and file.
+    FileNameMissingIndexEntry {
+        record: u64,
+        parent: u64,
+        name: String,
+    },
+    /// A directory's `$I30` could not be read to compare its names.
+    DirectoryIndexUnreadable { parent: u64, reason: String },
 }
 
 /// What [`check_io`] read, and what it found.
@@ -1185,10 +1202,11 @@ pub fn logfile_state_io<T: FsckIo>(io: &mut T) -> Result<LogfileState, Error> {
 /// attribute's presence in its base record's list (#822), and, on a volume
 /// tracking quotas, each owner's usage in `$Extend\$Quota:$Q` against what
 /// its files are charged (#678), and each base record's hard-link count
-/// against its `$FILE_NAME` attributes (#583).
+/// against its `$FILE_NAME` attributes (#583). When the log has no work
+/// to replay, compare directory `$I30` entries with the names in their
+/// targets' base and extension records (#1506).
 ///
-/// NOT A STRUCTURAL CHECKER. It does not follow indexes; a volume this calls clean is one on
-/// which none of THESE is wrong, and Windows' chkdsk remains the authority.
+/// Windows' chkdsk remains the authority for a full structural check.
 /// An error is a volume too damaged to answer the questions at all (no boot
 /// sector, no `$MFT`, no `$Volume`).
 pub fn check_io<T: FsckIo>(io: &mut T) -> Result<CheckReport, Error> {
@@ -1215,6 +1233,7 @@ pub fn check_io<T: FsckIo>(io: &mut T) -> Result<CheckReport, Error> {
     // Files whose own charge is not what their allocation costs, reported
     // only if the volume turns out to track quotas.
     let mut charge_drift = Vec::new();
+    let mut file_names = FileNameLinks::default();
 
     // Every in-use record reads as a record.
     let bitmap = crate::mft_bitmap::locate_io(io)?;
@@ -1257,8 +1276,15 @@ pub fn check_io<T: FsckIo>(io: &mut T) -> Result<CheckReport, Error> {
                 check_list_records(io, &bitmap, record, &rec, &mut findings);
                 check_extension_list(io, record, &rec, &mut findings);
                 check_link_count(record, &rec, &mut findings);
+                if account {
+                    file_names.collect(record, &rec);
+                }
             }
         }
+    }
+
+    if account {
+        file_names.check(io, &bitmap, &mut findings);
     }
 
     // $MFTMirr agrees with $MFT, byte for byte, on disk (fixups included:
@@ -1311,6 +1337,176 @@ pub fn check_io<T: FsckIo>(io: &mut T) -> Result<CheckReport, Error> {
         clusters_scanned,
         findings,
     })
+}
+
+/// Keep only linkage keys, grouped by parent. Like the cluster accounting
+/// pass, this retains metadata proportional to the claims being compared.
+type DirectoryNames = BTreeMap<(u64, Vec<u8>), bool>;
+
+#[derive(Default)]
+struct FileNameLinks {
+    by_parent: BTreeMap<u64, DirectoryNames>,
+    directories: Vec<u64>,
+}
+
+impl FileNameLinks {
+    fn collect(&mut self, record: u64, rec: &[u8]) {
+        use crate::mft_io::{record_flags, MFT_FLAG_DIRECTORY};
+        use crate::read::{FIRST_LISTED_RECORD, ROOT_RECORD_NUMBER};
+
+        let base_reference = u64_le(rec, REC_BASE_REFERENCE);
+        if base_reference == 0
+            && record_flags(rec) & MFT_FLAG_DIRECTORY != 0
+            && (record == ROOT_RECORD_NUMBER
+                || record >= FIRST_LISTED_RECORD
+                || crate::attr_io::find_attribute(
+                    rec,
+                    AttrType::IndexRoot,
+                    Some(crate::mkfs::stream::I30),
+                )
+                .is_some())
+        {
+            self.directories.push(record);
+        }
+
+        let base = if base_reference == 0 {
+            record
+        } else {
+            base_reference & RECORD_NUMBER_MASK
+        };
+        // The root self-name and the reserved metadata records have special
+        // linkage, and are also excluded by the ordinary directory listing.
+        if base < FIRST_LISTED_RECORD {
+            return;
+        }
+
+        for attr in crate::attr_io::iter_attributes(rec)
+            .filter(|attr| attr.type_code == AttrType::FileName as u32)
+        {
+            let Some((start, len)) =
+                crate::attr_io::resident_value_start(&attr).zip(attr.resident_value_length)
+            else {
+                continue;
+            };
+            let value = &rec[start..start + len as usize];
+            let Some(&units) = value.get(0x40) else {
+                continue;
+            };
+            let Some(name) = value.get(0x42..0x42 + usize::from(units) * 2) else {
+                continue;
+            };
+            let parent = u64_le(value, 0) & RECORD_NUMBER_MASK;
+            self.by_parent
+                .entry(parent)
+                .or_default()
+                .insert((base, name.to_vec()), false);
+        }
+    }
+
+    fn check<T: FsckIo>(
+        mut self,
+        io: &mut T,
+        bitmap: &crate::mft_bitmap::MftBitmap,
+        findings: &mut Vec<CheckFinding>,
+    ) {
+        for parent in self.directories {
+            let mut names = self.by_parent.remove(&parent).unwrap_or_default();
+            if let Err(error) = check_directory_links(io, bitmap, parent, &mut names, findings) {
+                findings.push(CheckFinding::DirectoryIndexUnreadable {
+                    parent,
+                    reason: error.to_string(),
+                });
+            } else {
+                report_unindexed_names(parent, names, findings);
+            }
+        }
+        // A parent reference to a free record or a non-directory also
+        // cannot have an index entry for the name.
+        for (parent, names) in self.by_parent {
+            report_unindexed_names(parent, names, findings);
+        }
+    }
+}
+
+fn report_unindexed_names(parent: u64, names: DirectoryNames, findings: &mut Vec<CheckFinding>) {
+    for ((record, name), indexed) in names {
+        if !indexed {
+            findings.push(CheckFinding::FileNameMissingIndexEntry {
+                record,
+                parent,
+                name: display_link_name(&name),
+            });
+        }
+    }
+}
+
+fn display_link_name(name: &[u8]) -> String {
+    char::decode_utf16(
+        name.chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]])),
+    )
+    .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+    .collect()
+}
+
+fn check_directory_links<T: FsckIo>(
+    io: &mut T,
+    bitmap: &crate::mft_bitmap::MftBitmap,
+    parent: u64,
+    names: &mut DirectoryNames,
+    findings: &mut Vec<CheckFinding>,
+) -> Result<(), Error> {
+    use crate::{idx_block, index_io};
+
+    let (_, directory) = crate::read::read_directory_record_io(io, parent)?;
+    // One node at a time. Compare raw UTF-16, including DOS aliases and
+    // case-only differences, without retaining a second volume-wide index.
+    let mut entries = Vec::new();
+    let mut collect = |reference, name: &[u8], _, _| {
+        let record = reference & RECORD_NUMBER_MASK;
+        if record >= crate::read::FIRST_LISTED_RECORD {
+            entries.push((record, name.to_vec()));
+        }
+    };
+    index_io::visit_index_root_entries(&directory, &mut collect)?;
+    compare_index_links(io, bitmap, parent, names, &mut entries, findings);
+    if index_io::index_root_flags(&directory)
+        .is_some_and(|flags| flags & index_io::IH_FLAG_HAS_SUBNODES != 0)
+    {
+        let allocation = idx_block::load_for_directory_io(io, parent)?;
+        for vcn in allocation.allocated_block_vcns() {
+            let block = idx_block::read_indx_block_io(io, &allocation, vcn)?;
+            index_io::visit_indx_block_entries(&block, |reference, name, _, _| {
+                let record = reference & RECORD_NUMBER_MASK;
+                if record >= crate::read::FIRST_LISTED_RECORD {
+                    entries.push((record, name.to_vec()));
+                }
+            })?;
+            compare_index_links(io, bitmap, parent, names, &mut entries, findings);
+        }
+    }
+    Ok(())
+}
+
+fn compare_index_links<T: FsckIo>(
+    io: &mut T,
+    bitmap: &crate::mft_bitmap::MftBitmap,
+    parent: u64,
+    names: &mut DirectoryNames,
+    entries: &mut Vec<(u64, Vec<u8>)>,
+    findings: &mut Vec<CheckFinding>,
+) {
+    for key in entries.drain(..) {
+        if let Some(indexed) = names.get_mut(&key) {
+            *indexed = true;
+        } else if crate::mft_bitmap::is_allocated_io(io, bitmap, key.0).unwrap_or(false) {
+            findings.push(CheckFinding::IndexEntryMissingFileName {
+                record: key.0,
+                parent,
+                name: display_link_name(&key.1),
+            });
+        }
+    }
 }
 
 /// The hard-link count in base record `record`'s header against the
