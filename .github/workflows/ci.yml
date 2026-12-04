@@ -254,6 +254,15 @@ jobs:
     runs-on: ${{ needs.test-linux-x64-gate.outputs.runner }}
     env:
       CARGO_BUILD_JOBS: 2
+      # No debug info in this job's dev and test builds: the overflow-checked
+      # `cargo test --lib` below and the log record oracle. Overflow checks and
+      # debug assertions stay on, EXPECT_OVERFLOW_CHECKS still proves the build
+      # traps, and a panic still names its file and line. The debug unit build
+      # was the job's largest compile: 1.70 GB peak RSS, against 1.08 GB without
+      # debug info; its library artifacts were 166 MB, now 22 MB. test-opt
+      # already builds without it (Cargo.toml).
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     # Every pull request runs both Linux architectures and the Darwin build below.
     # Only a push to main uses quick Linux checks, after the queue validated the tree.
     needs: [changes, test-linux-x64-gate]
@@ -297,7 +306,9 @@ jobs:
             target
           # runner.arch: both Linux legs report runner.os == Linux, and a
           # shared key would restore one architecture's target/ on the other.
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          # -nodebug: the old key's dependencies were built with debug info,
+          # which the job no longer asks for, so they would rebuild every run.
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-nodebug-${{ hashFiles('**/Cargo.lock') }}
       - run: cargo fmt --check
 
       - name: Retain independent physical positions in the immutable Windows log
