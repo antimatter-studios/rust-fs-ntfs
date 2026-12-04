@@ -1027,7 +1027,7 @@ jobs:
           NTFS_LIST_RECORD_CHECK_IMAGES: tmp/list-record-check
         run: |
           $failed = @()
-          cargo test --locked --test check_io_attribute_list_records
+          cargo test --locked --test check_io_attribute_list_records -- --show-output
           if ($LASTEXITCODE -ne 0) { $failed += 'check_io extension-record cases failed' }
           # Clean + readonly records the raw result without the Damaged
           # shape's implicit /F and post-repair /scan passes. The next step
@@ -1074,7 +1074,7 @@ jobs:
         env:
           NTFS_LIST_CHECK_IMAGES: tmp/list-check
         run: |
-          cargo test --locked --test check_io_attribute_list_attributes
+          cargo test --locked --test check_io_attribute_list_attributes -- --show-output
           if ($LASTEXITCODE -ne 0) { throw 'attribute-list checker disagreed with its cases' }
           foreach ($case in @('clean', 'type', 'name', 'vcn', 'instance', 'unlisted-attribute', 'unlisted-record', 'self-entry', 'order-type')) {
             $shape = if ($case -eq 'clean') { 'Clean' } else { 'Damaged' }

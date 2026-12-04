@@ -49,7 +49,7 @@ fn copy_with_an_extension(tag: &str) -> (String, u64, u64) {
         }
         None => common::temp_image_path(format!("checklist_{tag}")),
     };
-    std::fs::copy(FIXTURE, &img).expect("copy the fixture");
+    common::copy_sparse_oracle_image(FIXTURE, &img).expect("copy the fixture");
     let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
     let base = write::resolve_path_to_record_number_io(&mut io, "/many.bin").expect("/many.bin");
     let list = read::read_attribute_value(&mut io, base, AttrType::AttributeList, None)
