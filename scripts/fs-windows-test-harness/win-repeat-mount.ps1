@@ -48,7 +48,7 @@ $Vhd = Get-VhdPathFor -ImagePath $ImagePath
 try {
     # Initialize-VhdFromImg leaves the wrapper dismounted, which is
     # the right starting state for the cycle loop below.
-    $null = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag
+    $null = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag -Disposable:(-not $KeepImageBool)
 
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     for ($i = 1; $i -le $cyclesInt; $i++) {

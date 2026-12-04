@@ -251,6 +251,36 @@ Set-Item -Path 'function:script:Write-VhdPartitionFromImage' -Value ([scriptbloc
 $init = ${function:Initialize-VhdFromImg}.ToString()
 Check ($init -match '(?s)IsOffline \$true.*Write-VhdPartitionFromImage.*catch \{\s*\$writeFailed = \$true\s*throw.*IsOffline \$false') 'the wrapper is streamed while the disk is offline, and a failed stream is thrown'
 
+# A fixed wrapper is written in full before the image goes in; a dynamic one
+# only where the image has data. Only a wrapper nobody copies back from may
+# be dynamic: Sync-VhdToImg reads the partition straight out of the file,
+# which is the disk's bytes only in a fixed VHD. The create is the last
+# thing observed: the stand-in fails it, and nothing is attached.
+function rust-img-vhd {
+    $script:Created = $args -join ' '
+    $global:LASTEXITCODE = 1
+}
+function Created-Type([hashtable]$with) {
+    $script:Created = $null
+    [IO.File]::WriteAllBytes($script:Img, [byte[]]::new($script:ImgSize))
+    if (Test-Path -LiteralPath $script:Vhd) { Remove-Item -LiteralPath $script:Vhd -Force }
+    try { Initialize-VhdFromImg -ImagePath $script:Img -Diag $script:Work @with } catch { }
+    if ($script:Created -match '--type (\S+)') { $Matches[1] } else { "none: $script:Created" }
+}
+$t = Created-Type @{}
+Check ($t -eq 'fixed') "a wrapper that may be copied back is fixed (saw $t)"
+$t = Created-Type @{ Disposable = $true }
+Check ($t -eq 'dynamic') "a wrapper deleted with its image is dynamic (saw $t)"
+
+# Every harness script that deletes its image (KeepImage false) asks for the
+# dynamic wrapper, and only then.
+$harness = [IO.Path]::Combine($PSScriptRoot, '..', '..', 'scripts', 'fs-windows-test-harness')
+foreach ($f in Get-ChildItem -LiteralPath $harness -Filter 'win-*.ps1') {
+    $text = [IO.File]::ReadAllText($f.FullName)
+    if ($text -notmatch 'Dismount-VhdAndCleanup -Vhd \$Vhd -ImagePath \$ImagePath -KeepImage \$KeepImageBool') { continue }
+    Check ($text -match 'Initialize-VhdFromImg -ImagePath \$ImagePath -Diag \$Diag -Disposable:\(-not \$KeepImageBool\)') "$($f.Name) asks for a dynamic wrapper exactly when it deletes the image"
+}
+
 [IO.Directory]::Delete($script:Work, $true)
 
 if ($script:fails -gt 0) {

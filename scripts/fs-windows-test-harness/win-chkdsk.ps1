@@ -42,8 +42,9 @@
 #   2 for config errors (bad -VerdictShape, missing /scan in
 #     RepairRequired modes, no modes at all for Damaged)
 #
-# Phase 1e (done): this script invokes `rust-img-vhd img <vhd> create --type fixed` from
-# antimatter-studios/rust-img-vhd to wrap the .img into a VHD before
+# Phase 1e (done): this script invokes `rust-img-vhd img <vhd> create` from
+# antimatter-studios/rust-img-vhd to wrap the .img into a VHD (dynamic when
+# the image is deleted afterwards, fixed when it is kept) before
 # mounting (replaced the prior qemu-img dep). The rest of the
 # lifecycle (mount, initialize, dd, chkdsk) is unchanged.
 
@@ -84,7 +85,7 @@ $state = $null
 $Vhd = Get-VhdPathFor -ImagePath $ImagePath
 
 try {
-    $state = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag
+    $state = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag -Disposable:(-not $KeepImageBool)
     $letter = Mount-VhdAndGetLetter -Vhd $state.Vhd
 
     # ── chkdsk passes ─────────────────────────────────────────────
