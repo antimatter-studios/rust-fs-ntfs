@@ -200,7 +200,7 @@ pub(crate) fn read_index_record_io<T: BlockIo + ?Sized>(
 /// trade). A stale entry can therefore still appear in a listing and be
 /// refused when used, which is the visible failure rather than the silent
 /// one.
-fn refuse_if_stale(
+pub(crate) fn refuse_if_stale(
     record: &[u8],
     record_number: u64,
     reference_sequence: u16,
@@ -634,6 +634,33 @@ fn stitch_segments<T: BlockIo + ?Sized>(
             data_runs::decode_runs(pairs)
         };
 
+    let end_of_segment = |entry: &AttrListEntry,
+                          record: &[u8],
+                          loc: &attr_io::AttrLocation,
+                          runs: &[data_runs::DataRun]|
+     -> Result<u64, Error> {
+        let start = vcn_field(record, loc, attr_off::NONRES_FIRST_VCN)?;
+        let last = vcn_field(record, loc, attr_off::NONRES_LAST_VCN)?;
+        let end = last
+            .checked_add(1)
+            .filter(|&end| start == entry.starting_vcn && end > start)
+            .ok_or_else(|| {
+                Error::io(format!(
+                    "{what}: the segment $ATTRIBUTE_LIST puts at VCN {} covers VCNs \
+                     {start}..={last}",
+                    entry.starting_vcn
+                ))
+            })?;
+        let covered = runs.last().map_or(0, |run| run.starting_vcn + run.length);
+        if covered != end - start {
+            return Err(Error::io(format!(
+                "{what}: the segment at VCN {start} maps {covered} clusters where its header \
+                 says VCNs {start}..={last}"
+            )));
+        }
+        Ok(end)
+    };
+
     let first = segments[0];
     if first.starting_vcn != 0 {
         return Err(Error::io(format!(
@@ -643,40 +670,22 @@ fn stitch_segments<T: BlockIo + ?Sized>(
     }
     let (params, mut record, loc) = segment(io, first)?;
     let mut runs = runs_of(&record, &loc)?;
-    let mut next_vcn = vcn_field(&record, &loc, attr_off::NONRES_LAST_VCN)?.wrapping_add(1);
+    let mut next_vcn = end_of_segment(first, &record, &loc, &runs)?;
     for entry in &segments[1..] {
-        if entry.starting_vcn != next_vcn {
+        let start = entry.starting_vcn;
+        if start != next_vcn {
             return Err(Error::io(format!(
-                "{what}: a segment starts at VCN {} where VCN {next_vcn} was expected",
-                entry.starting_vcn
+                "{what}: a segment starts at VCN {start} where VCN {next_vcn} was expected"
             )));
         }
         let (_, ext, ext_loc) = segment(io, entry)?;
-        let ext_first = vcn_field(&ext, &ext_loc, attr_off::NONRES_FIRST_VCN)?;
-        let ext_last = vcn_field(&ext, &ext_loc, attr_off::NONRES_LAST_VCN)?;
-        if ext_first != entry.starting_vcn || ext_last < ext_first {
-            return Err(Error::io(format!(
-                "{what}: the segment $ATTRIBUTE_LIST puts at VCN {} covers VCNs \
-                 {ext_first}..={ext_last}",
-                entry.starting_vcn
-            )));
+        let mut extension_runs = runs_of(&ext, &ext_loc)?;
+        next_vcn = end_of_segment(entry, &ext, &ext_loc, &extension_runs)?;
+        for run in &mut extension_runs {
+            // The validated segment end bounds every relative VCN.
+            run.starting_vcn += start;
         }
-        let mut covered = 0u64;
-        for mut run in runs_of(&ext, &ext_loc)? {
-            run.starting_vcn = run
-                .starting_vcn
-                .checked_add(ext_first)
-                .ok_or_else(|| Error::io(format!("{what}: a segment's VCNs overflow")))?;
-            covered = covered.saturating_add(run.length);
-            runs.push(run);
-        }
-        if covered != ext_last - ext_first + 1 {
-            return Err(Error::io(format!(
-                "{what}: the segment at VCN {ext_first} maps {covered} clusters where its header \
-                 says VCNs {ext_first}..={ext_last}"
-            )));
-        }
-        next_vcn = ext_last + 1;
+        runs.extend(extension_runs);
     }
     let allocated = vcn_field(&record, &loc, attr_off::NONRES_ALLOCATED_LENGTH)?;
     let cluster_size = params.cluster_size.max(1);
@@ -720,7 +729,7 @@ fn stitch_segments<T: BlockIo + ?Sized>(
 /// returned as a complete one. The caller says which kind it is asking
 /// for, because only the caller knows.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Holes {
+pub(crate) enum Holes {
     /// Sparse runs and the tail past `initialized_size` read as zeros.
     AreZeros,
     /// The runs must span `data_size` and `initialized_size` must reach
@@ -728,7 +737,7 @@ enum Holes {
     AreAnError,
 }
 
-fn read_value_from_record<T: BlockIo + ?Sized>(
+pub(crate) fn read_value_from_record<T: BlockIo + ?Sized>(
     io: &mut T,
     params: &crate::mft_io::BootParams,
     record: &[u8],
