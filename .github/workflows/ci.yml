@@ -3072,7 +3072,7 @@ jobs:
 
   box-cache:
     name: pinned Vagrant box cache on main
-    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: box-cache-gate
     runs-on: ${{ needs.box-cache-gate.outputs.runner }}
     timeout-minutes: 15
