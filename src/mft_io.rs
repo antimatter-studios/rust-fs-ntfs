@@ -1019,6 +1019,27 @@ pub(crate) fn sync_mftmirr_record_with_io<T: BlockIo + ?Sized>(
     params: &BootParams,
     record_number: u64,
 ) -> Result<(), Error> {
+    copy_record_to_mirror(io, params, record_number, false)
+}
+
+/// [`sync_mftmirr_record_io`], writing nothing when the mirror's copy of the
+/// record is already byte for byte the record. A `$LogFile` replay uses it for
+/// the records the log names and finds already written: their mirror copy is
+/// stale only when an earlier replay stopped before making it.
+pub fn sync_stale_mftmirr_record_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    record_number: u64,
+) -> Result<(), Error> {
+    let params = read_boot_params_io(io)?;
+    copy_record_to_mirror(io, &params, record_number, true)
+}
+
+fn copy_record_to_mirror<T: BlockIo + ?Sized>(
+    io: &mut T,
+    params: &BootParams,
+    record_number: u64,
+    only_if_stale: bool,
+) -> Result<(), Error> {
     if record_number >= mirror_records_bound(params) {
         return Ok(());
     }
@@ -1067,6 +1088,13 @@ pub(crate) fn sync_mftmirr_record_with_io<T: BlockIo + ?Sized>(
     let mut raw = vec![0u8; params.file_record_size as usize];
     let source_at = mft_record_offset_io(io, &params, record_number)?;
     io.read_exact_at(source_at, &mut raw)?;
+    if only_if_stale {
+        let mut mirrored = vec![0u8; raw.len()];
+        io.read_exact_at(mirror_at, &mut mirrored)?;
+        if mirrored == raw {
+            return Ok(());
+        }
+    }
     io.write_all_at(mirror_at, &raw)?;
     Ok(io.sync()?)
 }
