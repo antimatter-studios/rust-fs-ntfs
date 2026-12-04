@@ -26,6 +26,11 @@ rust-fs-ntfs = { path = ".." }
 ntfs = { version = "0.4", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# tests/common/patched_image.rs, which the operation_sequence target includes
+# through tests/op_sequence_model, implements rust-fs-core's device traits and
+# digests images with SHA-256. Same requirements as the library's own.
+rust-fs-core = { version = "0.5", features = ["layers"] }
+sha2 = "0.10"
 
 [[bin]]
 name = "operation_sequence"
