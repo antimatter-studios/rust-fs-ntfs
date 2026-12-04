@@ -3092,6 +3092,19 @@ jobs:
       # The host half of the Windows matrix's cli scenarios, without the VM:
       # a break in it used to show only in the Windows job, ten minutes in
       # (#546). Windows still grades the images there.
+      #
+      # Its images go on a tmpfs of their own. Each fs.ntfs write syncs
+      # eight times, and the empty-directory scenario alone makes about
+      # 1,200 calls: on a busy runner disk the step waited 7-12 minutes on
+      # syncs for 6.5 CPU-minutes of work. The tests read back the same
+      # bytes either way. The runner's /dev/shm is 64 MiB, under the 28 MB
+      # snapshot plus its work, so this mounts one sized for the step.
+      - name: A tmpfs for the host steps' images
+        run: |
+          dir="$RUNNER_TEMP/host-steps-tmpfs"
+          mkdir -p "$dir"
+          sudo mount -t tmpfs -o size=1g,mode=1777 tmpfs "$dir"
+          echo "HOST_STEPS_TMP=$dir" >> "$GITHUB_ENV"
       - name: chore test:cli:host
         run: chore test:cli:host
       - name: Download Windows-authored native read fixtures

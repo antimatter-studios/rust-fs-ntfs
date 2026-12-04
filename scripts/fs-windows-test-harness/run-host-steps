@@ -43,6 +43,7 @@ import argparse
 import csv
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -199,7 +200,11 @@ def main() -> int:
             return 1
 
     run_id = str(int(time.time() * 1000))
-    image_dir = repo_root / "tmp" / "host-steps"
+    # HOST_STEPS_TMP puts the images on another file system: CI points it at
+    # a tmpfs, where the CLI's syncs (eight for each fs.ntfs write) return at
+    # once instead of waiting on the runner's disk. What a step writes and
+    # reads back is the same either way, and nothing here outlives the run.
+    image_dir = Path(os.environ.get("HOST_STEPS_TMP") or repo_root / "tmp") / "host-steps"
     flat = {"image_dir": str(image_dir), "run_id": run_id}
 
     failed = 0
