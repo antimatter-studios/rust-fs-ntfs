@@ -77,14 +77,8 @@ function Get-VhdPathFor {
     return [System.IO.Path]::ChangeExtension($ImagePath, ".vhd")
 }
 
-# Copy the .img to the partition at Offset, 1 MiB at a time. A block of
-# zeros is written only where the destination does not already read as
-# zeros: a new fixed VHD does, and most of each image is zeros. The
-# destination is read rather than trusted, so it ends up byte for byte the
-# image whatever it held before.
-function Write-VhdPartitionFromImage {
-    param([string]$ImagePath, [string]$Destination, [long]$Offset, [int]$SectorSize)
-
+# Block helpers shared by the copy into a wrapper and the copy back out.
+function Add-VhdPartitionBlockType {
     if (-not ('VhdPartitionBlock' -as [type])) {
         Add-Type -TypeDefinition @'
 using System.IO;
@@ -113,6 +107,17 @@ public static class VhdPartitionBlock
 }
 '@
     }
+}
+
+# Copy the .img to the partition at Offset, 1 MiB at a time. A block of
+# zeros is written only where the destination does not already read as
+# zeros: a new fixed VHD does, and most of each image is zeros. The
+# destination is read rather than trusted, so it ends up byte for byte the
+# image whatever it held before.
+function Write-VhdPartitionFromImage {
+    param([string]$ImagePath, [string]$Destination, [long]$Offset, [int]$SectorSize)
+
+    Add-VhdPartitionBlockType
     $src = [System.IO.File]::Open($ImagePath, [System.IO.FileMode]::Open,
         [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
     try {
@@ -395,28 +400,62 @@ function Sync-VhdToImg {
     $offset = [long]$part.Offset
     Dismount-DiskImage -ImagePath $Vhd -ErrorAction Stop | Out-Null
     if ($DetachOnly) { return }
+    # The .img is made sparse and emptied, and only the blocks of the
+    # partition that hold data are written into it: a fixture image is
+    # mostly zeros, and copying it in full wrote every byte again. Each
+    # block is hashed on the way in, and the .img is hashed after the
+    # flush, so a hole that does not read back as zeros fails here.
+    Add-VhdPartitionBlockType
+    Set-FileSparse -Path $ImagePath
     $src = [System.IO.File]::Open($Vhd, [System.IO.FileMode]::Open,
         [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
     try {
+        $hash = [System.Security.Cryptography.IncrementalHash]::CreateHash(
+            [System.Security.Cryptography.HashAlgorithmName]::SHA256)
         $dst = [System.IO.File]::Open($ImagePath, [System.IO.FileMode]::Open,
             [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
         try {
+            $dst.SetLength(0)
+            $dst.SetLength($imgSize)
             $src.Seek($offset, [System.IO.SeekOrigin]::Begin) | Out-Null
-            $buf = New-Object byte[] 16MB
-            $remaining = $imgSize
-            while ($remaining -gt 0) {
-                $n = $src.Read($buf, 0, [int][Math]::Min($buf.Length, $remaining))
-                if ($n -le 0) {
+            $buf = New-Object byte[] 1MB
+            [long]$position = 0
+            [long]$written = 0
+            while ($position -lt $imgSize) {
+                $want = [int][Math]::Min($buf.Length, $imgSize - $position)
+                $n = [VhdPartitionBlock]::Read($src, $buf, $want)
+                if ($n -lt $want) {
                     # A short wrapper is a truncation, not a normal EOF:
                     # never ship a partially synced .img.
-                    throw "Sync-VhdToImg: short read from $Vhd; $remaining bytes not copied"
+                    throw "Sync-VhdToImg: short read from $Vhd; $($imgSize - $position - $n) bytes not copied"
                 }
-                $dst.Write($buf, 0, $n)
-                $remaining -= $n
+                $hash.AppendData($buf, 0, $n)
+                if (-not [VhdPartitionBlock]::IsZero($buf, $n)) {
+                    $dst.Seek($position, [System.IO.SeekOrigin]::Begin) | Out-Null
+                    $dst.Write($buf, 0, $n)
+                    $written += $n
+                }
+                $position += $n
             }
             $dst.Flush($true)
         } finally { $dst.Close() }
+        $expected = [BitConverter]::ToString($hash.GetHashAndReset()).Replace('-', '').ToLowerInvariant()
     } finally { $src.Close() }
+    $actual = (Get-FileHash -LiteralPath $ImagePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -ne $expected) {
+        throw "Sync-VhdToImg: $ImagePath hashes $actual, the partition $expected"
+    }
+    Write-Host "Sync-VhdToImg: wrote $written of $imgSize bytes, sha256 $actual"
+}
+
+# Mark a file sparse, so a range never written takes no space and costs no
+# write. NTFS otherwise fills the gap before a write past the valid data with
+# zeros. Elsewhere a file extended past its end is a hole already.
+function Set-FileSparse {
+    param([Parameter(Mandatory=$true)] [string]$Path)
+    if ([System.Environment]::OSVersion.Platform -ne [System.PlatformID]::Win32NT) { return }
+    $out = & fsutil sparse setflag $Path 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "fsutil sparse setflag $Path failed exit=$($LASTEXITCODE): $out" }
 }
 
 # Tear down a VHD wrapper (best-effort dismount + remove the file).
