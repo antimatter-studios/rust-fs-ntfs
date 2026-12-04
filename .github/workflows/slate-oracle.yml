@@ -257,6 +257,12 @@ jobs:
     needs: [writer-cases, windows-cases, slate-check-gate]
     runs-on: ${{ needs.slate-check-gate.outputs.runner }}
     timeout-minutes: 30
+    # Set only once Slate's writer has produced its copies, so the Windows
+    # grading jobs below run when there is something to grade, whether or
+    # not the comparison agreed, and are skipped (not failed on a missing
+    # artifact) when this job was skipped, timed out or broke before then.
+    outputs:
+      writes: ${{ steps.slate-writes.outputs.written }}
     env:
       CARGO_BUILD_JOBS: 2
     steps:
@@ -326,10 +332,12 @@ jobs:
           writer="$(bash scripts/slate-oracle.sh build "$RUNNER_TEMP/slate-ntfs" ntfs-write-lab)"
           echo "SLATE_WRITER=$writer" >>"$GITHUB_ENV"
       - name: Slate writes copies of the write-at image, never the source
+        id: slate-writes
         if: ${{ !cancelled() && env.SLATE_WRITER != '' }}
         run: |
           bash scripts/slate-lab-source.sh verify tmp/slate-oracle/cases.tsv tmp/slate-oracle/images/slate-write-lab-source.img
           bash scripts/slate-oracle.sh write tests/slate-writes.tsv tmp/slate-oracle/images "$SLATE_WRITER" tmp/slate-oracle/writes 3
+          echo "written=true" >>"$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -343,7 +351,7 @@ jobs:
 
   slate-writes-windows-gate:
     needs: slate-check
-    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (!cancelled())
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (!cancelled()) && needs.slate-check.outputs.writes == 'true'
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -356,11 +364,14 @@ jobs:
   # scratch copy of each, and the read manifest only for a copy it accepts.
   # A copy chkdsk rejects is a Slate writer defect: named in the summary,
   # kept with its chkdsk log, never used to grade our reader, and not a
-  # failure of this job. Runs even when the comparison disagreed.
+  # failure of this job. Runs even when the comparison disagreed, and only
+  # when Slate's writer produced copies: with none (slate-check skipped,
+  # timed out or broke first) it is skipped, and slate-check's own failure
+  # is what fails the run, not a missing-artifact error here.
   slate-writes-windows:
     name: Windows grades each Slate-written copy
     needs: [slate-check, slate-writes-windows-gate]
-    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (!cancelled())
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (!cancelled()) && needs.slate-check.outputs.writes == 'true'
     runs-on: ${{ needs.slate-writes-windows-gate.outputs.runner || 'windows-latest' }}
     # Three 256 MiB copies, each one read-only chkdsk and one read capture.
     timeout-minutes: 30
