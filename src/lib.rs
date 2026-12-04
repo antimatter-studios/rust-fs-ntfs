@@ -53,7 +53,7 @@ pub mod attr_resize;
 pub mod bad_clusters;
 pub mod bitmap;
 pub mod block_io;
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod c_abi_layout;
 pub mod capi_sd;
 pub mod compression;

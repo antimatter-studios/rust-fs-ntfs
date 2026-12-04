@@ -175,27 +175,17 @@ fn rust_layout() -> BTreeMap<String, usize> {
     m
 }
 
-/// Compile and run the C probe with `extra` compiler flags; return its lines.
-fn c_layout(tag: &str, extra: &[&str]) -> BTreeMap<String, usize> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+/// Compile and run the C probe, packed to one byte when `packed`; return
+/// its lines.
+fn c_layout(tag: &str, packed: bool) -> BTreeMap<String, usize> {
     let out_dir = std::env::temp_dir().join("fs-ntfs-c-abi-layout");
     let _ = std::fs::create_dir_all(&out_dir);
-    let exe = out_dir.join(format!("c_layout_probe_{tag}_{}", std::process::id()));
-    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
-    let status = Command::new(&cc)
-        .args(["-std=c11", "-Wall", "-Werror"])
-        .args(extra)
-        .arg("-I")
-        .arg(root.join("include"))
-        .arg(root.join("tests/abi/c_layout_probe.c"))
-        .arg("-o")
-        .arg(&exe)
-        .status()
-        .unwrap_or_else(|e| panic!("C compiler `{cc}` could not run (set CC): {e}"));
-    assert!(
-        status.success(),
-        "C compiler `{cc}` failed on the layout probe"
-    );
+    let exe = out_dir.join(format!(
+        "c_layout_probe_{tag}_{}{}",
+        std::process::id(),
+        std::env::consts::EXE_SUFFIX
+    ));
+    compile_probe(&exe, packed);
     let out = Command::new(&exe).output().expect("run the C layout probe");
     let _ = std::fs::remove_file(&exe);
     assert!(out.status.success(), "C layout probe exited {}", out.status);
@@ -203,10 +193,74 @@ fn c_layout(tag: &str, extra: &[&str]) -> BTreeMap<String, usize> {
         .expect("probe prints ASCII")
         .lines()
         .map(|l| {
-            let (k, v) = l.split_once('=').expect("key=value");
+            let (k, v) = l.trim_end().split_once('=').expect("key=value");
             (k.to_string(), v.parse().expect("decimal value"))
         })
         .collect()
+}
+
+/// `$CC` (else `cc`): GCC or Clang on Linux and the other Unix targets.
+#[cfg(unix)]
+fn compile_probe(exe: &Path, packed: bool) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+    let status = Command::new(&cc)
+        .args(["-std=c11", "-Wall", "-Werror"])
+        .args(packed.then_some("-fpack-struct=1"))
+        .arg("-I")
+        .arg(root.join("include"))
+        .arg(root.join("tests/abi/c_layout_probe.c"))
+        .arg("-o")
+        .arg(exe)
+        .status()
+        .unwrap_or_else(|e| panic!("C compiler `{cc}` could not run (set CC): {e}"));
+    assert!(
+        status.success(),
+        "C compiler `{cc}` failed on the layout probe"
+    );
+}
+
+/// MSVC's `cl.exe`, the compiler a Windows C caller of the DLL uses. It runs
+/// inside `vcvars64.bat` from the newest Visual Studio `vswhere` finds, so
+/// the test needs no developer prompt; a missing install fails, never skips.
+#[cfg(windows)]
+fn compile_probe(exe: &Path, packed: bool) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let pf86 = std::env::var("ProgramFiles(x86)").expect("ProgramFiles(x86) is set");
+    let vswhere = Path::new(&pf86).join("Microsoft Visual Studio/Installer/vswhere.exe");
+    let found = Command::new(&vswhere)
+        .args(["-latest", "-products", "*", "-property", "installationPath"])
+        .output()
+        .unwrap_or_else(|e| panic!("vswhere {} could not run: {e}", vswhere.display()));
+    let vs = String::from_utf8(found.stdout).expect("vswhere prints UTF-8");
+    let vs = vs.lines().next().map(str::trim).unwrap_or_default();
+    assert!(!vs.is_empty(), "vswhere found no Visual Studio with MSVC");
+    let vcvars = Path::new(vs).join("VC/Auxiliary/Build/vcvars64.bat");
+    assert!(vcvars.is_file(), "{} is missing", vcvars.display());
+    let script = format!(
+        "call \"{}\" >nul && cl /nologo /std:c11 /W3 /WX {} /I \"{}\" \"{}\" /Fo\"{}\" /Fe\"{}\"",
+        vcvars.display(),
+        if packed { "/Zp1" } else { "" },
+        root.join("include").display(),
+        root.join("tests/abi/c_layout_probe.c").display(),
+        exe.with_extension("obj").display(),
+        exe.display(),
+    );
+    let bat = exe.with_extension("bat");
+    std::fs::write(&bat, format!("@echo off\r\n{script}\r\n")).expect("write the cl script");
+    let out = Command::new("cmd")
+        .arg("/C")
+        .arg(&bat)
+        .output()
+        .expect("cmd.exe runs");
+    let _ = std::fs::remove_file(&bat);
+    let _ = std::fs::remove_file(exe.with_extension("obj"));
+    assert!(
+        out.status.success(),
+        "cl.exe failed on the layout probe:\n{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// Every key whose value differs, or that only one side has.
@@ -222,7 +276,7 @@ fn mismatches(rust: &BTreeMap<String, usize>, c: &BTreeMap<String, usize>) -> Ve
 
 #[test]
 fn every_header_struct_has_the_c_compilers_layout_on_this_target() {
-    let c = c_layout("native", &[]);
+    let c = c_layout("native", false);
     let rust = rust_layout();
     let bad = mismatches(&rust, &c);
     assert!(
@@ -244,9 +298,10 @@ fn every_header_struct_has_the_c_compilers_layout_on_this_target() {
 
 #[test]
 fn a_packed_c_layout_is_reported_as_a_mismatch() {
-    let packed = c_layout("packed", &["-fpack-struct=1"]);
+    let packed = c_layout("packed", true);
     let bad = mismatches(&rust_layout(), &packed);
-    // The 1-byte gap after dirent.file_type closes under packing, among others.
+    // The 1-byte gap after dirent.file_type closes under packing (GCC and
+    // Clang `-fpack-struct=1`, MSVC `/Zp1`), among others.
     assert!(
         bad.iter().any(|l| l.starts_with("dirent.name_len:")),
         "packing the C side went unnoticed: {bad:?}"
