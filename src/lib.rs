@@ -101,6 +101,8 @@ pub use volume::{NtfsVolumeAPI, RawVolume, Volume};
 pub use {file::FileAPI, primitives::PrimitiveAPI, volume::VolumeAPI};
 
 #[cfg(test)]
+mod test_extend_decoy;
+#[cfg(test)]
 mod test_image;
 #[cfg(test)]
 mod test_scratch;

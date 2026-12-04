@@ -447,3 +447,19 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod extend_decoy_tests {
+    use super::*;
+
+    #[test]
+    fn journal_state_looks_in_extend_beside_a_regular_file_named_extend() {
+        // #1509: no journal in `$Extend`, not an error from looking inside
+        // the regular file `$EXTEND`.
+        let mut dev = crate::test_extend_decoy::volume();
+        assert!(matches!(
+            journal_state_io(&mut dev).unwrap(),
+            JournalState::Absent
+        ));
+    }
+}

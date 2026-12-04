@@ -13110,3 +13110,52 @@ mod basename_validation_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod extend_decoy_tests {
+    use super::*;
+
+    // #1509: each write that keeps an `$Extend` view index reaches it, not
+    // the regular root file `$EXTEND` beside it.
+
+    #[test]
+    fn create_charges_quota_beside_a_regular_file_named_extend() {
+        // A root charged to an owner sends a create in it to `$Quota`'s
+        // `$Q` for that owner's entry, which the format writes (0x100).
+        let mut dev = crate::test_extend_decoy::volume();
+        let root = u64::from(crate::mkfs::rec::ROOT);
+        update_mft_record_io(&mut dev, root, |record| {
+            let loc = attr_io::find_attribute(record, AttrType::StandardInformation, None)
+                .expect("root $STANDARD_INFORMATION");
+            let start = attr_io::resident_value_start(&loc).expect("resident");
+            record[start + SI_OWNER_ID..start + SI_OWNER_ID + 4]
+                .copy_from_slice(&0x100u32.to_le_bytes());
+            Ok(())
+        })
+        .unwrap();
+        let (_, record) = read_mft_record_io(&mut dev, root).unwrap();
+        assert_eq!(
+            quota_charge_of(&record).map(|(owner, _)| owner),
+            Some(0x100)
+        );
+        create_file_io(&mut dev, "/", "f.txt").unwrap();
+    }
+
+    #[test]
+    fn reparse_point_reaches_extend_beside_a_regular_file_named_extend() {
+        let mut dev = crate::test_extend_decoy::fresh();
+        create_file_io(&mut dev, "/", "f.txt").unwrap();
+        crate::test_extend_decoy::plant(&mut dev);
+        write_reparse_point_io(&mut dev, "/f.txt", 0xA000_000C, &[1, 2, 3, 4]).unwrap();
+        remove_reparse_point_io(&mut dev, "/f.txt").unwrap();
+    }
+
+    #[test]
+    fn object_id_reaches_extend_beside_a_regular_file_named_extend() {
+        let mut dev = crate::test_extend_decoy::fresh();
+        create_file_io(&mut dev, "/", "f.txt").unwrap();
+        crate::test_extend_decoy::plant(&mut dev);
+        write_object_id_io(&mut dev, "/f.txt", &[7; 16]).unwrap();
+        remove_object_id_io(&mut dev, "/f.txt").unwrap();
+    }
+}
