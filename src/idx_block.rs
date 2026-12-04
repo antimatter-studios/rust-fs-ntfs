@@ -235,8 +235,45 @@ pub(crate) fn load_for_directory_check_io<T: BlockIo + ?Sized>(
             .ok_or_else(|| Error::io("$INDEX_ALLOCATION:$I30 not found"))?;
     let block_size = index_block_size(root, stream::I30, params.bytes_per_sector)?;
     let (runs, data_length) = index_allocation_runs(&record, &loc)?;
-    let bitmap =
-        crate::read::read_attribute_value(io, parent, AttrType::Bitmap, Some(stream::I30))?;
+    // There is one bit per index block with the value padded to eight
+    // bytes. Bound the declared value before the attribute reader allocates.
+    if data_length > io.size() {
+        return Err(Error::io(
+            "$INDEX_ALLOCATION:$I30 is larger than the device",
+        ));
+    }
+    let max_bitmap_size = data_length.div_ceil(block_size).div_ceil(64) * 8;
+    let (_, _, bitmap_record, bitmap_loc) =
+        crate::read::locate_attribute(io, parent, AttrType::Bitmap, Some(stream::I30))?
+            .ok_or_else(|| Error::io("$Bitmap:$I30 not found"))?;
+    let size = bitmap_loc
+        .resident_value_length
+        .map(u64::from)
+        .or(bitmap_loc.non_resident_value_length)
+        .ok_or_else(|| Error::io("$Bitmap:$I30 has no value length"))?;
+    if size == 0 || size > max_bitmap_size {
+        return Err(Error::io(format!(
+            "$Bitmap:$I30 declares {size} bytes for an index whose bitmap holds at most \
+             {max_bitmap_size}"
+        )));
+    }
+    if !bitmap_loc.is_resident {
+        let at = bitmap_loc.attr_offset + attr_io::attr_off::NONRES_INITIALIZED_LENGTH;
+        let initialized = u64::from_le_bytes(bitmap_record[at..at + 8].try_into().unwrap());
+        if initialized != size {
+            return Err(Error::io(format!(
+                "$Bitmap:$I30 initializes {initialized} bytes for a {size}-byte bitmap"
+            )));
+        }
+    }
+    let bitmap = crate::read::read_value_from_record(
+        io,
+        &params,
+        &bitmap_record,
+        &bitmap_loc,
+        crate::read::Holes::AreAnError,
+    )
+    .map_err(|error| error.context("$Bitmap:$I30"))?;
     Ok(IndexAllocation {
         params,
         block_size,
