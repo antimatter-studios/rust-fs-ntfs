@@ -53,3 +53,61 @@ fn a_rewritten_file_name_disagrees_with_its_directory_in_both_directions() {
         format!("[IndexEntryMissingFileName {{ record: {record}, parent: {dir}, name: \"same\" }}, FileNameMissingIndexEntry {{ record: {record}, parent: {dir}, name: \"Same\" }}]")
     );
 }
+
+fn check_repointed_index_entry(stale_sequence: bool) {
+    use fs_ntfs::fsck::CheckFinding;
+
+    let path = common::temp_image_path(format!("name_index_repointed_{stale_sequence}"));
+    let file = File::create(&path).unwrap();
+    file.set_len(VOL_SIZE).unwrap();
+    drop(file);
+    let mut io = PathIo::open_rw(Path::new(&path)).unwrap();
+    format_filesystem(&mut io, VOL_SIZE, 4096, 1024, None, Some(1)).unwrap();
+    let parent = write::mkdir_io(&mut io, "/", "d").unwrap();
+    let name = "LinkProbe.txt";
+    let record = write::create_file_io(&mut io, "/d", name).unwrap();
+    assert!(check_io(&mut io).unwrap().findings.is_empty());
+
+    let target = if stale_sequence { record } else { record + 1 };
+    if !stale_sequence {
+        let bitmap = fs_ntfs::mft_bitmap::locate_io(&mut io).unwrap();
+        assert!(!fs_ntfs::mft_bitmap::is_allocated_io(&mut io, &bitmap, target).unwrap());
+    }
+    mft_io::update_mft_record_io(&mut io, parent, |rec| {
+        let entry = fs_ntfs::index_io::find_index_entry(rec, name, None)?.unwrap();
+        let sequence = entry.sequence + u16::from(stale_sequence);
+        let reference = target | (u64::from(sequence) << 48);
+        rec[entry.record_offset..entry.record_offset + 8].copy_from_slice(&reference.to_le_bytes());
+        Ok(())
+    })
+    .unwrap();
+
+    let report = check_io(&mut io).unwrap();
+    drop(io);
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(
+        report.findings,
+        vec![
+            CheckFinding::IndexEntryMissingFileName {
+                record: target,
+                parent,
+                name: name.into(),
+            },
+            CheckFinding::FileNameMissingIndexEntry {
+                record,
+                parent,
+                name: name.into(),
+            },
+        ],
+    );
+}
+
+#[test]
+fn an_index_entry_with_a_stale_sequence_does_not_match_the_file_name() {
+    check_repointed_index_entry(true);
+}
+
+#[test]
+fn an_index_entry_pointing_at_a_free_record_is_reported() {
+    check_repointed_index_entry(false);
+}
