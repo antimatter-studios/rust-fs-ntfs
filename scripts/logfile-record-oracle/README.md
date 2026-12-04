@@ -172,11 +172,14 @@ one-link source cannot satisfy the two-edge physical proof.
 
 The existing fresh-pair validation also binds each independently selected
 source and target to its complete physical record. It validates every page
-USA trailer before restoring the original sector-end words, requires a
-complete single-page update, and retains the complete protected and restored
-record hex plus both SHA-256 digests in `fresh-pair-physical.tsv`. Exactly one
-complete protected byte sequence must occur in the capture, at the independent
-decoder's offset. All exposed header fields, operation codes, declared payload
+USA trailer before restoring the original sector-end words. When a record
+spans pages, the test follows the circular log's home pages from the LSN's
+position and appends the continuation bytes from each page's data offset.
+It checks the continuation pages' LSNs and the end page's completed-record
+LSN. The protected bytes on the first page must occur exactly once in the
+capture, at the independent decoder's offset. The complete protected and
+restored record hex and both SHA-256 digests go into
+`fresh-pair-physical.tsv`. All exposed header fields, operation codes, declared payload
 lengths and actual redo/undo payload bytes must agree with the independent
 record. Strict lookup must return the view parsed from those complete bytes
 for the source and for both nonzero source links. Both the adjacent physical
@@ -185,6 +188,12 @@ after a production disagreement.
 Every physical row is retained before lookup grading. `fresh-pair-strict.tsv`
 records the expected view, lookup result and adjacent-LSN rejection for all
 three roles, even when the source lookup fails.
+
+The pinned first Windows capture also exercises this path in
+`selector_controls_check_spanning_physical_pair`. Source `0x1046bb` links
+twice to target `0x10443c`, whose 5,000-byte client data starts on page
+`0x22000` and continues for 1,432 bytes at `0x23040`. Both complete-record
+digests are pinned in the test.
 
 Historical full run `38819608901`, artifact `12011549770`, independently
 selected source `0x104c22` at `0x16110` and both links to `0x104c0d` at
