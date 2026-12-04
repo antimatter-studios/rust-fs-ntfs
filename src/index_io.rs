@@ -1713,6 +1713,8 @@ pub(crate) fn promote_index_root_to_first_indx(
 
     // The root becomes an interior node with one LAST entry whose child is
     // VCN 0. No separator key is needed for a one-child tree.
+    // An empty root is shorter than that: lengthen it before it is written.
+    crate::attr_resize::resize_resident_value(record, ir.attr_offset, 56)?;
     let root_entry = ih + INDEX_HEADER_SIZE;
     record[root_entry..root_entry + 24].fill(0);
     record[root_entry + IE_LENGTH..root_entry + IE_LENGTH + 2]
@@ -1726,7 +1728,6 @@ pub(crate) fn promote_index_root_to_first_indx(
     record[ih + IH_ALLOCATED_SIZE_OF_ENTRIES..ih + IH_ALLOCATED_SIZE_OF_ENTRIES + 4]
         .copy_from_slice(&40u32.to_le_bytes());
     record[ih + IH_FLAGS_OFFSET] = IH_FLAG_HAS_SUBNODES;
-    crate::attr_resize::resize_resident_value(record, ir.attr_offset, 56)?;
     Ok(block)
 }
 
