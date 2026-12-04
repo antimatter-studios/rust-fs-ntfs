@@ -328,14 +328,23 @@ jobs:
           bash scripts/slate-lab-source.sh verify tmp/slate-oracle/cases.tsv tmp/slate-oracle/images/slate-write-lab-source.img
           bash scripts/slate-oracle.sh write tests/slate-writes.tsv tmp/slate-oracle/images "$SLATE_WRITER" tmp/slate-oracle/writes 3
           echo "written=true" >>"$GITHUB_OUTPUT"
+      # Two artifacts: the Windows job below downloads only the written copies,
+      # so it does not unpack two 256 MiB sources it never reads. The sources
+      # are kept beside them as evidence.
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: slate-oracle-writes-${{ github.sha }}
+          path: tmp/slate-oracle/writes/
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: slate-oracle-write-sources-${{ github.sha }}
           path: |
             tmp/slate-oracle/images/cli-write-at-win-verify-chkdsk.img
             tmp/slate-oracle/images/slate-write-lab-source.img
-            tmp/slate-oracle/writes/
           if-no-files-found: error
           retention-days: 14
 
@@ -363,14 +372,16 @@ jobs:
     needs: [slate-check, slate-writes-windows-gate]
     if: ${{ !cancelled() && needs.slate-check.outputs.writes == 'true' }}
     runs-on: ${{ needs.slate-writes-windows-gate.outputs.runner || 'windows-latest' }}
-    # Three 256 MiB copies, each one read-only chkdsk and one read capture.
+    # Three 256 MiB copies, each one read-only chkdsk and one read capture. The
+    # downloaded copies are moved into the evidence directory, not copied.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      # The artifact holds only writes/'s contents: slate-writes.tsv and images/.
       - uses: actions/download-artifact@v4
         with:
           name: slate-oracle-writes-${{ github.sha }}
-          path: tmp/slate-writes-input
+          path: tmp/slate-writes-input/writes
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.95.0
@@ -388,6 +399,7 @@ jobs:
           -OutDir tmp/slate-write-grades
           -SlateWrites tmp/slate-writes-input/writes/slate-writes.tsv
           -SlateWriteImages tmp/slate-writes-input/writes/images
+          -MoveWriterInputs
       - uses: actions/upload-artifact@v4
         if: always()
         with:
