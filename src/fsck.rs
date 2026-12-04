@@ -1591,7 +1591,7 @@ pub fn check_io<T: FsckIo>(io: &mut T) -> Result<CheckReport, Error> {
     }
 
     if account {
-        file_names.check(io, &bitmap, &mut findings);
+        file_names.check(io, &mut findings);
     }
 
     // $MFTMirr agrees with $MFT, byte for byte, on disk (fixups included:
@@ -1658,7 +1658,7 @@ struct FileNameLinks {
 
 impl FileNameLinks {
     fn collect(&mut self, record: u64, rec: &[u8]) {
-        use crate::mft_io::{record_flags, MFT_FLAG_DIRECTORY};
+        use crate::mft_io::{record_flags, record_sequence, MFT_FLAG_DIRECTORY};
         use crate::read::{FIRST_LISTED_RECORD, ROOT_RECORD_NUMBER};
 
         let base_reference = u64_le(rec, REC_BASE_REFERENCE);
@@ -1676,14 +1676,14 @@ impl FileNameLinks {
             self.directories.push(record);
         }
 
-        let base = if base_reference == 0 {
-            record
+        let file_reference = if base_reference == 0 {
+            record | (u64::from(record_sequence(rec)) << 48)
         } else {
-            base_reference & RECORD_NUMBER_MASK
+            base_reference
         };
         // The root self-name and the reserved metadata records have special
         // linkage, and are also excluded by the ordinary directory listing.
-        if base < FIRST_LISTED_RECORD {
+        if file_reference & RECORD_NUMBER_MASK < FIRST_LISTED_RECORD {
             return;
         }
 
@@ -1706,19 +1706,14 @@ impl FileNameLinks {
             self.by_parent
                 .entry(parent)
                 .or_default()
-                .insert((base, name.to_vec()), false);
+                .insert((file_reference, name.to_vec()), false);
         }
     }
 
-    fn check<T: FsckIo>(
-        mut self,
-        io: &mut T,
-        bitmap: &crate::mft_bitmap::MftBitmap,
-        findings: &mut Vec<CheckFinding>,
-    ) {
+    fn check<T: FsckIo>(mut self, io: &mut T, findings: &mut Vec<CheckFinding>) {
         for parent in self.directories {
             let mut names = self.by_parent.remove(&parent).unwrap_or_default();
-            if let Err(error) = check_directory_links(io, bitmap, parent, &mut names, findings) {
+            if let Err(error) = check_directory_links(io, parent, &mut names, findings) {
                 findings.push(CheckFinding::DirectoryIndexUnreadable {
                     parent,
                     reason: error.to_string(),
@@ -1736,10 +1731,10 @@ impl FileNameLinks {
 }
 
 fn report_unindexed_names(parent: u64, names: DirectoryNames, findings: &mut Vec<CheckFinding>) {
-    for ((record, name), indexed) in names {
+    for ((reference, name), indexed) in names {
         if !indexed {
             findings.push(CheckFinding::FileNameMissingIndexEntry {
-                record,
+                record: reference & RECORD_NUMBER_MASK,
                 parent,
                 name: display_link_name(&name),
             });
@@ -1758,7 +1753,6 @@ fn display_link_name(name: &[u8]) -> String {
 
 fn check_directory_links<T: FsckIo>(
     io: &mut T,
-    bitmap: &crate::mft_bitmap::MftBitmap,
     parent: u64,
     names: &mut DirectoryNames,
     findings: &mut Vec<CheckFinding>,
@@ -1766,54 +1760,34 @@ fn check_directory_links<T: FsckIo>(
     use crate::{idx_block, index_io};
 
     let (_, directory) = crate::read::read_directory_record_io(io, parent)?;
-    // One node at a time. Compare raw UTF-16, including DOS aliases and
-    // case-only differences, without retaining a second volume-wide index.
-    let mut entries = Vec::new();
-    let mut collect = |reference, name: &[u8], _, _| {
+    // Compare exact UTF-16 and the full target reference. An entry for a
+    // free record or a previous occupant of its slot has no matching name.
+    let mut compare = |reference, name: &[u8], _, _| {
         let record = reference & RECORD_NUMBER_MASK;
-        if record >= crate::read::FIRST_LISTED_RECORD {
-            entries.push((record, name.to_vec()));
+        if record < crate::read::FIRST_LISTED_RECORD {
+            return;
+        }
+        if let Some(indexed) = names.get_mut(&(reference, name.to_vec())) {
+            *indexed = true;
+        } else {
+            findings.push(CheckFinding::IndexEntryMissingFileName {
+                record,
+                parent,
+                name: display_link_name(name),
+            });
         }
     };
-    index_io::visit_index_root_entries(&directory, &mut collect)?;
-    compare_index_links(io, bitmap, parent, names, &mut entries, findings);
+    index_io::visit_index_root_entries(&directory, &mut compare)?;
     if index_io::index_root_flags(&directory)
         .is_some_and(|flags| flags & index_io::IH_FLAG_HAS_SUBNODES != 0)
     {
         let allocation = idx_block::load_for_directory_io(io, parent)?;
-        for vcn in allocation.allocated_block_vcns() {
-            let block = idx_block::read_indx_block_io(io, &allocation, vcn)?;
-            index_io::visit_indx_block_entries(&block, |reference, name, _, _| {
-                let record = reference & RECORD_NUMBER_MASK;
-                if record >= crate::read::FIRST_LISTED_RECORD {
-                    entries.push((record, name.to_vec()));
-                }
-            })?;
-            compare_index_links(io, bitmap, parent, names, &mut entries, findings);
+        for ordinal in allocation.allocated_block_indices() {
+            let block = idx_block::read_allocated_indx_block_io(io, &allocation, ordinal)?;
+            index_io::visit_indx_block_entries(&block, &mut compare)?;
         }
     }
     Ok(())
-}
-
-fn compare_index_links<T: FsckIo>(
-    io: &mut T,
-    bitmap: &crate::mft_bitmap::MftBitmap,
-    parent: u64,
-    names: &mut DirectoryNames,
-    entries: &mut Vec<(u64, Vec<u8>)>,
-    findings: &mut Vec<CheckFinding>,
-) {
-    for key in entries.drain(..) {
-        if let Some(indexed) = names.get_mut(&key) {
-            *indexed = true;
-        } else if crate::mft_bitmap::is_allocated_io(io, bitmap, key.0).unwrap_or(false) {
-            findings.push(CheckFinding::IndexEntryMissingFileName {
-                record: key.0,
-                parent,
-                name: display_link_name(&key.1),
-            });
-        }
-    }
 }
 
 /// The hard-link count in base record `record`'s header against the

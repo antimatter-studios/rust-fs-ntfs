@@ -116,20 +116,18 @@ impl IndexAllocation {
 
     /// Returns VCNs of allocated INDX blocks.
     pub fn allocated_block_vcns(&self) -> Vec<u64> {
-        let mut out = Vec::new();
-        let blocks_per_byte = 8;
-        for (byte_idx, byte) in self.bitmap.iter().enumerate() {
-            for bit in 0..8u32 {
-                if byte & (1 << bit) != 0 {
-                    // Each INDX block starts at `block_index * block_size`.
-                    let vcn = (byte_idx as u64 * blocks_per_byte as u64 + bit as u64)
-                        * self.block_size
-                        / self.vcn_unit();
-                    out.push(vcn);
-                }
-            }
-        }
-        out
+        self.allocated_block_indices()
+            .map(|block| block * self.block_size / self.vcn_unit())
+            .collect()
+    }
+
+    /// The bitmap addresses blocks by ordinal, including blocks sharing a cluster.
+    pub(crate) fn allocated_block_indices(&self) -> impl Iterator<Item = u64> + '_ {
+        self.bitmap.iter().enumerate().flat_map(|(index, &byte)| {
+            (0..8u64)
+                .filter(move |bit| byte & (1 << bit) != 0)
+                .map(move |bit| index as u64 * 8 + bit)
+        })
     }
 }
 
@@ -303,7 +301,8 @@ pub(crate) fn load_index_io<T: BlockIo + ?Sized>(
 /// this used to pass `u64::MAX`, which left `cluster_span` bounding
 /// against the volume alone -- the weaker of the two limits it applies.
 pub fn vcn_to_disk_offset(ia: &IndexAllocation, vcn: u64, device_bytes: u64) -> Result<u64, Error> {
-    check_declared_block_extent(ia, vcn)?;
+    check_declared_block_extent(ia, vcn)
+        .map_err(|error| error.context(format!("index block at VCN {vcn}")))?;
     let start = vcn * ia.vcn_unit();
     let (vcn, byte_in_cluster) = (
         start / ia.params.cluster_size,
