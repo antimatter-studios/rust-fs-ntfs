@@ -205,6 +205,8 @@ harness = false
 # this table.
 [patch.crates-io]
 ntfs = { path = "vendor/ntfs" }
+# Temporary pin for rust-fs-core#577. Drop this patch after core is released.
+rust-fs-core = { git = "https://github.com/antimatter-studios/rust-fs-core.git", rev = "7eced7629a8c54ecd8fa58f149dea6627bda0bf6" }
 
 [profile.release]
 lto = true
