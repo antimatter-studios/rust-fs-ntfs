@@ -12,6 +12,7 @@ name: Slate checker oracle (advisory)
 # measured run of reliability; until then it reports, it does not gate.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   # Daily, so #694's reliability window fills in days rather than weeks;
   # scheduled runs are always on main (#883).
   schedule:
@@ -22,6 +23,7 @@ permissions:
 jobs:
 
   writer-cases-gate:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -31,6 +33,7 @@ jobs:
         run: runner-gate pick linux-x64
 
   writer-cases:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: Capture matrix data writes before Windows mounts
     needs: writer-cases-gate
     runs-on: ${{ needs.writer-cases-gate.outputs.runner }}
@@ -284,7 +287,7 @@ jobs:
 
   slate-writes-windows-gate:
     needs: slate-check
-    if: ${{ !cancelled() }}
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (!cancelled())
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -301,7 +304,7 @@ jobs:
   slate-writes-windows:
     name: Windows grades each Slate-written copy
     needs: [slate-check, slate-writes-windows-gate]
-    if: ${{ !cancelled() }}
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (!cancelled())
     runs-on: ${{ needs.slate-writes-windows-gate.outputs.runner || 'windows-latest' }}
     # Three 256 MiB copies, each one read-only chkdsk and one read capture.
     timeout-minutes: 30

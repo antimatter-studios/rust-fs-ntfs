@@ -1,6 +1,7 @@
 name: Security descriptor Windows oracle
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
   merge_group:
@@ -10,6 +11,7 @@ permissions:
 jobs:
 
   descriptor-oracle-gate:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -19,6 +21,7 @@ jobs:
         run: runner-gate pick windows-x64
 
   descriptor-oracle:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     needs: descriptor-oracle-gate
     runs-on: ${{ needs.descriptor-oracle-gate.outputs.runner }}
     timeout-minutes: 10
@@ -51,6 +54,7 @@ jobs:
           if-no-files-found: error
 
   acl-show-oracle-gate:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -60,6 +64,7 @@ jobs:
         run: runner-gate pick windows-x64
 
   acl-show-oracle:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     needs: acl-show-oracle-gate
     runs-on: ${{ needs.acl-show-oracle-gate.outputs.runner }}
     timeout-minutes: 30
@@ -109,6 +114,7 @@ jobs:
           if-no-files-found: error
 
   filename-fields-capture-gate:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -118,6 +124,7 @@ jobs:
         run: runner-gate pick windows-x64
 
   filename-fields-capture:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     # Issue #629: runs the six-step FILE_NAME producer on an elevated hosted
     # Windows runner and grades what Windows wrote against the table in
     # tests/common/fn_fields_windows.rs, which field_exhaustion_fn holds this

@@ -5,6 +5,7 @@ on:
     branches: [main]
     tags: ['v*']
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   # The merge queue's run: main plus the queued pull requests, the run that
   # decides whether they land. The queue reads ci-ok only from a workflow
   # that triggers here.
@@ -2196,6 +2197,7 @@ jobs:
           if-no-files-found: ignore
 
   changes-gate:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -2243,6 +2245,7 @@ jobs:
   # Only a push to main is quick, after the queue validated that tree.
   # The Windows decision follows the same plan without a changed-path filter.
   changes:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: CI validation depth
     needs: changes-gate
     runs-on: ${{ needs.changes-gate.outputs.runner }}
@@ -3058,7 +3061,7 @@ jobs:
           if-no-files-found: error
 
   box-cache-gate:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -3069,7 +3072,7 @@ jobs:
 
   box-cache:
     name: pinned Vagrant box cache on main
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (github.event_name == 'push' && github.ref == 'refs/heads/main')
     needs: box-cache-gate
     runs-on: ${{ needs.box-cache-gate.outputs.runner }}
     timeout-minutes: 15
@@ -3268,7 +3271,7 @@ jobs:
 
   validate-mkfs-windows-gate:
     needs: [changes, validate-mkfs-windows-run]
-    if: always()
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && always()
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -3281,7 +3284,7 @@ jobs:
     name: validate rust-ntfs format (Windows chkdsk)
     runs-on: ${{ needs.validate-mkfs-windows-gate.outputs.runner || 'ubuntu-24.04' }}
     timeout-minutes: 3
-    if: always()
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && always()
     needs: [changes, validate-mkfs-windows-run, validate-mkfs-windows-gate]
     steps:
       - uses: actions/checkout@v4
@@ -3294,7 +3297,7 @@ jobs:
 
   ci-ok-gate:
     needs: [readonly-file-name, test-linux-x64, test-linux-arm64, darwin-cross, windows-native-read-fixtures, windows-4kn-fixture, integration, changes, validate-mkfs-windows, cli, kernel, semver, interrupted-bootstrap, python-abi, python-volume-info-windows, op-sequence-chkdsk, interrupted-bootstrap-gate, python-abi-gate, python-volume-info-windows-gate, readonly-file-name-gate, test-linux-x64-gate, test-linux-arm64-gate, darwin-cross-gate, op-sequence-chkdsk-gate, windows-native-read-fixtures-gate, windows-4kn-fixture-gate, integration-gate, changes-gate, cli-gate, kernel-gate, semver-gate, validate-mkfs-windows-gate]
-    if: always()
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && always()
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -3311,7 +3314,7 @@ jobs:
   ci-ok:
     name: ci-ok
     runs-on: ${{ needs.ci-ok-gate.outputs.runner || 'ubuntu-latest' }}
-    if: always()
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && always()
     needs: [readonly-file-name, test-linux-x64, test-linux-arm64, darwin-cross, windows-native-read-fixtures, windows-4kn-fixture, integration, changes, validate-mkfs-windows, cli, kernel, semver, interrupted-bootstrap, python-abi, python-volume-info-windows, op-sequence-chkdsk, interrupted-bootstrap-gate, python-abi-gate, python-volume-info-windows-gate, readonly-file-name-gate, test-linux-x64-gate, test-linux-arm64-gate, darwin-cross-gate, op-sequence-chkdsk-gate, windows-native-read-fixtures-gate, windows-4kn-fixture-gate, integration-gate, changes-gate, cli-gate, kernel-gate, semver-gate, validate-mkfs-windows-gate, ci-ok-gate]
     steps:
       - uses: actions/checkout@v4

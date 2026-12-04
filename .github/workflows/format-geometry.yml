@@ -1,6 +1,7 @@
 name: Windows format geometry capture
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
   merge_group:
@@ -10,6 +11,7 @@ permissions:
 jobs:
 
   geometry-capture-gate:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -19,6 +21,7 @@ jobs:
         run: runner-gate pick windows-x64
 
   geometry-capture:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     needs: geometry-capture-gate
     runs-on: ${{ needs.geometry-capture-gate.outputs.runner }}
     timeout-minutes: 20

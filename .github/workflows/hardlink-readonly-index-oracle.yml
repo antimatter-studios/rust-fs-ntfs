@@ -1,12 +1,14 @@
 name: Hard-link read-only index Windows observation
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
 
   hardlink-readonly-index-gate:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -16,6 +18,7 @@ jobs:
         run: runner-gate pick windows-x64
 
   hardlink-readonly-index:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     needs: hardlink-readonly-index-gate
     runs-on: ${{ needs.hardlink-readonly-index-gate.outputs.runner }}
     timeout-minutes: 20

@@ -37,19 +37,37 @@ def require(condition, message):
         raise AssertionError(message)
 
 
+# The draft switch (rust-fs-ext4#723): a draft pull request takes no runner,
+# and marking it ready starts the full pipeline. The types add ready_for_review
+# to GitHub's default three, and the guard is false only on a draft, so neither
+# filters which ready pull requests are validated.
+READY_PR = "github.event_name != 'pull_request' || !github.event.pull_request.draft"
+READY_TYPES = {"types": ["opened", "synchronize", "reopened", "ready_for_review"]}
+
+
+def without_draft_guard(condition):
+    if condition == READY_PR:
+        return None
+    prefix = f"({READY_PR}) && "
+    if condition and condition.startswith(prefix):
+        rest = condition[len(prefix):]
+        return rest[1:-1] if rest.startswith("(") and rest.endswith(")") else rest
+    return condition
+
+
 def validate(configuration):
     for name, workflow in configuration.items():
         triggers = workflow.get("on", {})
         require("pull_request" in triggers, f"{name}: pull_request trigger is missing")
-        require(triggers["pull_request"] in (None, "", {}), f"{name}: PR trigger must be unfiltered")
+        require(triggers["pull_request"] in (None, "", {}, READY_TYPES), f"{name}: PR trigger must be unfiltered")
         for job_name, job in workflow["jobs"].items():
             if name == "ci.yml" and job_name in ("box-cache", "box-cache-gate"):
                 continue
             # !cancelled() is a lifecycle gate, not a filter: the job runs
             # after a failed dependency (always() does too) and is skipped
             # only when the run itself was cancelled. Anything narrower fails.
-            require(job.get("if") in (
-                None, "always()", "${{ !cancelled() }}",
+            require(without_draft_guard(job.get("if")) in (
+                None, "always()", "${{ !cancelled() }}", "!cancelled()",
                 "needs.changes.outputs.code == 'true'",
                 "needs.changes.outputs.mkfs == 'true'",
             ), f"{name}/{job_name}: validation job has an unexpected gate")

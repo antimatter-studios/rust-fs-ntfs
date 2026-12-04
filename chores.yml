@@ -508,7 +508,7 @@ tasks:
     # because ci-ok takes its runner from it).
     # A job added to ci.yml goes into ci-ok's needs, or here with a reason.
     cmds:
-      - "CI_GATE_NON_GATING='asan asan-gate box-cache box-cache-gate validate-mkfs-windows validate-mkfs-windows-gate ci-ok-gate' bash ../rust-fs-core/scripts/ci-gate.sh"
+      - "CI_GATE_NON_GATING='asan asan-gate box-cache box-cache-gate validate-mkfs-windows validate-mkfs-windows-gate ci-ok-gate' bash scripts/check-ready-ci-gate.sh"
 
   build:
     desc: Debug build
