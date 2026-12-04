@@ -62,7 +62,10 @@ param(
     [string]$SlateWrites,
     [string]$SlateWriteImages,
     [int]$Shard = 0,
-    [int]$Shards = 1
+    [int]$Shards = 1,
+    # The inputs are a disposable download on the output's volume: move them
+    # into -OutDir/images instead of writing a second copy of each.
+    [switch]$MoveWriterInputs
 )
 
 $ErrorActionPreference = 'Stop'
@@ -241,8 +244,12 @@ if ($SlateWrites) {
             throw "Slate write $($write.case) is not the SHA-256 its writer recorded"
         }
         $image = Join-Path $images "$($write.case).img"
-        Copy-Item -LiteralPath $source -Destination $image -Force
-        if ((Get-Sha256 $image) -ne $write.written_sha256) { throw "Copy changed Slate write $($write.case)" }
+        if ($MoveWriterInputs) {
+            Move-Item -LiteralPath $source -Destination $image -Force
+        } else {
+            Copy-Item -LiteralPath $source -Destination $image -Force
+        }
+        if ((Get-Sha256 $image) -ne $write.written_sha256) { throw "Staging changed Slate write $($write.case)" }
         $cases += @{ Name = $write.case; Origin = "slate:$($write.source)"; Slate = $true }
     }
 }
