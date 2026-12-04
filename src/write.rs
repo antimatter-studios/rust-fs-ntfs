@@ -4927,10 +4927,10 @@ fn refresh_directory_entry_reparse_io<T: BlockIo + ?Sized>(
     let (_, record) = read_mft_record_io(io, rec)?;
     let word = match tag {
         Some(tag) => tag,
-        None => packed_ea_size_of(&record),
+        None => packed_ea_size_io(io, rec)?,
     };
     let upcase = crate::upcase::UpcaseTable::load_io(io)?;
-    for name in file_names_in_record(&record)? {
+    for name in file_names_io(io, rec, &record)? {
         let parent = name.parent_reference & 0x0000_FFFF_FFFF_FFFF;
         let patch = |node: &mut [u8], entry: &index_io::IndexEntryLocation| {
             index_io::set_index_entry_reparse(node, entry, tag.is_some(), word)
@@ -4948,14 +4948,15 @@ fn refresh_directory_entry_reparse_io<T: BlockIo + ?Sized>(
     Ok(())
 }
 
-/// The packed EA size `$EA_INFORMATION` gives, or 0 when the file has none.
-fn packed_ea_size_of(record: &[u8]) -> u32 {
-    attr_io::find_attribute(record, AttrType::ExtendedAttributeInformation, None)
-        .and_then(|loc| {
-            let at = attr_io::resident_value_start(&loc)?;
-            Some(u16::from_le_bytes(record.get(at..at + 2)?.try_into().ok()?) as u32)
-        })
-        .unwrap_or(0)
+/// The packed EA size `$EA_INFORMATION` gives, in whichever record of the
+/// file holds it, or 0 when the file has none.
+fn packed_ea_size_io<T: BlockIo + ?Sized>(io: &mut T, rec: u64) -> Result<u32, Error> {
+    let kind = AttrType::ExtendedAttributeInformation;
+    let value = crate::read::read_attribute_value_if_present(io, rec, kind, None)?;
+    Ok(match value.as_deref() {
+        Some([low, high, ..]) => u32::from(u16::from_le_bytes([*low, *high])),
+        _ => 0,
+    })
 }
 
 /// Apply `patch` to `parent`'s `$I30` entry for `name`, in `$INDEX_ROOT` or
@@ -5297,7 +5298,22 @@ pub fn read_file_names_io<T: BlockIo + ?Sized>(
 ) -> Result<Vec<FileNameRecord>, Error> {
     let rec = resolve_path_to_record_number_io(io, file_path)?;
     let (_, record) = read_mft_record_io(io, rec)?;
-    file_names_in_record(&record)
+    file_names_io(io, rec, &record)
+}
+
+/// Every `$FILE_NAME` of the file `rec`, whose base record is `record`:
+/// those in it and, through its `$ATTRIBUTE_LIST`, those in extension
+/// records (#1491).
+fn file_names_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    rec: u64,
+    record: &[u8],
+) -> Result<Vec<FileNameRecord>, Error> {
+    if attr_io::find_attribute(record, AttrType::AttributeList, None).is_some() {
+        crate::attr_list::ListedFile::open(io, rec)?.file_names()
+    } else {
+        file_names_in_record(record)
+    }
 }
 
 /// Every `$FILE_NAME` attribute in `record`, in record order; see
@@ -5571,7 +5587,7 @@ pub fn refresh_directory_entry_sizes_io<T: BlockIo + ?Sized>(
     let Some((allocated, size)) = duplicated_data_sizes(&record) else {
         return Ok(());
     };
-    let names = file_names_in_record(&record)?;
+    let names = file_names_io(io, rec, &record)?;
     if names.is_empty() {
         return Ok(());
     }
@@ -9189,11 +9205,7 @@ fn has_dos_name_io<T: BlockIo + ?Sized>(
     record: &[u8],
     parent_rec: u64,
 ) -> Result<bool, Error> {
-    let names = if attr_io::find_attribute(record, AttrType::AttributeList, None).is_some() {
-        crate::attr_list::ListedFile::open(io, file_rec)?.file_names()?
-    } else {
-        file_names_in_record(record)?
-    };
+    let names = file_names_io(io, file_rec, record)?;
     Ok(names.iter().any(|n| {
         n.namespace == DOS_NAMESPACE && n.parent_reference & 0x0000_FFFF_FFFF_FFFF == parent_rec
     }))
