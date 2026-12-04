@@ -143,11 +143,8 @@ jobs:
       - name: Build the shared library without changing the declared crate types
         run: cargo rustc --profile test-opt --lib --crate-type cdylib
       - name: Download Windows-authored native read fixtures
-        uses: actions/download-artifact@v4
-        with:
-          name: ntfs-windows-native-read-fixtures
-          path: test-disks
-      # The images arrive dense, and most of each is zeros.
+        uses: ./.github/actions/windows-native-fixtures
+      # The images arrive sparse; this proves their SHA-256 and digs any hole left.
       - name: Make the downloaded images sparse, their SHA-256 unchanged
         run: bash scripts/sparse-fixtures.sh test-disks
       - name: Python client agrees with fsutil fsinfo ntfsinfo
@@ -1890,11 +1887,8 @@ jobs:
       - name: Generate NTFS read-path fixtures
         run: bash test-disks/build-ntfs-feature-images.sh
       - name: Download Windows-authored native read fixtures
-        uses: actions/download-artifact@v4
-        with:
-          name: ntfs-windows-native-read-fixtures
-          path: test-disks
-      # The images arrive dense, and most of each is zeros.
+        uses: ./.github/actions/windows-native-fixtures
+      # The images arrive sparse; this proves their SHA-256 and digs any hole left.
       - name: Make the downloaded images sparse, their SHA-256 unchanged
         run: bash scripts/sparse-fixtures.sh test-disks
       # The Windows checkpoint captures these two steps read are pinned
@@ -3025,11 +3019,8 @@ jobs:
       - name: chore test:cli:host
         run: chore test:cli:host
       - name: Download Windows-authored native read fixtures
-        uses: actions/download-artifact@v4
-        with:
-          name: ntfs-windows-native-read-fixtures
-          path: test-disks
-      # The images arrive dense, and most of each is zeros.
+        uses: ./.github/actions/windows-native-fixtures
+      # The images arrive sparse; this proves their SHA-256 and digs any hole left.
       - name: Make the downloaded images sparse, their SHA-256 unchanged
         run: bash scripts/sparse-fixtures.sh test-disks
       # Volumes Windows formatted and wrote, read by the installed fs.ntfs

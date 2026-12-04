@@ -198,11 +198,8 @@ jobs:
       - name: Generate NTFS read-path fixtures
         run: bash test-disks/build-ntfs-feature-images.sh
       - name: Download Windows-authored native read fixtures
-        uses: actions/download-artifact@v4
-        with:
-          name: ntfs-windows-native-read-fixtures
-          path: test-disks
-      # The images arrive dense, and most of each is zeros.
+        uses: ./.github/actions/windows-native-fixtures
+      # The images arrive sparse; this proves their SHA-256 and digs any hole left.
       - name: Make the downloaded images sparse, their SHA-256 unchanged
         run: bash scripts/sparse-fixtures.sh test-disks
 
