@@ -11,6 +11,11 @@ use std::fs::File;
 use std::io::BufReader;
 
 #[cfg(test)]
+pub mod counted_saves;
+#[cfg(test)]
+pub mod fragment_free_space;
+
+#[cfg(test)]
 mod image;
 #[cfg(test)]
 #[allow(unused_imports)]

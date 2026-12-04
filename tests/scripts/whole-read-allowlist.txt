@@ -9,7 +9,7 @@ tests/repair_plan_copy.rs:397:std::fs::read(&source) # This test's source_bytes(
 tests/repair_plan_copy.rs:403:std::fs::read(&target) # The copy-repair uses a SIZE = 4096 byte source and only in-bounds four-byte writes.
 tests/rescue_export.rs:191:fs::read(&image) # The refused destination is the fixed 12-byte string "already here".
 tests/rescue_export.rs:221:fs::read(&image) # The destination holds the fixed 25-byte string "created during the export".
-tests/rescue_scan.rs:648:std::fs::read(&existing) # The refused destination is the fixed 14-byte string "not an archive".
+tests/rescue_scan.rs:646:std::fs::read(&existing) # The refused destination is the fixed 14-byte string "not an archive".
 fuzz/shared/walk.rs:15:structBytes # Holds one fuzz input or one committed record or boot-sector seed, never a volume; volume seeds go through ImageBytes on disk.
 src/block_io.rs:373:structMemDev # IoReadSeek tests hold at most eleven literal bytes.
 tests/deprecated_names.rs:11:structImage # An 8 KiB zeroed toy device that only shows the deprecated names still resolve.
@@ -18,8 +18,8 @@ tests/repair_plan_source.rs:6:structReadOnlySource # The plan source is a fixed 
 tests/repair_plan_unit.rs:8:structReadOnlyDevice # The device is a fixed 32-byte buffer.
 tests/attribute_list_creation.rs:325:vec![1u8;2*VOL_SIZEasusize] # The stream payload a volume cannot hold, refused before any write; it is data, not a volume.
 tests/errno_kinds.rs:53:vec![0x5Au8;2*VOL_SIZEasusize] # The file payload a volume cannot hold, refused with ENOSPC; it is data, not a volume.
-tests/op_sequence_generator.rs:165:vec![b'';4*1024*1024+1] # One byte over the replay decoder's 4 MiB input cap, to prove the cap; it is JSON input, not a volume.
-tests/read_run_bounds.rs:59:vec![OFF_VOLUME_FILL;(DEVICE_SIZE-VOL_SIZE)asusize] # The 8 MiB marker written once past the volume's end of an on-disk image; the volume stays on disk.
+tests/op_sequence_generator.rs:162:vec![b'';4*1024*1024+1] # One byte over the replay decoder's 4 MiB input cap, to prove the cap; it is JSON input, not a volume.
+tests/read_run_bounds.rs:62:vec![OFF_VOLUME_FILL;(DEVICE_SIZE-VOL_SIZE)asusize] # The 8 MiB marker written once past the volume's end of an on-disk image; the volume stays on disk.
 tests/refused_stream_rewrite_keeps_stream.rs:107:vec![1u8;2*VOL_SIZEasusize] # The stream payload a volume cannot hold, refused before any write; it is data, not a volume.
 tests/sparse_write.rs:275:vec![0u8;64*cs] # The file's 64-cluster contents, written to an on-disk volume; it is data, not a volume.
 src/bitmap.rs:746:structMemDev # A toy device of at most 32 KiB modelling one $Bitmap and its neighbouring clusters.

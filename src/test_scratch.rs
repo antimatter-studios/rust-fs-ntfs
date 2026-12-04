@@ -30,9 +30,9 @@ thread_local! {
 }
 
 /// Allocate a collision-safe, panic-cleaned image path in the scratch
-/// directory (`test-disks/` unless `FS_NTFS_TEST_SCRATCH` says otherwise).
+/// directory. CI can route short-lived images to a bounded tmpfs.
 pub fn temp_image_path(stem: impl AsRef<str>) -> String {
-    let path = allocate(stem.as_ref());
+    let path = allocate(stem.as_ref(), &worker_scratch_directory());
     TEMP_IMAGES.with(|images| images.0.borrow_mut().push(path.clone()));
     path.into_os_string()
         .into_string()
@@ -73,7 +73,8 @@ pub fn shared_temp_image_path(stem: impl AsRef<str>) -> String {
         let status = unsafe { atexit(remove_shared_images) };
         assert_eq!(status, 0, "register the shared image removal at exit");
     });
-    let path = allocate(stem.as_ref());
+    // Shared fixtures live for the entire executable and accumulate across modules.
+    let path = allocate(stem.as_ref(), std::path::Path::new("test-disks"));
     SHARED_IMAGES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -104,7 +105,7 @@ fn remove_image_and_sidecars(path: &std::path::Path) {
     }
 }
 
-fn allocate(stem: &str) -> PathBuf {
+fn allocate(stem: &str, directory: &std::path::Path) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
 
     assert!(!stem.is_empty(), "temporary image stem must not be empty");
@@ -114,20 +115,22 @@ fn allocate(stem: &str) -> PathBuf {
         "temporary image stem contains a path separator or unsupported byte: {stem:?}"
     );
 
-    let directory = scratch_directory();
-    std::fs::create_dir_all(&directory).expect("create the test scratch directory");
+    std::fs::create_dir_all(directory).expect("create the test scratch directory");
     let serial = NEXT.fetch_add(1, Ordering::Relaxed);
     directory.join(format!("_{stem}_{}_{}.img", std::process::id(), serial))
 }
 
-/// Where generated images go: `test-disks/` unless `FS_NTFS_TEST_SCRATCH`
-/// names another directory.
-///
-/// CI points it at a tmpfs. A test's images live only while the test runs,
-/// yet on a disk each one was written through to it, gigabytes per run of the
-/// full suite on a runner whose NVMe is saturated. The
-/// names, the cleanup and the isolation are the same wherever they go.
-fn scratch_directory() -> PathBuf {
+/// Keep the large fixture cases on disk. Libtest names each worker
+/// after its qualified test name in the combined integration executable.
+fn worker_scratch_directory() -> PathBuf {
+    let worker = std::thread::current();
+    let module = worker.name().and_then(|name| name.split("::").next());
+    if matches!(
+        module,
+        Some("windows_interrupted_fixture" | "rescue_scan" | "check_io_attribute_list_attributes")
+    ) {
+        return PathBuf::from("test-disks");
+    }
     match std::env::var_os("FS_NTFS_TEST_SCRATCH") {
         Some(directory) if !directory.is_empty() => PathBuf::from(directory),
         _ => PathBuf::from("test-disks"),

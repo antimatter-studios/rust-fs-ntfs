@@ -18,7 +18,7 @@
 //! parser that is not this one -- reads the EAs back, that the file's
 //! streams are untouched, and that `check_io` is clean.
 use crate::common;
-use crate::fragment_free_space;
+use crate::common::fragment_free_space;
 
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};

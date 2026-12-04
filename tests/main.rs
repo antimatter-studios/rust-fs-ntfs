@@ -72,8 +72,6 @@ mod common_initialized_size;
 mod compare_names_ordinal;
 mod corruption_fuzz;
 mod corruption_resistance;
-#[path = "common/counted_saves.rs"]
-mod counted_saves;
 mod data_runs;
 mod deep;
 mod deprecated_names;
@@ -94,8 +92,6 @@ mod field_exhaustion_reparse;
 mod field_exhaustion_si;
 mod fixture_4kn_windows;
 mod format_populate_remount;
-#[path = "common/fragment_free_space.rs"]
-mod fragment_free_space;
 mod fragmented_indx_fixture;
 mod fsck;
 mod hardlink_readonly_index_windows;

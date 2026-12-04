@@ -21,7 +21,7 @@
 
 use crate::common;
 
-use crate::counted_saves;
+use crate::common::counted_saves;
 
 use counted_saves::UnsyncedIo;
 use fs_ntfs::attr_io::{self, attr_off, AttrType};

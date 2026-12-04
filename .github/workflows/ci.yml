@@ -1981,6 +1981,7 @@ jobs:
       # measured locally with four test programs running at once (four test
       # threads each), the scratch images in use at once peaked at 439 MB.
       # A test that outgrows it fails with ENOSPC, by name; nothing is skipped.
+      # Large fixture modules and process-wide shared images stay on disk.
       # FOUR TEST THREADS, because the scratch in use grows with them: libtest
       # starts one per CPU the pod reports, and the first run of this step
       # without a cap filled 1 GiB (60 tests failed with ENOSPC, run
