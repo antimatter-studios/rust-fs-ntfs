@@ -301,6 +301,9 @@ function Mount-VhdAndGetLetter {
 # (sparse 4k scenario, CI run 38819803270).
 # Returns with the VHD detached.
 #
+# **`DetachOnly`** makes the same checks and the same detach, and copies
+# nothing: for an .img the caller deletes next.
+#
 # Idempotent for read-only ops (chkdsk readonly etc.) — the partition
 # bytes match what was streamed in, so the .img stays byte-identical.
 # We accept the wasted IO for the read-only case to keep the
@@ -309,7 +312,8 @@ function Mount-VhdAndGetLetter {
 function Sync-VhdToImg {
     param(
         [Parameter(Mandatory=$true)] [string]$Vhd,
-        [Parameter(Mandatory=$true)] [string]$ImagePath
+        [Parameter(Mandatory=$true)] [string]$ImagePath,
+        [switch]$DetachOnly
     )
 
     # The VHD must still be attached, for its partition's offset and
@@ -336,6 +340,7 @@ function Sync-VhdToImg {
     # the volume's final state.
     $offset = [long]$part.Offset
     Dismount-DiskImage -ImagePath $Vhd -ErrorAction Stop | Out-Null
+    if ($DetachOnly) { return }
     $src = [System.IO.File]::Open($Vhd, [System.IO.FileMode]::Open,
         [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
     try {
@@ -374,7 +379,9 @@ function Sync-VhdToImg {
 # `Sync-VhdToImg` for the full rationale. Callers that are sure the
 # op was strictly read-only (no volume metadata updates, no
 # last-access timestamps) can pass `$false` to skip the sync IO, but
-# the default is safe-and-redundant rather than fast-and-wrong.
+# the default is safe-and-redundant rather than fast-and-wrong. Without
+# `KeepImage` the .img is deleted below, so nothing is copied into it: the
+# sync only detaches, and reports a failure as it always did.
 function Dismount-VhdAndCleanup {
     param(
         [Parameter(Mandatory=$true)] [string]$Vhd,
@@ -385,7 +392,7 @@ function Dismount-VhdAndCleanup {
 
     if ($SyncBack) {
         try {
-            Sync-VhdToImg -Vhd $Vhd -ImagePath $ImagePath
+            Sync-VhdToImg -Vhd $Vhd -ImagePath $ImagePath -DetachOnly:(-not $KeepImage)
         } catch {
             Write-Warning "Sync-VhdToImg failed (continuing with dismount): $_"
         }
