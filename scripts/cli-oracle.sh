@@ -238,11 +238,31 @@ windows_listing() {
     [ -s "$image.manifest" ] || die "no manifest for snapshot $1"
 }
 
+# gunzip_sparse GZ OUT: OUT is GZ decompressed, with its zero blocks left as
+# holes. The snapshots are 133 MB volumes of a few MB of data; written out
+# whole, each unpack cost 133 MB of disk writes, and more memory than CI's
+# tmpfs scratch has (run-host-steps' HOST_STEPS_TMP). The bytes read back
+# the same, so OUT's SHA-256 is GZ's content's.
+gunzip_sparse() {
+    python3 -c '
+import gzip, sys
+block = 65536
+zero = bytes(block)
+with gzip.open(sys.argv[1], "rb") as src, open(sys.argv[2], "wb") as out:
+    while chunk := src.read(block):
+        if chunk == zero:
+            out.seek(block, 1)
+        else:
+            out.write(chunk)
+    out.truncate()
+' "$1" "$2"
+}
+
 # unpack_interrupted SNAPSHOT: IMAGE is the volume Windows left mid-write,
 # and fsck.ntfs must see its log holding work.
 unpack_interrupted() {
     mkdir -p "$(dirname "$image")"
-    gzip -dc "$REPO/test-disks/windows-interrupted-$1.img.gz" >"$image" ||
+    gunzip_sparse "$REPO/test-disks/windows-interrupted-$1.img.gz" "$image" ||
         die "no test-disks/windows-interrupted-$1.img.gz"
     run fsck "$image"
     [ "$status" -eq 4 ] || die "fsck.ntfs on the volume Windows left mid-write exited $status, not 4: $out"
@@ -1160,7 +1180,7 @@ case "$step" in
         [ $# -eq 1 ] || die "security-id IMAGE SNAPSHOT"
         need_harness
         mkdir -p "$(dirname "$image")"
-        gzip -dc "$REPO/test-disks/windows-interrupted-$1.recovered.img.gz" >"$image" ||
+        gunzip_sparse "$REPO/test-disks/windows-interrupted-$1.recovered.img.gz" "$image" ||
             die "no test-disks/windows-interrupted-$1.recovered.img.gz"
         windows_listing "$1"
         work="$(mktemp -d)"
@@ -1487,7 +1507,7 @@ case "$step" in
     grow-mft)
         [ $# -eq 1 ] || die "grow-mft IMAGE SNAPSHOT"
         mkdir -p "$(dirname "$image")"
-        gzip -dc "$REPO/test-disks/windows-interrupted-$1.recovered.img.gz" >"$image" ||
+        gunzip_sparse "$REPO/test-disks/windows-interrupted-$1.recovered.img.gz" "$image" ||
             die "no test-disks/windows-interrupted-$1.recovered.img.gz"
         windows_listing "$1"
         work="$(mktemp -d)"
