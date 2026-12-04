@@ -24,6 +24,35 @@ GATE_LABEL = "antimatter-vps-gate"
 EXPR = re.compile(r"\$\{\{\s*needs\.([A-Za-z0-9_-]+)\.outputs(?:\.runner|\[matrix\.os\])(?:\s*\|\|\s*'([^']+)')?\s*\}\}$")
 
 
+# The draft switch: a draft pull request takes no runner. The guard may stand
+# alone, as (guard) && always(), or as (guard) && (<the original condition>),
+# on a job or only on its gate (a skipped gate skips the job). It is false only
+# on a draft, so stripping it leaves the condition a ready pull request sees.
+READY_PR = "github.event_name != 'pull_request' || !github.event.pull_request.draft"
+
+
+def balanced(text):
+    depth = 0
+    for char in text:
+        depth += {"(": 1, ")": -1}.get(char, 0)
+        if depth < 0:
+            return False
+    return depth == 0
+
+
+def without_draft_guard(condition):
+    if condition == READY_PR:
+        return None
+    prefix = f"({READY_PR}) && "
+    if condition and condition.startswith(prefix):
+        rest = condition[len(prefix):]
+        if rest == "always()":
+            return rest
+        if rest.startswith("(") and rest.endswith(")") and balanced(rest[1:-1]):
+            return rest[1:-1]
+    return condition
+
+
 def listed(value):
     return [] if value is None else [value] if isinstance(value, str) else list(value)
 
@@ -72,7 +101,8 @@ for path in sorted((root / ".github/workflows").glob("*.yml")):
         assert gate_name in listed(job.get("needs")), f"{where}: does not need its gate"
         assert [n for n in listed(job.get("needs")) if n != gate_name] == listed(gate.get("needs")), \
             f"{where}: its gate needs something else"
-        assert job.get("if") == gate.get("if"), f"{where}: its gate has another condition"
+        assert without_draft_guard(job.get("if")) == without_draft_guard(gate.get("if")), \
+            f"{where}: its gate has another condition"
         condition = job.get("if", "")
         if re.search(r"always\(\)|!cancelled\(\)", condition):
             assert fallback, f"{where}: a job that runs after a failure needs a fallback runner"
