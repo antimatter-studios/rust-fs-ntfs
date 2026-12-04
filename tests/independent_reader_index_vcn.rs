@@ -84,3 +84,55 @@ fn the_reader_follows_index_blocks_smaller_than_a_cluster() {
     }
     std::fs::remove_dir(&sources).unwrap();
 }
+
+#[test]
+fn the_checker_reads_every_index_block_packed_into_a_large_cluster() {
+    use fs_ntfs::block_io::PathIo;
+
+    let path = common::temp_image_path("ntfs3g-64k-check-index");
+    let file = std::fs::File::create(&path).unwrap();
+    file.set_len(64 * 1024 * 1024).unwrap();
+    drop(file);
+    ntfs_3g("mkntfs", &["-QF", "-s", "512", "-c", "65536", &path]);
+    // Leave the root's index small so the test exercises the checker on
+    // /many without involving quota lookup through a multi-block root.
+    let mut io = PathIo::open_rw(Path::new(&path)).unwrap();
+    let directory = fs_ntfs::write::mkdir_io(&mut io, "/", "many").unwrap();
+    drop(io);
+    let source = common::temp_image_path("ntfs3g-64k-check-source");
+    std::fs::write(&source, []).unwrap();
+    for n in 0..90 {
+        ntfs_3g(
+            "ntfscp",
+            &[&path, &source, &format!("/many/packed-index-{n:03}.txt")],
+        );
+    }
+
+    let result = ntfs_3g("ntfsls", &["-p", "/many", &path]);
+    let names = String::from_utf8(result.stdout).unwrap();
+    assert_eq!(
+        names
+            .lines()
+            .filter(|name| name.starts_with("packed-index-"))
+            .count(),
+        90
+    );
+
+    let mut io = PathIo::open_ro(Path::new(&path)).unwrap();
+    let index = fs_ntfs::idx_block::load_for_directory_io(&mut io, directory).unwrap();
+    assert_eq!(index.params.cluster_size, 65536);
+    assert_eq!(index.block_size, 4096);
+    assert!(
+        index
+            .bitmap
+            .iter()
+            .map(|byte| byte.count_ones())
+            .sum::<u32>()
+            > 2
+    );
+    let report = fs_ntfs::fsck::check_io(&mut io).unwrap();
+    drop(io);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_file(source).unwrap();
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
