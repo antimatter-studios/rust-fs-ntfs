@@ -12,13 +12,17 @@
 //! wholly in the last extent, and the rest stored raw. The expected bytes
 //! are built from the format by hand, not by this crate's codec, and
 //! whole and ranged reads must return every one of them.
+//! Salvage also rebuilds a unit whose encoded clusters are split on disk.
 
 mod common;
 
+use fs_core::layers::{CandidateState, OpenVolume, PrimitiveAPI, WalkEnd};
+use fs_core::FileDevice;
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};
+use fs_ntfs::layers::NtfsVolume;
 use fs_ntfs::mkfs::format_filesystem;
-use fs_ntfs::{bitmap, data_runs, mft_io, read, write};
+use fs_ntfs::{attr_resize, bitmap, data_runs, mft_io, read, record_build, write};
 use std::fs::File;
 use std::path::Path;
 
@@ -257,6 +261,89 @@ fn lcn_of(extents: &[Extent], vcn: u64) -> u64 {
         .find(|e| (e.lowest_vcn..=e.highest_vcn).contains(&vcn))
         .expect("an extent maps the VCN");
     data_runs::vcn_to_lcn(&extent.runs, vcn - extent.lowest_vcn).expect("the VCN is allocated")
+}
+
+#[test]
+fn salvage_rebuilds_an_lznt1_unit_split_across_noncontiguous_runs() {
+    let img = common::temp_image_path("salvage_split_lznt1");
+    File::create(&img).unwrap().set_len(VOL_SIZE).unwrap();
+    let mut io = PathIo::open_rw(Path::new(&img)).unwrap();
+    format_filesystem(&mut io, VOL_SIZE, CLUSTER, RECORD_SIZE, None, Some(1)).unwrap();
+    let rec = write::create_file_io(&mut io, "/", "split.bin").unwrap();
+
+    // Store one LZNT1 unit across two clusters in descending LCN order.
+    // A raw first chunk crosses the cluster boundary, so each range matters.
+    let cluster = CLUSTER as usize;
+    let mut expected = pattern(cluster);
+    let mut stored = 0x3FFFu16.to_le_bytes().to_vec();
+    stored.extend_from_slice(&expected);
+    let fill = 0x5A;
+    stored.extend_from_slice(&lznt1_unit_of(fill)[6..]);
+    stored.resize(2 * cluster, 0);
+    expected.resize(UNIT_BYTES, fill);
+
+    let bm = bitmap::locate_bitmap_io(&mut io).unwrap();
+    let low = bitmap::find_free_run_io(&mut io, &bm, 3, 0)
+        .unwrap()
+        .unwrap();
+    let high = low + 2;
+    for (lcn, bytes) in [(high, &stored[..cluster]), (low, &stored[cluster..])] {
+        bitmap::allocate_io(&mut io, &bm, lcn, 1).unwrap();
+        io.write_all_at(lcn * u64::from(CLUSTER), bytes).unwrap();
+    }
+
+    let pairs = data_runs::encode_runs(&[
+        data_runs::DataRun {
+            starting_vcn: 0,
+            length: 1,
+            lcn: Some(high),
+        },
+        data_runs::DataRun {
+            starting_vcn: 1,
+            length: 1,
+            lcn: Some(low),
+        },
+        data_runs::DataRun {
+            starting_vcn: 2,
+            length: UNIT_CLUSTERS - 2,
+            lcn: None,
+        },
+    ])
+    .unwrap();
+    mft_io::update_mft_record_io(&mut io, rec, |record| {
+        let loc = attr_io::find_attribute(record, AttrType::Data, None).unwrap();
+        let mut data = record_build::build_sparse_nonresident_data_attribute_with_unit(
+            None,
+            loc.attribute_id,
+            UNIT_BYTES as u64,
+            UNIT_BYTES as u64,
+            2 * u64::from(CLUSTER),
+            UNIT_BYTES as u64,
+            UNIT_CLUSTERS as i64 - 1,
+            &pairs,
+            UNIT_EXP,
+        )?;
+        data[ATTR_FLAGS..ATTR_FLAGS + 2].copy_from_slice(&ATTR_FLAG_COMPRESSED.to_le_bytes());
+        attr_resize::replace_attribute(record, loc.attr_offset, &data)
+    })
+    .unwrap();
+    <PathIo as BlockIo>::sync(&mut io).unwrap();
+    drop(io);
+
+    let volume = NtfsVolume::open(FileDevice::open(&img).unwrap()).unwrap();
+    let salvage = volume.salvage().unwrap();
+    let candidates = salvage.all_candidates().unwrap();
+    let candidate = candidates
+        .iter()
+        .find(|c| c.detail.record == rec && c.state == CandidateState::Live)
+        .expect("live candidate for /split.bin");
+    let walk = salvage.walk_extents_with_ranges(candidate).unwrap();
+    assert_eq!(walk.end, WalkEnd::Complete, "/split.bin");
+
+    let mut rebuilt = Vec::new();
+    let report = salvage.materialize(&walk.plan(), &mut rebuilt).unwrap();
+    assert!(report.ranges.iter().all(|range| range.readable));
+    assert!(rebuilt == expected, "/split.bin differs from the original");
 }
 
 /// A compressed stream whose run list `$ATTRIBUTE_LIST` splits across

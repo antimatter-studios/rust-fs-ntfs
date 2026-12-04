@@ -153,7 +153,7 @@ fn every_file_rebuilt_from_its_salvage_walk_is_what_windows_read() {
             .unwrap_or_else(|| panic!("{path} has no live candidate"));
         assert_eq!(candidate.kind, CandidateKind::File);
         assert_eq!(candidate.size, Some(length), "{path}");
-        let walk = salvage.walk_extents(candidate).unwrap();
+        let walk = salvage.walk_extents_with_ranges(candidate).unwrap();
         assert_eq!(walk.end, WalkEnd::Complete, "{path}");
         let plan = walk.plan();
         let mut bytes = Vec::new();

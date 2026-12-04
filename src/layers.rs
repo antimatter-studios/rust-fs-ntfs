@@ -25,11 +25,11 @@ use crate::read;
 use crate::volume::{RawVolume, Volume};
 use fs_core::layers::{
     check_bounds, ApiError, Candidate, CandidateKind, CandidateState, Capabilities, ClusterLayout,
-    Damage, DamageKind, DamageReport, DirEntry, Encoding, Extent, ExtentWalk, FileAPI, Geometry,
-    HealthState, Integrity, Metadata, NodeKind, OpenVolume, Parent, ParentClaim, PrimitiveAPI,
-    Probe, Recognition, SalvageAdapter, SalvageError, ScanReport, Severity, Sink, Structure,
-    StructureRole, SuperblockCopy, Timestamp, Tree, TreeNode, VolumeAPI, VolumeHealth,
-    VolumeSupport, WalkEnd, WalkExtent,
+    Damage, DamageKind, DamageReport, DirEntry, Encoding, Extent, ExtentWalk, ExtentWalkWithRanges,
+    FileAPI, Geometry, HealthState, Integrity, Metadata, NodeKind, OpenVolume, Parent, ParentClaim,
+    PrimitiveAPI, Probe, Recognition, SalvageAdapter, SalvageError, ScanReport, Severity, Sink,
+    Structure, StructureRole, SuperblockCopy, Timestamp, Tree, TreeNode, VolumeAPI, VolumeHealth,
+    VolumeSupport, WalkEnd, WalkExtent, WalkRun,
 };
 use fs_core::BlockRead;
 use serde::{Deserialize, Serialize};
@@ -752,9 +752,9 @@ impl NtfsAdapter {
         base: &RecordEvidence,
         stream: &SalvageStream,
         cluster: u64,
-    ) -> ExtentWalk {
+    ) -> ExtentWalkWithRanges {
         let size = stream.len();
-        let mut walk = ExtentWalk {
+        let mut walk = ExtentWalkWithRanges {
             extents: Vec::new(),
             claimed: size,
             end: WalkEnd::Complete,
@@ -765,7 +765,7 @@ impl NtfsAdapter {
         }
         if let Some(value) = &stream.resident {
             match resident_extents(base, &stream.name, value.len(), cluster) {
-                Some(extents) => walk.extents = extents,
+                Some(extents) => walk.extents = extents.into_iter().map(WalkRun::Single).collect(),
                 None => walk.end = WalkEnd::Broken,
             }
             return walk;
@@ -795,25 +795,33 @@ impl NtfsAdapter {
                 } else if allocated.len() as u64 == unit_clusters {
                     push_clusters(&mut walk, &lcns, file_at, length, cluster);
                 } else {
-                    let contiguous = allocated.windows(2).all(|pair| pair[1] == pair[0] + 1);
-                    if !contiguous {
-                        walk.end = WalkEnd::Broken;
-                        return walk;
+                    // LZNT1 consumes the allocated clusters in VCN order.
+                    let mut sources: Vec<Extent> = Vec::new();
+                    for lcn in allocated {
+                        let offset = lcn * cluster;
+                        match sources.last_mut() {
+                            Some(last) if last.offset + last.length == offset => {
+                                last.length += cluster;
+                            }
+                            _ => sources.push(Extent::new(offset, cluster)),
+                        }
                     }
-                    walk.extents.push(WalkExtent {
-                        offset: file_at,
-                        source: Extent::new(
-                            allocated[0] * cluster,
-                            allocated.len() as u64 * cluster,
-                        ),
-                        uninitialized: false,
-                        encoded: Some(Encoding {
-                            codec: CODEC_LZNT1.into(),
-                            decoded: length,
-                            offset: 0,
-                            length,
-                        }),
-                    });
+                    let encoding = Encoding::whole(CODEC_LZNT1, length);
+                    let run = if sources.len() == 1 {
+                        WalkRun::Single(WalkExtent {
+                            offset: file_at,
+                            source: sources[0],
+                            uninitialized: false,
+                            encoded: Some(encoding),
+                        })
+                    } else {
+                        WalkRun::EncodedRanges {
+                            offset: file_at,
+                            sources,
+                            encoding,
+                        }
+                    };
+                    walk.extents.push(run);
                 }
                 unit += 1;
             }
@@ -832,12 +840,12 @@ impl NtfsAdapter {
                 (start.max(initialized), end, true),
             ] {
                 if from < to {
-                    walk.extents.push(WalkExtent {
+                    walk.extents.push(WalkRun::Single(WalkExtent {
                         offset: from,
                         source: Extent::new(lcn * cluster + (from - start), to - from),
                         uninitialized,
                         encoded: None,
-                    });
+                    }));
                 }
             }
         }
@@ -854,7 +862,7 @@ fn lcn_of(runs: &[crate::data_runs::DataRun], vcn: u64) -> Option<u64> {
 
 /// A stored unit's clusters as plain extents, merging adjacent ones.
 fn push_clusters(
-    walk: &mut ExtentWalk,
+    walk: &mut ExtentWalkWithRanges,
     lcns: &[Option<u64>],
     file_at: u64,
     length: u64,
@@ -868,19 +876,17 @@ fn push_clusters(
         let take = cluster.min(length - done);
         let source = lcn * cluster;
         match walk.extents.last_mut() {
-            Some(last)
+            Some(WalkRun::Single(last))
                 if last.encoded.is_none()
                     && last.offset + last.source.length == file_at + done
                     && last.source.offset + last.source.length == source =>
             {
                 last.source.length += take;
             }
-            _ => walk.extents.push(WalkExtent {
-                offset: file_at + done,
-                source: Extent::new(source, take),
-                uninitialized: false,
-                encoded: None,
-            }),
+            _ => walk.extents.push(WalkRun::Single(WalkExtent::stored(
+                file_at + done,
+                Extent::new(source, take),
+            ))),
         }
         done += take;
     }
@@ -1111,17 +1117,41 @@ impl SalvageAdapter for NtfsAdapter {
         source: &dyn BlockRead,
         candidate: &Candidate<NtfsCandidate>,
     ) -> Result<ExtentWalk, SalvageError> {
+        let walk = self.walk_extents_with_ranges(source, candidate)?;
+        let mut legacy = ExtentWalk {
+            extents: Vec::new(),
+            claimed: walk.claimed,
+            end: walk.end,
+        };
+        // The single-range API can represent only the prefix before a split unit.
+        for run in walk.extents {
+            match run {
+                WalkRun::Single(extent) => legacy.extents.push(extent),
+                _ => {
+                    legacy.end = WalkEnd::Broken;
+                    break;
+                }
+            }
+        }
+        Ok(legacy)
+    }
+
+    fn walk_extents_with_ranges(
+        &self,
+        source: &dyn BlockRead,
+        candidate: &Candidate<NtfsCandidate>,
+    ) -> Result<ExtentWalkWithRanges, SalvageError> {
         let raw = raw_view(source);
         let map = self.map(&raw)?;
         let Some((base, resolved)) = self.resolve(&raw, &map, candidate.detail.record) else {
-            return Ok(ExtentWalk {
+            return Ok(ExtentWalkWithRanges {
                 extents: Vec::new(),
                 claimed: candidate.size.unwrap_or(0),
                 end: WalkEnd::Unreadable(candidate.location),
             });
         };
         if base.sequence != candidate.detail.sequence {
-            return Ok(ExtentWalk {
+            return Ok(ExtentWalkWithRanges {
                 extents: Vec::new(),
                 claimed: candidate.size.unwrap_or(0),
                 end: WalkEnd::Broken,
@@ -1131,7 +1161,7 @@ impl SalvageAdapter for NtfsAdapter {
             Some(stream) if !base.is_directory => {
                 self.walk_stream(&base, &stream, self.geometry()?.cluster_size)
             }
-            _ => ExtentWalk {
+            _ => ExtentWalkWithRanges {
                 extents: Vec::new(),
                 claimed: 0,
                 end: WalkEnd::Complete,
