@@ -989,7 +989,12 @@ fn refuse_transformed_data(
     })?;
     if flags & attr_io::attr_flags::TRANSFORMED != 0 {
         return Err(Error::io(format!(
-            "{what}: non-resident $DATA is {} (flags={flags:#06x})",
+            "{what}: {} $DATA is {} (flags={flags:#06x})",
+            if loc.is_resident {
+                "resident"
+            } else {
+                "non-resident"
+            },
             attr_io::describe_transform_flags(flags)
         )));
     }
@@ -1064,7 +1069,9 @@ fn bytes_to_run_end(run: &DataRun, cluster_size: u64, file_offset: u64) -> Resul
 // Truncate (shrink only — W2.5 MVP)
 // ---------------------------------------------------------------------------
 
-/// Shrink a non-resident file's `$DATA` to `new_size` bytes. Clusters
+/// Resize a file's `$DATA` to `new_size` bytes. A resident value is cut or
+/// zero-extended, and promoted when it outgrows its record. A non-resident
+/// one grows as [`grow_nonresident`] does, or shrinks: clusters
 /// that fall past the new end are freed in `$Bitmap`; the attribute's
 /// mapping-pairs are rewritten; `value_length` / `allocated_length` /
 /// `initialized_length` are updated.
@@ -1075,8 +1082,8 @@ fn bytes_to_run_end(run: &DataRun, cluster_size: u64, file_offset: u64) -> Resul
 /// scan) — not with the file pointing at clusters that another
 /// allocation could claim.
 ///
-/// Rejects: grow (new_size &gt; current size), resident `$DATA`,
-/// compressed / sparse / encrypted flag set.
+/// Rejects a non-resident `$DATA` with the compressed, sparse or encrypted
+/// flag set.
 pub fn truncate(image: &Path, file_path: &str, new_size: u64) -> Result<u64, Error> {
     let mut io = open_for_write(image)?;
     truncate_io(&mut io, file_path, new_size)
@@ -1128,12 +1135,54 @@ fn truncate_listed_unnamed_data_io<T: BlockIo + ?Sized>(
     write_listed_unnamed_data_io(io, rec, &value).map(|_| ())
 }
 
+/// Resize the resident unnamed `$DATA` of the file whose base record is
+/// `rec`, as [`truncate_io`] does by path: cut short, or extended with
+/// zeros, and moved into clusters when it outgrows the record (#1398). A
+/// record too full even for the non-resident form gains an
+/// `$ATTRIBUTE_LIST`, as a path-based write does (#788).
+fn truncate_resident_data_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    rec: u64,
+    new_size: u64,
+) -> Result<(), Error> {
+    let mut value = resident_data_value_io(io, rec)?
+        .ok_or_else(|| Error::io("truncate: unnamed $DATA is no longer resident"))?;
+    let size = usize::try_from(new_size).map_err(|_| Error::io("size too large"))?;
+    if size == value.len() {
+        return Ok(());
+    }
+    check_quota_recharge_io(io, rec)?;
+    value
+        .try_reserve_exact(size.saturating_sub(value.len()))
+        .map_err(|e| Error::no_space(format!("truncate: cannot hold {size} bytes: {e}")))?;
+    value.resize(size, 0);
+    match write_resident_value_io(io, rec, &value) {
+        Ok(()) => {}
+        Err(ResidentWriteError::NeedsPromotion(_)) => {
+            let (_, record) = read_mft_record_io(io, rec)?;
+            let is_directory =
+                crate::mft_io::record_flags(&record) & crate::mft_io::MFT_FLAG_DIRECTORY != 0;
+            if !is_directory && !holds_nonresident_data(&record) {
+                write_listed_unnamed_data_io(io, rec, &value)?;
+            } else {
+                promote_resident_record_data_io(io, rec, &value)?;
+            }
+        }
+        Err(ResidentWriteError::Other(error)) => return Err(error),
+    }
+    finish_data_write_io(io, rec)
+}
+
 /// Attribute-header offsets for non-resident lengths (Microsoft's ATTRIBUTE_RECORD_HEADER devnote).
 const NONRES_ALLOCATED_LENGTH: usize = 0x28;
 const NONRES_DATA_LENGTH: usize = 0x30;
 const NONRES_INITIALIZED_LENGTH: usize = 0x38;
 const NONRES_LAST_VCN: usize = 0x18;
 
+/// See [`truncate`]. Takes a record number instead of a path, and resizes
+/// a resident, non-resident or listed unnamed `$DATA` in either direction.
+/// A resident or listed value is rewritten whole, and its times, directory
+/// entry sizes and quota charge follow it.
 pub fn truncate_by_record_number(
     image: &Path,
     record_number: u64,
@@ -1162,10 +1211,19 @@ pub fn truncate_by_record_number_io<T: BlockIo + ?Sized>(
 
     let loc = attr_io::find_attribute(&record, AttrType::Data, None)
         .ok_or_else(|| Error::not_found("unnamed $DATA attribute not found"))?;
-    if loc.is_resident {
-        return Err(Error::io("truncate: resident $DATA unsupported in W2 MVP"));
-    }
     refuse_transformed_data(&record, &loc, "truncate")?;
+    if loc.is_resident {
+        let volume = params
+            .total_sectors
+            .saturating_mul(u64::from(params.bytes_per_sector));
+        if new_size > volume {
+            return Err(Error::no_space(format!(
+                "truncate: no space for {new_size} bytes on a volume of {volume}"
+            )));
+        }
+        truncate_resident_data_io(io, record_number, new_size)?;
+        return Ok(new_size);
+    }
 
     let current_len = loc
         .non_resident_value_length
@@ -1844,9 +1902,15 @@ fn rename_same_length_unstamped_io<T: BlockIo + ?Sized>(
     if let Err(e) = rename_file_name_io(
         io,
         file_rec,
+        parent_rec,
         &current_basename,
         |record| {
-            index_io::rename_filename_attribute_same_length(record, &current_basename, new_name)
+            index_io::rename_filename_attribute_same_length_under(
+                record,
+                parent_rec,
+                &current_basename,
+                new_name,
+            )
         },
         nothing_to_move,
     ) {
@@ -2084,8 +2148,13 @@ fn rename_into_new_index_slot_io<T: BlockIo + ?Sized>(
             rename_file_name_io(
                 io,
                 file_rec,
+                parent_rec,
                 old,
-                |record| index_io::rename_filename_attribute_same_length(record, old, new),
+                |record| {
+                    index_io::rename_filename_attribute_same_length_under(
+                        record, parent_rec, old, new,
+                    )
+                },
                 nothing_to_move,
             )
         },
@@ -4781,10 +4850,10 @@ fn refresh_directory_entry_reparse_io<T: BlockIo + ?Sized>(
     let (_, record) = read_mft_record_io(io, rec)?;
     let word = match tag {
         Some(tag) => tag,
-        None => packed_ea_size_of(&record),
+        None => packed_ea_size_io(io, rec)?,
     };
     let upcase = crate::upcase::UpcaseTable::load_io(io)?;
-    for name in file_names_in_record(&record)? {
+    for name in file_names_io(io, rec, &record)? {
         let parent = name.parent_reference & 0x0000_FFFF_FFFF_FFFF;
         let patch = |node: &mut [u8], entry: &index_io::IndexEntryLocation| {
             index_io::set_index_entry_reparse(node, entry, tag.is_some(), word)
@@ -4802,14 +4871,15 @@ fn refresh_directory_entry_reparse_io<T: BlockIo + ?Sized>(
     Ok(())
 }
 
-/// The packed EA size `$EA_INFORMATION` gives, or 0 when the file has none.
-fn packed_ea_size_of(record: &[u8]) -> u32 {
-    attr_io::find_attribute(record, AttrType::ExtendedAttributeInformation, None)
-        .and_then(|loc| {
-            let at = attr_io::resident_value_start(&loc)?;
-            Some(u16::from_le_bytes(record.get(at..at + 2)?.try_into().ok()?) as u32)
-        })
-        .unwrap_or(0)
+/// The packed EA size `$EA_INFORMATION` gives, in whichever record of the
+/// file holds it, or 0 when the file has none.
+fn packed_ea_size_io<T: BlockIo + ?Sized>(io: &mut T, rec: u64) -> Result<u32, Error> {
+    let kind = AttrType::ExtendedAttributeInformation;
+    let value = crate::read::read_attribute_value_if_present(io, rec, kind, None)?;
+    Ok(match value.as_deref() {
+        Some([low, high, ..]) => u32::from(u16::from_le_bytes([*low, *high])),
+        _ => 0,
+    })
 }
 
 /// Apply `patch` to `parent`'s `$I30` entry for `name`, in `$INDEX_ROOT` or
@@ -5151,7 +5221,22 @@ pub fn read_file_names_io<T: BlockIo + ?Sized>(
 ) -> Result<Vec<FileNameRecord>, Error> {
     let rec = resolve_path_to_record_number_io(io, file_path)?;
     let (_, record) = read_mft_record_io(io, rec)?;
-    file_names_in_record(&record)
+    file_names_io(io, rec, &record)
+}
+
+/// Every `$FILE_NAME` of the file `rec`, whose base record is `record`:
+/// those in it and, through its `$ATTRIBUTE_LIST`, those in extension
+/// records (#1491).
+fn file_names_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    rec: u64,
+    record: &[u8],
+) -> Result<Vec<FileNameRecord>, Error> {
+    if attr_io::find_attribute(record, AttrType::AttributeList, None).is_some() {
+        crate::attr_list::ListedFile::open(io, rec)?.file_names()
+    } else {
+        file_names_in_record(record)
+    }
 }
 
 /// Every `$FILE_NAME` attribute in `record`, in record order; see
@@ -5412,7 +5497,9 @@ fn parent_path_of(path: &str) -> String {
 /// Every path-based write calls it once the write is done. The
 /// `*_by_record_number_io` primitives do not: they are the single steps a
 /// host composes, and one that writes by record number calls this when it
-/// is done with the file, as Windows does when the last handle closes.
+/// is done with the file, as Windows does when the last handle closes. The
+/// exception is [`truncate_by_record_number_io`] on a resident or listed
+/// value, which it rewrites whole and finishes itself.
 ///
 /// A record with no unnamed `$DATA` in it -- a directory -- has nothing to
 /// copy, and a name whose parent has no entry for it pointing back at
@@ -5425,7 +5512,7 @@ pub fn refresh_directory_entry_sizes_io<T: BlockIo + ?Sized>(
     let Some((allocated, size)) = duplicated_data_sizes(&record) else {
         return Ok(());
     };
-    let names = file_names_in_record(&record)?;
+    let names = file_names_io(io, rec, &record)?;
     if names.is_empty() {
         return Ok(());
     }
@@ -7217,6 +7304,17 @@ fn promote_resident_data_to_nonresident_unrefreshed_io<T: BlockIo + ?Sized>(
 ) -> Result<(), Error> {
     let rec = resolve_path_to_record_number_io(io, file_path)?;
     refuse_metafile_io(io, rec, &format!("write {file_path}"))?;
+    promote_resident_record_data_io(io, rec, new_data)
+}
+
+/// Move the resident unnamed `$DATA` of the file whose base record is `rec`
+/// into newly allocated clusters holding `new_data`. The caller has already
+/// refused a metafile.
+fn promote_resident_record_data_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    rec: u64,
+    new_data: &[u8],
+) -> Result<(), Error> {
     let (params, record) = read_mft_record_io(io, rec)?;
     let cluster_size = params.cluster_size;
 
@@ -8848,6 +8946,19 @@ fn write_resident_contents_attempt_io<T: BlockIo + ?Sized>(
 ) -> Result<u64, ResidentWriteError> {
     let rec = resolve_path_to_record_number_io(io, file_path)?;
     refuse_metafile_io(io, rec, &format!("write {file_path}"))?;
+    write_resident_value_io(io, rec, new_data)?;
+    Ok(new_data.len() as u64)
+}
+
+/// Replace the value of the resident unnamed `$DATA` in the base record
+/// `rec`, reporting [`ResidentWriteError::NeedsPromotion`], with nothing
+/// written, when the record cannot hold it. The caller has already refused
+/// a metafile.
+fn write_resident_value_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    rec: u64,
+    new_data: &[u8],
+) -> Result<(), ResidentWriteError> {
     update_mft_record_io_typed(io, rec, |record| {
         let loc = attr_io::find_attribute(record, AttrType::Data, None)
             .ok_or_else(|| Error::not_found("unnamed $DATA attribute not found"))?;
@@ -8858,8 +8969,7 @@ fn write_resident_contents_attempt_io<T: BlockIo + ?Sized>(
         }
         crate::attr_resize::set_resident_value_typed(record, loc.attr_offset, new_data)
             .map_err(ResidentWriteError::from)
-    })?;
-    Ok(new_data.len() as u64)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -8976,7 +9086,8 @@ pub fn move_to_io<T: BlockIo + ?Sized>(
     // DOS, both indexed in the old directory. Moving one would leave the
     // other behind there. A WIN32 name with no alias, which Windows writes
     // with short names off, moves like any other.
-    let namespace = file_name_namespace_io(io, file_rec, &file_record_bytes, &old_basename)?;
+    let namespace =
+        file_name_namespace_io(io, file_rec, &file_record_bytes, old_parent, &old_basename)?;
     if namespace == Some(DOS_NAMESPACE)
         || has_dos_name_io(io, file_rec, &file_record_bytes, old_parent)?
     {
@@ -9040,11 +9151,7 @@ fn has_dos_name_io<T: BlockIo + ?Sized>(
     record: &[u8],
     parent_rec: u64,
 ) -> Result<bool, Error> {
-    let names = if attr_io::find_attribute(record, AttrType::AttributeList, None).is_some() {
-        crate::attr_list::ListedFile::open(io, file_rec)?.file_names()?
-    } else {
-        file_names_in_record(record)?
-    };
+    let names = file_names_io(io, file_rec, record)?;
     Ok(names.iter().any(|n| {
         n.namespace == DOS_NAMESPACE && n.parent_reference & 0x0000_FFFF_FFFF_FFFF == parent_rec
     }))
@@ -9148,7 +9255,9 @@ fn rename_replace_unstamped_io<T: BlockIo + ?Sized>(
     // with the record for one half of a WIN32 + DOS pair (#492). The name
     // may be held in an extension record, so it is looked for there too
     // (#785).
-    if let Some(old) = file_name_namespace_io(io, file_rec, &file_record_bytes, &old_basename)? {
+    if let Some(old) =
+        file_name_namespace_io(io, file_rec, &file_record_bytes, parent_rec, &old_basename)?
+    {
         index_io::set_entry_namespace(
             &mut new_entry_bytes,
             crate::record_build::fn_namespace_after_rename(old, new_basename),
@@ -9200,6 +9309,7 @@ fn rename_replace_unstamped_io<T: BlockIo + ?Sized>(
                 rename_file_name_io(
                     io,
                     file_rec,
+                    parent_rec,
                     &old_basename,
                     |record| {
                         replace_file_name_with_new_name(
@@ -9255,6 +9365,7 @@ fn rename_replace_unstamped_io<T: BlockIo + ?Sized>(
     if let Err(step_two) = rename_file_name_io(
         io,
         file_rec,
+        parent_rec,
         &old_basename,
         |record| {
             replace_file_name_with_new_name(
@@ -9408,34 +9519,39 @@ fn replace_existing_dest_io<T: BlockIo + ?Sized>(
     Ok(ReplaceDisposition::RemovedDestination)
 }
 
-/// The namespace of `record`'s `$FILE_NAME` called `name`, if it has one.
-fn file_name_namespace(record: &[u8], name: &str) -> Option<u8> {
-    find_file_name_by_name(record, name).map(|(_, namespace)| namespace)
+/// The namespace of `record`'s `$FILE_NAME` called `name` in directory
+/// `parent_rec`, if it has one.
+fn file_name_namespace(record: &[u8], parent_rec: u64, name: &str) -> Option<u8> {
+    find_file_name_by_name(record, parent_rec, name).map(|(_, namespace)| namespace)
 }
 
-/// The namespace of the file's `$FILE_NAME` called `name`, read from `record`,
-/// its base record, or from the extension record that holds it when the
-/// file has an `$ATTRIBUTE_LIST` (#785).
+/// The namespace of the file's `$FILE_NAME` called `name` in directory
+/// `parent_rec`, read from `record`, its base record, or from the extension
+/// record that holds it when the file has an `$ATTRIBUTE_LIST` (#785).
 fn file_name_namespace_io<T: BlockIo + ?Sized>(
     io: &mut T,
     file_rec: u64,
     record: &[u8],
+    parent_rec: u64,
     name: &str,
 ) -> Result<Option<u8>, Error> {
-    if let Some(namespace) = file_name_namespace(record, name) {
+    if let Some(namespace) = file_name_namespace(record, parent_rec, name) {
         return Ok(Some(namespace));
     }
     if attr_io::find_attribute(record, AttrType::AttributeList, None).is_none() {
         return Ok(None);
     }
     let listed = crate::attr_list::ListedFile::open(io, file_rec)?;
-    Ok(listed.file_name_namespace(name))
+    Ok(listed.file_name_namespace(parent_rec, name))
 }
 
-/// The first `$FILE_NAME` in `record` whose name is `name`, and its
-/// namespace.
+/// The first `$FILE_NAME` in `record` whose name is `name` and whose parent
+/// is directory record `parent_rec`, and its namespace. A file with hard
+/// links can be called `name` in two directories, so the name alone does
+/// not say which `$FILE_NAME` is meant (#1495).
 pub(crate) fn find_file_name_by_name(
     record: &[u8],
+    parent_rec: u64,
     name: &str,
 ) -> Option<(attr_io::AttrLocation, u8)> {
     let wanted: Vec<u16> = name.encode_utf16().collect();
@@ -9444,8 +9560,12 @@ pub(crate) fn find_file_name_by_name(
         .find_map(|loc| {
             let value = loc.attr_offset + loc.resident_value_offset? as usize;
             let len = loc.resident_value_length? as usize;
+            let parent = u64::from_le_bytes(record.get(value..value + 8)?.try_into().ok()?);
             let name_length = *record.get(value + 0x40)? as usize;
-            if len < 0x42 + name_length * 2 || name_length != wanted.len() {
+            if parent & 0x0000_FFFF_FFFF_FFFF != parent_rec
+                || len < 0x42 + name_length * 2
+                || name_length != wanted.len()
+            {
                 return None;
             }
             let cur: Vec<u16> = record
@@ -9458,13 +9578,14 @@ pub(crate) fn find_file_name_by_name(
         })
 }
 
-/// Rename the file's own `$FILE_NAME` named `old` with `rename`. A file
-/// with an `$ATTRIBUTE_LIST` may hold the name in an extension record, so
-/// its rename goes through the list, and a name that no longer fits its
-/// record is `moved` through it (#780).
+/// Rename the file's own `$FILE_NAME` named `old` in directory `parent_rec`
+/// with `rename`. A file with an `$ATTRIBUTE_LIST` may hold the name in an
+/// extension record, so its rename goes through the list, and a name that
+/// no longer fits its record is `moved` through it (#780).
 fn rename_file_name_io<T: BlockIo + ?Sized>(
     io: &mut T,
     file_rec: u64,
+    parent_rec: u64,
     old: &str,
     rename: impl Fn(&mut [u8]) -> Result<(), Error>,
     moved: impl Fn(u8) -> Result<Vec<u8>, Error>,
@@ -9474,7 +9595,7 @@ fn rename_file_name_io<T: BlockIo + ?Sized>(
         return update_mft_record_io(io, file_rec, rename);
     }
     let mut listed = crate::attr_list::ListedFile::open(io, file_rec)?;
-    if let Err(e) = listed.rename_file_name(io, old, rename, moved) {
+    if let Err(e) = listed.rename_file_name(io, parent_rec, old, rename, moved) {
         return Err(listed.abandon(io, e));
     }
     listed.commit(io)
@@ -9538,6 +9659,17 @@ fn replace_file_name_with_new_name(
                 None => continue,
             };
             let data_start = loc.attr_offset + val_off;
+            // Only the name in this directory: a hard link can have the
+            // same name in another one, and renaming that too wrote this
+            // directory over its parent (#1495).
+            let parent = u64::from_le_bytes(
+                record[data_start..data_start + 8]
+                    .try_into()
+                    .expect("eight bytes"),
+            );
+            if parent & 0x0000_FFFF_FFFF_FFFF != parent_reference & 0x0000_FFFF_FFFF_FFFF {
+                continue;
+            }
             let name_length_byte = record[data_start + 0x40] as usize;
             if name_length_byte != old_utf16.len() {
                 continue;
@@ -13108,5 +13240,54 @@ mod basename_validation_tests {
                 "{bad:?} ends in something Windows strips, so it could not be opened by name"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod extend_decoy_tests {
+    use super::*;
+
+    // #1509: each write that keeps an `$Extend` view index reaches it, not
+    // the regular root file `$EXTEND` beside it.
+
+    #[test]
+    fn create_charges_quota_beside_a_regular_file_named_extend() {
+        // A root charged to an owner sends a create in it to `$Quota`'s
+        // `$Q` for that owner's entry, which the format writes (0x100).
+        let mut dev = crate::test_extend_decoy::volume();
+        let root = u64::from(crate::mkfs::rec::ROOT);
+        update_mft_record_io(&mut dev, root, |record| {
+            let loc = attr_io::find_attribute(record, AttrType::StandardInformation, None)
+                .expect("root $STANDARD_INFORMATION");
+            let start = attr_io::resident_value_start(&loc).expect("resident");
+            record[start + SI_OWNER_ID..start + SI_OWNER_ID + 4]
+                .copy_from_slice(&0x100u32.to_le_bytes());
+            Ok(())
+        })
+        .unwrap();
+        let (_, record) = read_mft_record_io(&mut dev, root).unwrap();
+        assert_eq!(
+            quota_charge_of(&record).map(|(owner, _)| owner),
+            Some(0x100)
+        );
+        create_file_io(&mut dev, "/", "f.txt").unwrap();
+    }
+
+    #[test]
+    fn reparse_point_reaches_extend_beside_a_regular_file_named_extend() {
+        let mut dev = crate::test_extend_decoy::fresh();
+        create_file_io(&mut dev, "/", "f.txt").unwrap();
+        crate::test_extend_decoy::plant(&mut dev);
+        write_reparse_point_io(&mut dev, "/f.txt", 0xA000_000C, &[1, 2, 3, 4]).unwrap();
+        remove_reparse_point_io(&mut dev, "/f.txt").unwrap();
+    }
+
+    #[test]
+    fn object_id_reaches_extend_beside_a_regular_file_named_extend() {
+        let mut dev = crate::test_extend_decoy::fresh();
+        create_file_io(&mut dev, "/", "f.txt").unwrap();
+        crate::test_extend_decoy::plant(&mut dev);
+        write_object_id_io(&mut dev, "/f.txt", &[7; 16]).unwrap();
+        remove_object_id_io(&mut dev, "/f.txt").unwrap();
     }
 }

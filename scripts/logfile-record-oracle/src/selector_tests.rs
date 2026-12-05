@@ -103,6 +103,21 @@ fn selector_controls_accept_complete_metadata_and_reject_incomplete_sets() {
 }
 
 #[test]
+fn selector_controls_reject_a_record_whose_client_data_spans_pages() {
+    // The physical proof reads each record from one unprotected page, so a
+    // source or target that continues in the following page is no pair. A
+    // fresh capture (run 47271809018) picked a target with flags 0x1.
+    let records = controlled_pair();
+    assert!(records.iter().all(|r| !r.spans_pages()));
+    for index in [0, 1] {
+        let mut spanning = records.clone();
+        spanning[index].flags |= 1;
+        assert!(spanning[index].spans_pages());
+        assert!(complete_pair(&spanning, MAX_LOG_BYTES, 0).is_err());
+    }
+}
+
+#[test]
 fn selector_controls_reject_an_actual_independent_pointer_without_its_target() {
     let source = decoded_seed()
         .records
@@ -140,12 +155,71 @@ fn fresh_pair_report_matches_genuine_independent_records() {
     let expected_sha = env::var("LOGFILE_PAIR_SHA").expect("CI must retain the selected digest");
     let report_path = env::var("LOGFILE_PAIR_REPORT").expect("CI must retain pair metadata");
     let bytes = fs::read(&raw).unwrap();
+    let report = fs::read_to_string(&report_path).unwrap();
+    let evidence = PathBuf::from(&report_path);
+    let mut physical =
+        fs::File::create(evidence.with_file_name("fresh-pair-physical.tsv")).unwrap();
+    let mut outcomes = fs::File::create(evidence.with_file_name("fresh-pair-strict.tsv")).unwrap();
+    compare_physical_pair(&bytes, &expected_sha, &report, &mut physical, &mut outcomes);
+    assert_eq!(fs::read(raw).unwrap(), bytes, "fresh pair source changed");
+}
+
+#[test]
+fn selector_controls_check_spanning_physical_pair() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-disks/logfile-checkpoint-1.logfile.gz");
+    let output = Command::new("gzip").arg("-dc").arg(path).output().unwrap();
+    assert!(output.status.success());
+    let sha = "08a408ba75b597af55c5cc9d304b9eaa0af7a2b07c5c95f65a5d42cc8aac5703";
+    let mut report = String::from("header\n");
+    for (role, record) in [
+        (
+            "source",
+            "0x1046bb\t0x235d8\t0x10443c\t0x10443c\t0x0\t0x0\t0x18\t0x0",
+        ),
+        (
+            "previous_target",
+            "0x10443c\t0x221e0\t0x10442c\t0x10442c\t0x0\t0x0\t0x18\t0x1",
+        ),
+        (
+            "undo_target",
+            "0x10443c\t0x221e0\t0x10442c\t0x10442c\t0x0\t0x0\t0x18\t0x1",
+        ),
+    ] {
+        report.push_str(&format!(
+            "{sha}\t{ORACLE_REV}\t2\t0\t{role}\t{record}\tupdate\n"
+        ));
+    }
+    let mut physical = Vec::new();
+    compare_physical_pair(&output.stdout, sha, &report, &mut physical, &mut Vec::new());
+    let physical = String::from_utf8(physical).unwrap();
+    for line in physical.lines().skip(2) {
+        let fields: Vec<_> = line.split('\t').collect();
+        assert_eq!(fields[5], "5000");
+        assert_eq!(
+            fields[6],
+            "925f6aa631383e59a03b14f625c29e72d2486ceeb32fe86b8e221b48245f733e"
+        );
+        assert_eq!(
+            fields[7],
+            "2eac18a9d00c5ef33f01301c35777f828e9437ed19744d5d319167dc47123162"
+        );
+    }
+}
+
+fn compare_physical_pair(
+    bytes: &[u8],
+    expected_sha: &str,
+    report: &str,
+    physical: &mut impl Write,
+    outcomes: &mut impl Write,
+) {
     assert!(!bytes.is_empty() && bytes.len() as u64 <= MAX_LOG_BYTES);
-    assert_eq!(format!("{:x}", Sha256::digest(&bytes)), expected_sha);
-    let decoded = ntfslog::parse(&bytes);
+    assert_eq!(format!("{:x}", Sha256::digest(bytes)), expected_sha);
+    let decoded = ntfslog::parse(bytes);
     let restart = decoded.restart().unwrap();
     assert_eq!(restart.version.major, 2);
-    let report = fs::read_to_string(&report_path).unwrap();
+    assert_eq!(restart.area.record_header_length, 48);
     let rows: Vec<Vec<_>> = report
         .lines()
         .skip(1)
@@ -167,9 +241,6 @@ fn fresh_pair_report_matches_genuine_independent_records() {
     // metadata selector's deliberately broader eligibility rule.
     assert_ne!(source.previous_lsn, 0);
     assert_ne!(source.undo_next_lsn, 0);
-    let mut physical =
-        fs::File::create(PathBuf::from(&report_path).with_file_name("fresh-pair-physical.tsv"))
-            .unwrap();
     writeln!(physical, "capture_sha256\toracle_revision\trole\tlsn\tphysical_offset\tclient_data_length\traw_record_sha256\tunprotected_record_sha256\traw_record_hex\tunprotected_record_hex").unwrap();
     let expected_roles: Vec<_> = [
         ("source", source.lsn),
@@ -226,47 +297,37 @@ fn fresh_pair_report_matches_genuine_independent_records() {
         let page_size = usize::try_from(restart.log_page_size).unwrap();
         let page_at = at / page_size * page_size;
         let raw_page = &bytes[page_at..page_at + page_size];
-        assert_eq!(&raw_page[..4], b"RCRD");
-        let u16_at = |data: &[u8], offset: usize| {
-            u16::from_le_bytes(data[offset..offset + 2].try_into().unwrap())
-        };
-        let usa = usize::from(u16_at(raw_page, 4));
-        let count = usize::from(u16_at(raw_page, 6));
-        assert_eq!(count, page_size / 512 + 1);
-        assert!(usa + count * 2 <= page_size);
-        let mut page = raw_page.to_vec();
-        for sector in 1..count {
-            let trailer = sector * 512 - 2;
-            assert_eq!(&raw_page[trailer..trailer + 2], &raw_page[usa..usa + 2]);
-            page[trailer..trailer + 2]
-                .copy_from_slice(&raw_page[usa + sector * 2..usa + sector * 2 + 2]);
-        }
+        let page = restore_page(raw_page);
         let within = at - page_at;
         let length =
             u32::from_le_bytes(page[within + 24..within + 28].try_into().unwrap()) as usize;
-        assert!(
-            !record.spans_pages(),
-            "native pair requires complete single-page records"
-        );
+        assert!(length <= bytes.len(), "record exceeds capture size");
         let end = within.checked_add(48).unwrap().checked_add(length).unwrap();
-        assert!(
-            end <= page_size,
-            "complete native record exceeds its physical page"
-        );
-        let raw_record = &raw_page[within..end];
-        let complete = &page[within..end];
+        assert_eq!(record.spans_pages(), end > page_size);
+        let first = &raw_page[within..end.min(page_size)];
+        // The start must uniquely identify the record even when the remaining
+        // bytes are on other pages. Each continuation is tied to that LSN.
         let copies: Vec<_> = bytes
-            .windows(raw_record.len())
+            .windows(first.len())
             .enumerate()
-            .filter_map(|(position, candidate)| (candidate == raw_record).then_some(position))
+            .filter_map(|(position, candidate)| (candidate == first).then_some(position))
             .collect();
-        assert_eq!(
-            copies,
-            [at],
-            "complete physical record identity is not unique"
-        );
-        let raw_sha = format!("{:x}", Sha256::digest(raw_record));
-        let complete_sha = format!("{:x}", Sha256::digest(complete));
+        assert_eq!(copies, [at], "physical record start is not unique");
+        let mut raw_record = first.to_vec();
+        let mut complete = page[within..end.min(page_size)].to_vec();
+        if end > page_size {
+            append_continuations(
+                bytes,
+                restart,
+                lsn,
+                within,
+                48 + length,
+                &mut raw_record,
+                &mut complete,
+            );
+        }
+        let raw_sha = format!("{:x}", Sha256::digest(&raw_record));
+        let complete_sha = format!("{:x}", Sha256::digest(&complete));
         // This prior full-CI artifact is an immutable, independently selected
         // native pair. New Windows captures also run the same byte controls.
         if expected_sha == "4d8adbd983ab4683d27390c1f1337d1c5906e6c4ca87d6da2dd2b2eb24acb338" {
@@ -301,7 +362,7 @@ fn fresh_pair_report_matches_genuine_independent_records() {
             );
         }
         let hex_bytes = |data: &[u8]| data.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        writeln!(physical, "{expected_sha}\t{ORACLE_REV}\t{role}\t{lsn:#x}\t{at:#x}\t{length}\t{raw_sha}\t{complete_sha}\t{}\t{}", hex_bytes(raw_record), hex_bytes(complete)).unwrap();
+        writeln!(physical, "{expected_sha}\t{ORACLE_REV}\t{role}\t{lsn:#x}\t{at:#x}\t{length}\t{raw_sha}\t{complete_sha}\t{}\t{}", hex_bytes(&raw_record), hex_bytes(&complete)).unwrap();
         physical.flush().unwrap();
         let from_bytes =
             fs_ntfs::logfile_replay::RecordView::parse(&complete[..48], &complete[48..]).unwrap();
@@ -328,22 +389,17 @@ fn fresh_pair_report_matches_genuine_independent_records() {
             assert_eq!(&complete[start..start + expected.len()], expected);
         }
         comparisons.push((role, lsn, from_bytes));
-        let wrong = fs_ntfs::logfile_replay::RecordView::parse(
-            &page[within + 8..within + 8 + 48],
-            &page[within + 8 + 48..],
-        )
-        .unwrap();
-        assert_ne!(
-            wrong.lsn, lsn,
-            "adjacent physical position accepted as this record"
-        );
+        if let Some((header, data)) = page[within + 8..].split_at_checked(48) {
+            let wrong = fs_ntfs::logfile_replay::RecordView::parse(header, data).unwrap();
+            assert_ne!(
+                wrong.lsn, lsn,
+                "adjacent physical position accepted as this record"
+            );
+        }
     }
     // Retain every complete physical record before grading production, so a
     // source refusal cannot hide its target's independent bytes or result.
     assert_eq!(comparisons.len(), 3);
-    let mut outcomes =
-        fs::File::create(PathBuf::from(&report_path).with_file_name("fresh-pair-strict.tsv"))
-            .unwrap();
     writeln!(
         outcomes,
         "role\tlsn\texpected\tstrict_result\tadjacent_lsn_result"
@@ -351,8 +407,8 @@ fn fresh_pair_report_matches_genuine_independent_records() {
     .unwrap();
     let mut failures = Vec::new();
     for (role, lsn, expected) in comparisons {
-        let actual = record_at_lsn(&bytes, lsn, bytes.len());
-        let adjacent = record_at_lsn(&bytes, lsn + 1, bytes.len());
+        let actual = record_at_lsn(bytes, lsn, bytes.len());
+        let adjacent = record_at_lsn(bytes, lsn + 1, bytes.len());
         writeln!(
             outcomes,
             "{role}\t{lsn:#x}\t{expected:?}\t{actual:?}\t{adjacent:?}"
@@ -369,6 +425,70 @@ fn fresh_pair_report_matches_genuine_independent_records() {
             failures.push(format!("{role} {lsn:#x}: adjacent LSN position accepted"));
         }
     }
-    assert_eq!(fs::read(raw).unwrap(), bytes, "fresh pair source changed");
     assert!(failures.is_empty(), "{}", failures.join("; "));
+}
+
+fn restore_page(raw: &[u8]) -> Vec<u8> {
+    assert_eq!(&raw[..4], b"RCRD");
+    let usa = usize::from(u16::from_le_bytes(raw[4..6].try_into().unwrap()));
+    let count = usize::from(u16::from_le_bytes(raw[6..8].try_into().unwrap()));
+    assert_eq!(count, raw.len() / 512 + 1);
+    assert!((8..=510).contains(&usa) && usa + count * 2 <= 510);
+    let mut page = raw.to_vec();
+    for sector in 1..count {
+        let trailer = sector * 512 - 2;
+        assert_eq!(&raw[trailer..trailer + 2], &raw[usa..usa + 2]);
+        page[trailer..trailer + 2].copy_from_slice(&raw[usa + sector * 2..usa + sector * 2 + 2]);
+    }
+    page
+}
+
+fn append_continuations(
+    bytes: &[u8],
+    restart: &ntfslog::RestartPage,
+    lsn: u64,
+    within: usize,
+    record_len: usize,
+    raw_record: &mut Vec<u8>,
+    complete: &mut Vec<u8>,
+) {
+    let page_size = restart.log_page_size as usize;
+    let first_page = 2 * restart.system_page_size as usize + 32 * page_size;
+    let file_size = usize::try_from(restart.area.file_size).unwrap();
+    let data_offset = usize::from(restart.area.log_page_data_offset);
+    let bits = restart.area.sequence_number_bits;
+    let sequence = |lsn: u64| lsn >> (64 - bits);
+    let record_at = usize::try_from((lsn << bits) >> (bits - 3)).unwrap();
+    let home = record_at - record_at % page_size;
+    assert_eq!(record_at % page_size, within);
+    assert!(data_offset < page_size && first_page <= home && home < file_size);
+    assert!(file_size <= bytes.len() && file_size % page_size == 0);
+    let mut next = home;
+    let mut pass = sequence(lsn);
+    while complete.len() < record_len {
+        next += page_size;
+        if next == file_size {
+            next = first_page;
+            pass += 1;
+        }
+        assert_ne!(next, home, "record continuation circles back to its start");
+        let raw = &bytes[next..next + page_size];
+        let page = restore_page(raw);
+        let last = u64::from_le_bytes(page[8..16].try_into().unwrap());
+        let last_end = u64::from_le_bytes(page[32..40].try_into().unwrap());
+        let newest = last.max(last_end);
+        assert!(
+            newest >= lsn && sequence(newest) <= pass,
+            "home page at {next:#x} cannot continue LSN {lsn:#x}"
+        );
+        let take = (record_len - complete.len()).min(page_size - data_offset);
+        if complete.len() + take == record_len {
+            assert!(
+                last_end >= lsn,
+                "no completed record at or after LSN {lsn:#x} on {next:#x}"
+            );
+        }
+        raw_record.extend_from_slice(&raw[data_offset..data_offset + take]);
+        complete.extend_from_slice(&page[data_offset..data_offset + take]);
+    }
 }
