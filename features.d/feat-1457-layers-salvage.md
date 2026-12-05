@@ -1,0 +1,4 @@
+## Interfaces
+
+| Layers salvage beyond the live `$MFT` and the unnamed stream (`NtfsAdapter`): carved records, named streams and extension records as candidates | Supported: every named stream of a Windows-built volume, 84 of them spread over extension records, rebuilds from its walk to the SHA-256 Windows read; a torn extension record breaks the streams it holds; an orphaned record and a volume whose `$MFT` and `$MFTMirr` are both torn are carved | Unreleased (#1458) | #1457 | `tests/layers_salvage.rs`, `tests/layers_windows.rs` |
+| Named streams through the layers file API (`NtfsVolume::streams`, `NtfsVolume::read_stream_at`) | Supported: every named stream of a Windows-built volume reads to the SHA-256 Windows read | Unreleased (#1458) | #1457 | `tests/layers_salvage.rs`, `tests/layers_windows.rs` |
