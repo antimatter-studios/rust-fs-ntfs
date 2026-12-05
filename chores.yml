@@ -721,10 +721,12 @@ tasks:
     # mkdir --parents scenario (#647); 29 with truncate (#655);
     # 30 with positioned writes (#656); 31 with import (#1079); 34, the
     # group's count, with the object ID, timestamp and security id
-    # scenarios (#1065).
+    # scenarios (#1065); 36, the group's exact count, so a smaller earlier
+    # floor cannot pass for the full receipt (#1403 INFRA-02).
+    # tests/scripts/cli-host-harness-build.sh holds it to the group's size.
     deps: [build:cli, cli:install]
     cmds:
-      - 'bash ../rust-fs-core/scripts/tier.sh --refuse-skips cli-host -- python3 scripts/fs-windows-test-harness/run-host-steps --group cli --floor 34'
+      - 'bash ../rust-fs-core/scripts/tier.sh --refuse-skips cli-host -- python3 scripts/fs-windows-test-harness/run-host-steps --group cli --floor 36'
 
   test:ignored:
     desc: 'The #[ignore]d tests: known defects, run so a fix cannot go unnoticed'
