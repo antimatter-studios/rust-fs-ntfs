@@ -178,8 +178,8 @@ fn rust_layout() -> BTreeMap<String, usize> {
 /// Compile and run the C probe, packed to one byte when `packed`; return
 /// its lines.
 fn c_layout(tag: &str, packed: bool) -> BTreeMap<String, usize> {
-    let out_dir = std::env::temp_dir().join("fs-ntfs-c-abi-layout");
-    let _ = std::fs::create_dir_all(&out_dir);
+    let out_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tmp/c-abi-layout");
+    std::fs::create_dir_all(&out_dir).expect("create the C layout probe output directory");
     let exe = out_dir.join(format!(
         "c_layout_probe_{tag}_{}{}",
         std::process::id(),
