@@ -1,13 +1,15 @@
 //! Minimum-viable NTFS formatter. Builds a v3.1-flagged volume that
 //! mounts cleanly under this crate's existing read path.
 //!
-//! Layout written for a typical 4 KiB-cluster volume:
-//!   LCN 0           — boot sector (512 bytes; rest of cluster zeroed)
-//!   LCN 4..         — $MFT (32 clusters / 128 KiB initial)
-//!   LCN 36..        — $LogFile (16 clusters / 64 KiB; filled 0xFF)
-//!   LCN 52..        — $Bitmap (sized to volume)
-//!   LCN 53..        — $UpCase (32 clusters / 128 KiB)
-//!   LCN cluster_count/2 — $MFTMirr (single cluster)
+//! Layout, in cluster order (`plan_format` computes the positions):
+//!   LCN 0           — boot sector and the 8 KiB `$Boot` region
+//!   LCN max(4, `$Boot` clusters) — `$MFT` (128 records initially)
+//!   then            — `$LogFile` (0x3B0000 bytes, rounded up to a cluster:
+//!                     canonical restart and record pages, then 0xFF)
+//!   then            — `$Bitmap`, `$UpCase`, `$AttrDef`, `$MFT`'s bitmap,
+//!                     `$Secure:$SDS` and the root directory's index block
+//!   LCN max(cluster_count/2, past the above) — `$MFTMirr` (at least four
+//!                     records, filling whole clusters)
 //!   LCN cluster_count-1 — backup boot sector
 //!
 //! Format evidence: volume geometry and system records observed from
