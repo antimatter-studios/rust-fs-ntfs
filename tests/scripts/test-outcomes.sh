@@ -73,5 +73,15 @@ else ok; fi
 : > "$work/empty.log"
 if python3 -I "$TOOL" list "$work/empty.log" >/dev/null 2>&1; then bad "a log with no tests is refused"; else ok; fi
 
+# Compare must refuse corrupt evidence even when both manifests are identical.
+printf 'tests/ads.rs::shared_name\tok\ntests/ads.rs::shared_name\tok\n' > "$work/duplicate.tsv"
+printf 'tests/ads.rs::shared_name\tskipped\n' > "$work/invalid.tsv"
+: > "$work/empty.tsv"
+for invalid in duplicate invalid empty; do
+    out=$(python3 -I "$TOOL" compare "$work/$invalid.tsv" "$work/$invalid.tsv" 2>&1)
+    if [ "$?" -ne 0 ] && [[ "$out" == *"$work/$invalid.tsv"* ]]; then ok
+    else bad "compare refuses $invalid evidence and names the file"; fi
+done
+
 printf 'test outcomes: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
