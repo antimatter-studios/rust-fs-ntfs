@@ -178,14 +178,14 @@ fn marking_hidden_keeps_the_record_number() {
 #[test]
 fn listing_writes_nothing_and_hides_without_deleting() {
     let img = volume("views_no_write");
-    let before = std::fs::read(&img).expect("read image");
+    let before = common::image_digest(&img).expect("digest image");
     let _ = facade_root(&img);
     let _ = c_abi_root(&img);
     let fs = Filesystem::mount(&img).expect("mount");
     let _ = fs.read_dir("/hs_dir").expect("read_dir");
     let _ = fs.read_dir("/$Extend").expect("read_dir $Extend");
     assert!(
-        std::fs::read(&img).expect("reread") == before,
+        common::image_digest(&img).expect("redigest image") == before,
         "a listing changed the image"
     );
     for m in ["$MFT", "$Volume", "$Bitmap", "$UpCase", "$Extend"] {
