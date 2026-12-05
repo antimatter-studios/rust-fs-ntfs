@@ -60,11 +60,9 @@ for want, why in [
     # The writer's own output, not slate-check's result: a disagreement fails
     # slate-check after the copies are written, and they are still graded.
     # The draft guard may join the condition and change nothing for a ready PR.
-    (r"
-    if: (?:\$\{\{ !cancelled\(\) \}\}|"
+    (r"\n    if: (?:\$\{\{ !cancelled\(\) \}\}|"
      r"(?:\(github\.event_name != 'pull_request' \|\| !github\.event\.pull_request\.draft\) && )?"
-     r"\(!cancelled\(\)\)(?: && needs\.slate-check\.outputs\.writes == 'true')?)
-",
+     r"\(!cancelled\(\)\)(?: && needs\.slate-check\.outputs\.writes == 'true')?)\n",
      "is skipped when the comparison disagreed, or runs when Slate wrote no copies"),
     (r"\n    runs-on: \$\{\{ needs\.slate-writes-windows-gate\.outputs\.runner \|\| 'windows-latest' \}\}\n", "does not run on Windows"),
     (r"\n    timeout-minutes: \d+\n", "has no timeout"),
