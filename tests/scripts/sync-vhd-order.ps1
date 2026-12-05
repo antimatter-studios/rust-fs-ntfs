@@ -42,6 +42,7 @@ $script:Log = [System.Collections.Generic.List[string]]::new()
 $script:DetachFails = $false
 $script:GoneWhileStalled = $false
 $script:StaysAttached = $false
+$script:KeepBytes = $false
 
 function Get-DiskImage {
     [CmdletBinding()] param([string]$ImagePath)
@@ -94,16 +95,19 @@ function Dismount-DiskImage {
     # As the storage module reports one: a non-terminating error.
     if ('@FAILS@' -eq 'True') { Write-Error 'Dismount-DiskImage: the device is busy'; return }
     if ('@STAYS@' -eq 'True') { return }
-    $bytes = [IO.File]::ReadAllBytes($ImagePath)
-    for ($i = @OFFSET@; $i -lt @OFFSET@ + @SIZE@; $i++) { $bytes[$i] = 0xC1 }
-    [IO.File]::WriteAllBytes($ImagePath, $bytes)
+    # The block checks write their own partition and need it kept as it is.
+    if ('@KEEPBYTES@' -ne 'True') {
+        $bytes = [IO.File]::ReadAllBytes($ImagePath)
+        for ($i = @OFFSET@; $i -lt @OFFSET@ + @SIZE@; $i++) { $bytes[$i] = 0xC1 }
+        [IO.File]::WriteAllBytes($ImagePath, $bytes)
+    }
     [IO.File]::Delete('@WORK@/attached')
 }
 
 '@
     $mocks = $mocks.Replace('@WORK@', $script:Work).Replace('@FAILS@', "$script:DetachFails").
         Replace('@GONE@', "$script:GoneWhileStalled").Replace('@STAYS@', "$script:StaysAttached").
-        Replace('@OFFSET@', "$script:Offset").Replace('@SIZE@', "$script:ImgSize")
+        Replace('@KEEPBYTES@', "$script:KeepBytes").Replace('@OFFSET@', "$script:Offset").Replace('@SIZE@', "$script:ImgSize")
     $mocks + (& $realCommand $Vhd)
 }
 # A fixed VHD: the disk's bytes from offset 0, then a 512-byte footer.
@@ -118,6 +122,7 @@ function Reset-Scenario([bool]$detachFails) {
     $script:DetachFails = $detachFails
     $script:GoneWhileStalled = $false
     $script:StaysAttached = $false
+    $script:KeepBytes = $false
     [IO.File]::WriteAllText($script:AttachedFile, '')
     [IO.File]::WriteAllText($script:LogFile, '')
     [IO.File]::WriteAllText($script:StallFile, '0')
@@ -285,16 +290,19 @@ function Cleanup-Fill([bool]$keep) {
     Reset-Scenario $false
     $script:FillAtDelete = 'not deleted'
     function Remove-Item {
-        [CmdletBinding()] param([string]$LiteralPath, [switch]$Force)
-        if ($LiteralPath -eq $script:Img) { $script:FillAtDelete = Img-Fill }
-        [IO.File]::Delete($LiteralPath)
+        # The harness passes several paths at once (the detach's .out and .err).
+        [CmdletBinding()] param([string[]]$LiteralPath, [switch]$Force)
+        foreach ($p in $LiteralPath) {
+            if ($p -eq $script:Img) { $script:FillAtDelete = Img-Fill }
+            [IO.File]::Delete($p)
+        }
     }
     Dismount-VhdAndCleanup -Vhd $script:Vhd -ImagePath $script:Img -KeepImage $keep | Out-Null
     if ($keep) { Img-Fill } else { $script:FillAtDelete }
 }
 $fill = Cleanup-Fill $false
 Check ($fill -eq 'AA') "cleanup copies nothing into an .img it deletes (fill $fill)"
-Check (($script:Log -join ' | ') -eq $Detach) "cleanup of a deleted .img still detaches once (saw: $($script:Log -join ' | '))"
+Check ((Call-Log) -eq $Detach) "cleanup of a deleted .img still detaches once (saw: $(Call-Log))"
 $fill = Cleanup-Fill $true
 Check ($fill -eq 'C1') "cleanup with KeepImage copies the bytes after the detach (fill $fill)"
 
@@ -312,6 +320,7 @@ function Observe-Blocks {
     $script:ImgSize = 3MB + 4096
     try {
         Reset-Scenario $false
+        $script:KeepBytes = $true
         $script:Sparse = 0
         $part = [byte[]]::new($script:ImgSize)
         $part[0] = 0x11; $part[1MB - 1] = 0x22; $part[2MB + 7] = 0x33
@@ -320,7 +329,10 @@ function Observe-Blocks {
         [IO.File]::WriteAllBytes($script:Vhd, $bytes)
         $err = $null
         $said = try {
-            (Sync-VhdToImg -Vhd $script:Vhd -ImagePath $script:Img 6>&1 | Out-String).Trim()
+            # The detach's own timing line varies; only the copy's line is checked.
+            (Sync-VhdToImg -Vhd $script:Vhd -ImagePath $script:Img 6>&1 |
+                ForEach-Object { "$_" } | Where-Object { $_ -notlike '*detach attempt*finished after*' } |
+                Out-String).Trim()
         } catch { $err = "$_" }
         $want = [BitConverter]::ToString([Security.Cryptography.SHA256]::HashData($part)).Replace('-', '').ToLowerInvariant()
         $got = (Get-FileHash -LiteralPath $script:Img -Algorithm SHA256).Hash.ToLowerInvariant()
