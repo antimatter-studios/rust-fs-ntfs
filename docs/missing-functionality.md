@@ -31,7 +31,7 @@ two new mac-side matrix scenarios added in `f92e78b`:
 
 ## Outstanding
 
-All nine remaining gaps change **on-disk write structure** and therefore must
+The remaining gaps change **on-disk write structure** and therefore must
 be validated against Windows chkdsk via the 42-scenario matrix
 (`windows-test-skill`) before they can land. The VM/chkdsk loop **is**
 available (VM `192.168.213.146`) and was used this session to validate the
@@ -41,23 +41,24 @@ the steps below. Listed by area.
 
 ### A. No API exists — scenario can't be tested at all
 
-**A1 — Sparse-file write / punch-hole.**
-No public API to create a sparse file, write with holes, or punch a hole;
-sparse handling is read-only. Foundation is present (`data_runs.rs` models
-holes as `lcn: None`; the non-resident size fields are already manipulated).
-*Needs:* set the SPARSE data-flag (`0x8000`) + `FILE_ATTRIBUTE_SPARSE_FILE`
-(`0x200`); a `write_sparse`/`punch_hole` API emitting `lcn=None` runs without
-allocating clusters; `allocated_size` that counts only real clusters; chkdsk
-validation. Blocks Plan 3.5.
+**A1 — Sparse-file punch-hole.**
+Checked 2026-11-28: `write::write_sparse_file` / `write_sparse_file_io` write a
+sparse stream, with holes for all-zero sparse units, the SPARSE data flag and
+`FILE_ATTRIBUTE_SPARSE_FILE`. Tests:
+`sparse_hole_in_middle_roundtrips_and_saves_a_cluster` and
+`fully_sparse_file_allocates_nothing_and_reads_zeros` in
+`tests/sparse_write.rs`.
+**Remaining:** there is no API that punches a hole in an existing file, and
+`write_sparse_file` refuses a file whose `$DATA` is already non-resident.
+*Needs:* a punch-hole operation that frees clusters and re-encodes the run list,
+chkdsk-gated.
 
-**A2 — `$INDEX_ALLOCATION` growth (large directories).**
-Inserting into *existing* INDX blocks works, but the write path cannot
-**allocate a new INDX block or split** when the index is full, so a directory
-caps when its current index space fills (~24 entries in the root / ~36 in a
-fresh subdir at 4 KiB records). Entries up to the ceiling are correct, sorted,
-and findable; insertion past it errors cleanly (no corruption).
-*Needs:* new-block allocation in `$INDEX_ALLOCATION` + `$Bitmap:$I30` update +
-B-tree split, with chkdsk validation. Blocks Plan 3.4 (100/1000/10000 entries).
+**A2 — Directory index bitmap outside the MFT record.**
+Checked 2026-11-28: inserts allocate new INDX blocks, split them and add index
+levels (`tests/large_directory.rs`, `tests/index_bitmap_growth.rs`,
+`tests/indx_insert_interior.rs`).
+**Remaining:** a directory whose `$Bitmap:$I30` outgrows its MFT record, or is
+already non-resident, is refused when an insert needs a new index block (#1398).
 
 **A3 — Compressed-stream write.**
 No write path for NTFS-compressed `$DATA` (LZNT1). *Needs:* a compressor + the
@@ -99,16 +100,20 @@ those callers must promote first (`promote_resident_data_to_nonresident`).
 *Needs:* resident mutation or transparent promotion for those primitives,
 chkdsk-gated, not another implementation of the path-based behaviour.
 
-**C3 — Non-resident forms of metadata attributes (resident-only).**
-`$EA` (`ea_io.rs`), `$REPARSE_POINT` (`write.rs`), and `$Bitmap:$I30`
-(`idx_block.rs`) are only handled when resident. *Needs:* resident→non-resident
-conversion for these, chkdsk-gated. (`$Bitmap:$I30` ties into A2.) Blocks
-large-EA-set / large-reparse / large-directory-bitmap tests.
+**C3 — Non-resident forms of metadata attributes.**
+Checked 2026-11-28: a regular file's `$EA` is stored non-resident when it
+outgrows the record, up to 64 KiB (`tests/non_resident_ea.rs`).
+**Remaining:** a non-resident `$REPARSE_POINT` is not rewritten (`write.rs`), and
+a non-resident `$Bitmap:$I30` is refused as A2 describes.
+*Needs:* resident to non-resident conversion for these, chkdsk-gated.
 
-**C4 — Compressed-file read (decompression).**
-Reading LZNT1- or WOF-compressed file content is unsupported
-(`lib.rs`: "decompression not yet supported"). *Needs:* an LZNT1 (and WOF)
-decompressor. Complements A3 (the write side).
+**C4 — WOF-compressed file read.**
+Checked 2026-11-28: LZNT1-compressed `$DATA` is read, one compression unit at a
+time (`src/read.rs::read_compressed_nonresident`,
+`src/compression.rs::decompress_unit`, `tests/native_read_fixtures.rs`).
+**Remaining:** a WOF-compressed file (`compact /exe`, Compact OS) is refused
+(`tests/wof_read.rs`). *Needs:* a WOF decompressor. A3 is the write side of
+LZNT1.
 
 **C5 — Case-sensitive directory collation not wired in.**
 `compare_names_ordinal` exists but isn't used by `find_index_entry` or the
