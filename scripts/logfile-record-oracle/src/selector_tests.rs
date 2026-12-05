@@ -88,6 +88,14 @@ fn selector_controls_accept_complete_metadata_and_reject_incomplete_sets() {
     for stale in [records[0].lsn + 1, records[1].lsn + 1] {
         assert!(complete_pair(&records, MAX_LOG_BYTES, stale).is_err());
     }
+    // The physical proof reads each record from one page, so a record whose
+    // client data continues on the next page is never part of a pair.
+    for spanning in [0, 1] {
+        let mut multi_page = records.clone();
+        multi_page[spanning].flags |= 0x0001;
+        assert!(multi_page[spanning].spans_pages());
+        assert!(complete_pair(&multi_page, MAX_LOG_BYTES, 0).is_err());
+    }
     let checkpoint = decoded_seed()
         .records
         .iter()
