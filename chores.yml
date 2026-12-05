@@ -61,9 +61,12 @@ vars:
   # repo's scripts invoke — so nothing but this pin governs which
   # version runs the matrix.
   #
-  # v4.4.0 is the release whose persistent QEMU guest (scripts/local-vm.py)
-  # is the local Windows VM; the vm:* tasks below run it in place.
-  HARNESS_REF: v4.4.0
+  # `latest` is the harness's moving tag: each harness release moves it,
+  # and this repo follows it rather than pinning a release (the persistent
+  # QEMU guest, scripts/local-vm.py, arrived in v4.4.0; the vm:* tasks below
+  # run it in place). Anything that caches on this ref keys on the commit
+  # `latest` resolves to, never on the word.
+  HARNESS_REF: latest
 
   # The Linux test VM (fs-linux-test-harness): where Linux's own ntfs3
   # mounts what this crate writes, `chore test:kernel` (#486). Not a cargo
@@ -270,7 +273,8 @@ tasks:
             fi
 
             echo "siblings: moving $name to $ref"
-            git -C "$dir" fetch --quiet --tags origin
+            # --force: a moving tag such as `latest` must be allowed to move here too.
+            git -C "$dir" fetch --quiet --force --tags origin
             git -C "$dir" checkout --quiet "$ref"
           done
 
