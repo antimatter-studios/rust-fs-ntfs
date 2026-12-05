@@ -1675,6 +1675,8 @@ fn set(target: &OsString, offset: u64, sub: &ArgMatches) -> Result<Outcome, CliE
                 }
             };
             let mut dev = device::open(target, offset, true)?;
+            fs_ntfs::fsck::refuse_hibernated_io(&mut dev, "set dirty")
+                .map_err(|e| CliError::failed(e.to_string()))?;
             let changed = if want {
                 fs_ntfs::fsck::set_dirty_io(&mut dev)
             } else {

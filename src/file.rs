@@ -57,7 +57,9 @@ impl<Device: BlockRead> NtfsFileAPI for Volume<Device> {
     fn read_directory(&self, path: &str) -> Result<Vec<DirEntry>, Error> {
         self.raw.with_io(|io| {
             let record = read::resolve_path(io, path)?;
-            read::read_dir_entries(io, record)
+            // Salvage lists every name the volume still holds, not only those the
+            // tree reaches (see `read_dir_entries_for_salvage`).
+            read::read_dir_entries_for_salvage(io, record)
         })
     }
 

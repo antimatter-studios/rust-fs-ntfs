@@ -6,6 +6,9 @@
 //! goes through `mft_io::update_mft_record` which handles USA fixup
 //! and `fsync`. The mutator closures here use [`attr_io`] to locate
 //! attributes without touching upstream.
+//!
+//! The functions that take a path check the volume first. The `_io` functions
+//! do not: call [`crate::fsck::refuse_hibernated_io`] or mount first.
 
 use crate::attr_io::{self, AttrType};
 use crate::bitmap;
@@ -405,7 +408,7 @@ fn security_id_is_defined_io<T: BlockIo + ?Sized>(
             .map_err(|e| e.context("reading $Secure:$SII"))?;
     if has_blocks {
         let ia = idx_block::load_index_io(io, SECURE_RECORD, crate::mkfs::stream::SII)?;
-        for vcn in ia.allocated_block_vcns() {
+        for vcn in ia.tree_block_vcns(io)? {
             let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
             index_io::collect_view_indx_block_keys(&block, &mut keys)?;
         }
@@ -531,7 +534,7 @@ fn set_entry_readonly_io<T: BlockIo + ?Sized>(
         });
     }
     let ia = idx_block::load_for_directory_io(io, parent)?;
-    for vcn in ia.allocated_block_vcns() {
+    for vcn in ia.tree_block_vcns(io)? {
         let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
         if index_io::find_entry_in_indx_block(&block, name, Some(upcase))?.is_some() {
             return idx_block::update_indx_block_io(io, &ia, vcn, |node| {
@@ -1716,7 +1719,7 @@ fn rename_same_length_unstamped_io<T: BlockIo + ?Sized>(
         }
         if ir_flags & index_io::IH_FLAG_HAS_SUBNODES != 0 {
             let ia = idx_block::load_for_directory_io(io, parent_rec)?;
-            for vcn in ia.allocated_block_vcns() {
+            for vcn in ia.tree_block_vcns(io)? {
                 let blk = idx_block::read_indx_block_io(io, &ia, vcn)?;
                 let own_here =
                     index_io::find_entry_in_indx_block(&blk, &current_basename, Some(&upcase))?;
@@ -1792,7 +1795,7 @@ fn rename_same_length_unstamped_io<T: BlockIo + ?Sized>(
         // Linear scan of allocated INDX blocks.
         let ia = idx_block::load_for_directory_io(io, parent_rec)?;
         let mut patched = false;
-        for vcn in ia.allocated_block_vcns() {
+        for vcn in ia.tree_block_vcns(io)? {
             let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
             if let Some(entry) =
                 index_io::find_entry_in_indx_block(&block, &current_basename, Some(&upcase))?
@@ -1923,7 +1926,7 @@ fn fold_listed_directory_index_io<T: BlockIo + ?Sized>(
     if !retain(root)? {
         return Ok(false);
     }
-    for vcn in ia.allocated_block_vcns() {
+    for vcn in ia.tree_block_vcns(io)? {
         let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
         if !retain(index_io::parse_indx_node_of(
             &block,
@@ -1998,7 +2001,7 @@ fn undo_index_rename_same_length<T: BlockIo + ?Sized>(
         )));
     }
     let ia = idx_block::load_for_directory_io(io, parent_rec)?;
-    for vcn in ia.allocated_block_vcns() {
+    for vcn in ia.tree_block_vcns(io)? {
         let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
         if index_io::find_entry_in_indx_block(&block, from, Some(upcase))?.is_some() {
             return idx_block::update_indx_block_io(io, &ia, vcn, |block| {
@@ -2036,7 +2039,7 @@ fn rename_keeps_index_slot_io<T: BlockIo + ?Sized>(
     index_io::collect_index_root_entries(parent_record_bytes, &mut entries)?;
     if ir_flags & index_io::IH_FLAG_HAS_SUBNODES != 0 {
         let ia = idx_block::load_for_directory_io(io, parent_rec)?;
-        for vcn in ia.allocated_block_vcns() {
+        for vcn in ia.tree_block_vcns(io)? {
             let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
             index_io::collect_indx_block_entries(&block, &mut entries)?;
         }
@@ -2211,7 +2214,7 @@ fn index_entry_io<T: BlockIo + ?Sized>(
         None if ir_flags & index_io::IH_FLAG_HAS_SUBNODES != 0 => {
             let ia = idx_block::load_for_directory_io(io, parent_rec)?;
             let mut found = None;
-            for vcn in ia.allocated_block_vcns() {
+            for vcn in ia.tree_block_vcns(io)? {
                 let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
                 if let Some(entry) = index_io::find_entry_in_indx_block(&block, name, Some(upcase))?
                 {
@@ -2604,7 +2607,7 @@ fn create_file_unstamped_io<T: BlockIo + ?Sized>(
     }
     if parent_has_overflow {
         let ia = idx_block::load_for_directory_io(io, parent_rec)?;
-        for vcn in ia.allocated_block_vcns() {
+        for vcn in ia.tree_block_vcns(io)? {
             let blk = idx_block::read_indx_block_io(io, &ia, vcn)?;
             if index_io::find_entry_in_indx_block(&blk, basename, Some(&upcase))?.is_some() {
                 return Err(Error::exists(format!(
@@ -3020,6 +3023,12 @@ impl IndexBlockAllocator {
                 self.index
             )));
         }
+        if block != 0 && self.ia.params.cluster_size > self.ia.block_size {
+            return Err(Error::refused(
+                "growing an index whose blocks are smaller than the volume's clusters is not \
+                 supported (#704)",
+            ));
+        }
         let byte = usize::try_from(block / 8).map_err(|_| "index block does not fit usize")?;
         let vcn = block * self.clusters;
         if reused.is_none() {
@@ -3031,12 +3040,38 @@ impl IndexBlockAllocator {
                     .taken
                     .last()
                     .map_or(self.ia.params.mft_lcn, |&(lcn, n)| lcn + n);
-                let lcn = crate::bitmap::find_free_run_io(io, &self.volume_bitmap, need, hint)?
-                    .ok_or_else(|| {
-                        Error::no_space(format!(
-                            "index capacity: no {need}-cluster run for a new INDX block"
-                        ))
-                    })?;
+                // A dry run takes nothing from the volume's bitmap, so what it found for
+                // the blocks before this one is still free to the search: skip it, or the
+                // one free run is counted for every block and a split that cannot be
+                // made passes its preflight.
+                let no_run = || {
+                    Error::no_space(format!(
+                        "index capacity: no {need}-cluster run for a new INDX block"
+                    ))
+                };
+                let mut search_from = hint;
+                let mut lcn = None;
+                for _ in 0..=self.taken.len() {
+                    let found = crate::bitmap::find_free_run_io(
+                        io,
+                        &self.volume_bitmap,
+                        need,
+                        search_from,
+                    )?
+                    .ok_or_else(no_run)?;
+                    match self
+                        .taken
+                        .iter()
+                        .find(|&&(at, n)| found < at + n && at < found + need)
+                    {
+                        None => {
+                            lcn = Some(found);
+                            break;
+                        }
+                        Some(&(at, n)) => search_from = at + n,
+                    }
+                }
+                let lcn = lcn.ok_or_else(no_run)?;
                 if !self.dry_run {
                     crate::bitmap::allocate_io(io, &self.volume_bitmap, lcn, need)?;
                 }
@@ -3065,6 +3100,16 @@ impl IndexBlockAllocator {
         self.ia.bitmap[byte] |= 1u8 << (block % 8);
         self.changed = true;
         Ok(vcn)
+    }
+
+    /// Mark the block at `vcn` free again: nothing routes to it any more. It
+    /// is reused by a later insert; the bytes in it are never read.
+    fn retire(&mut self, vcn: u64) {
+        let block = vcn / self.clusters;
+        if let Some(byte) = self.ia.bitmap.get_mut((block / 8) as usize) {
+            *byte &= !(1u8 << (block % 8));
+        }
+        self.changed = true;
     }
 
     /// Write the grown `$INDEX_ALLOCATION` and `$Bitmap` of the index
@@ -3140,8 +3185,14 @@ struct IndexSplitPlan {
     /// The directory's record with its new root and grown allocation.
     record: Vec<u8>,
     created: CreatedBlocks,
+    /// The one block, if any, that only gained the separator of a split below
+    /// it: the parent that publishes the new halves.
     rewritten: RewrittenBlocks,
     extensions: IndexExtensions,
+    /// `record` and `extensions` once the blocks the split replaced are free:
+    /// written after the routing has landed, never before.
+    final_record: Vec<u8>,
+    final_extensions: Vec<Vec<u8>>,
     allocator: IndexBlockAllocator,
 }
 
@@ -3195,7 +3246,7 @@ fn plan_index_split_io<T: BlockIo + ?Sized>(
     }
     let mut allocator = IndexBlockAllocator::new(io, &attributes, ia, index, dry_run)?;
 
-    let planned = (|| -> Result<(Vec<u8>, CreatedBlocks, RewrittenBlocks), Error> {
+    let planned = (|| -> Result<(Vec<u8>, CreatedBlocks, RewrittenBlocks, Vec<u64>), Error> {
         let mut created = Vec::new();
         let mut rewritten = Vec::new();
 
@@ -3204,6 +3255,9 @@ fn plan_index_split_io<T: BlockIo + ?Sized>(
         order.insert_sorted(&mut node, entry_bytes)?;
         // The separator the root still has to take, if every level split.
         let mut carry = None;
+        // The blocks whose halves were copied to new blocks: free once the
+        // routing to the copies has landed.
+        let mut retired = Vec::new();
         loop {
             if index_io::indx_node_fits(&block, &node)? {
                 let bytes = index_io::write_indx_node(&block, &node, vcn)?;
@@ -3212,17 +3266,21 @@ fn plan_index_split_io<T: BlockIo + ?Sized>(
             }
             let (left, separator, right) = node.split()?;
             let right_vcn = allocator.new_block(io)?;
-            let left_bytes = index_io::write_indx_node(&block, &left, vcn)?;
+            let left_vcn = allocator.new_block(io)?;
+            created.push((
+                left_vcn,
+                index_io::write_indx_node(&block, &left, left_vcn)?,
+            ));
             created.push((
                 right_vcn,
                 index_io::write_indx_node(&block, &right, right_vcn)?,
             ));
-            rewritten.push((vcn, left_bytes, block));
-            let split = (separator.key, vcn, right_vcn);
+            retired.push(vcn);
+            let split = (separator.key, vcn, right_vcn, left_vcn);
             match path.pop() {
                 Some((parent_vcn, parent_block)) => {
                     node = index_io::parse_indx_node_of(&parent_block, keys)?;
-                    node.route_split(split.0, split.1, split.2)?;
+                    node.route_split_copying(split.0, split.1, split.3, split.2)?;
                     vcn = parent_vcn;
                     block = parent_block;
                 }
@@ -3234,14 +3292,14 @@ fn plan_index_split_io<T: BlockIo + ?Sized>(
         }
 
         let mut root = index_io::parse_index_root_node_of(&record, index, keys)?;
-        if let Some((separator, left, right)) = carry {
-            root.route_split(separator, left, right)?;
+        if let Some((separator, old, right, left)) = carry {
+            root.route_split_copying(separator, old, left, right)?;
         }
         let mut out = record.clone();
         let fitted = index_io::write_index_root_node_of(&mut out, index, &root)
             .and_then(|()| allocator.finish_record(&mut out));
         match fitted {
-            Ok(()) => return Ok((out, created, rewritten)),
+            Ok(()) => return Ok((out, created, rewritten, retired)),
             Err(e) if e.contains("exceeds record capacity") => {}
             Err(e) => return Err(e),
         }
@@ -3280,22 +3338,40 @@ fn plan_index_split_io<T: BlockIo + ?Sized>(
         let mut out = record.clone();
         index_io::write_index_root_node_of(&mut out, index, &root)?;
         allocator.finish_record(&mut out)?;
-        Ok((out, created, rewritten))
+        Ok((out, created, rewritten, retired))
     })();
 
     match planned {
-        Ok((record, created, rewritten)) => {
+        Ok((record, created, rewritten, retired)) => {
             for (_, bytes, _) in &mut extensions {
                 if let Err(e) = allocator.finish_record(bytes) {
                     allocator.release(io)?;
                     return Err(e);
                 }
             }
+            // The same records with the replaced blocks free.
+            let mut final_record = record.clone();
+            let mut final_extensions: Vec<Vec<u8>> =
+                extensions.iter().map(|(_, b, _)| b.clone()).collect();
+            for vcn in retired {
+                allocator.retire(vcn);
+            }
+            let finished = allocator.finish_record(&mut final_record).and_then(|()| {
+                final_extensions
+                    .iter_mut()
+                    .try_for_each(|b| allocator.finish_record(b))
+            });
+            if let Err(e) = finished {
+                allocator.release(io)?;
+                return Err(e);
+            }
             Ok(IndexSplitPlan {
                 record,
                 created,
                 rewritten,
                 extensions,
+                final_record,
+                final_extensions,
                 allocator,
             })
         }
@@ -3306,10 +3382,23 @@ fn plan_index_split_io<T: BlockIo + ?Sized>(
     }
 }
 
-/// Write a planned split: the new blocks first, since nothing routes to
-/// them until the record does, then the rewritten blocks, then the record.
-/// A failure puts the rewritten blocks back and, once they are back, frees
-/// the clusters the split took.
+/// Write a planned split in an order in which a power cut between writes (each write
+/// whole, each flush honoured) leaves every name listed once. Both halves of a split
+/// block go to NEW blocks, so the old block is never half-rewritten: the new blocks
+/// first, then the records that allocate them, then the one block (or the root)
+/// that routes to them, and last the records that free the blocks the split
+/// replaced. Each step is flushed before the next. Until the routing lands the old
+/// tree is whole; once it has, the new one is. A cut before the last step leaks the
+/// replaced blocks as allocated until fsck, and loses and duplicates nothing.
+///
+/// What this does NOT cover: a write torn inside a block (a parent or leaf half
+/// written, which the update-sequence check refuses to read, so a parent block
+/// torn by the cut can still hide the names below it), and a device that
+/// reorders writes across a flush it said was complete.
+///
+/// A failure puts the grown block and the records back and, once they are
+/// back, frees the clusters the split took. The replaced blocks were never
+/// changed.
 fn commit_index_split_io<T: BlockIo + ?Sized>(
     io: &mut T,
     parent_rec: u64,
@@ -3320,6 +3409,8 @@ fn commit_index_split_io<T: BlockIo + ?Sized>(
         created,
         rewritten,
         extensions,
+        final_record,
+        final_extensions,
         allocator,
     } = plan;
     let ia = &allocator.ia;
@@ -3332,16 +3423,60 @@ fn commit_index_split_io<T: BlockIo + ?Sized>(
         return Err(e.context("write new INDX block"));
     }
 
-    let committed = rewritten
-        .iter()
-        .try_for_each(|(vcn, block, _)| idx_block::write_indx_block_io(io, ia, *vcn, block))
-        .and_then(|()| Ok(io.sync()?))
-        .and_then(|()| {
-            extensions.iter().try_for_each(|(number, bytes, _)| {
+    let old_record = match crate::mft_io::read_mft_record_io(io, parent_rec) {
+        Ok((_, bytes)) => bytes,
+        Err(e) => {
+            allocator.release(io)?;
+            return Err(e);
+        }
+    };
+    // The order, each step flushed (a record write syncs itself) before the next:
+    //   1. what allocates the new blocks: the extension records that hold the index
+    //      attributes, with the replaced blocks still in use, then the directory's
+    //      own record, which routes to the new blocks;
+    //   2. the one block, if any, that routes to them (a parent that only gained
+    //      the separator);
+    //   3. what frees the replaced blocks: the extension records again, then the
+    //      directory's record if it differs.
+    // A freed block is never one the tree still reaches: the extension record that
+    // clears its bit is written only after the record or block that stopped routing
+    // to it. When the directory's own record holds the index attributes and is
+    // the router, steps 1 and 3 are one atomic write.
+    let one_write = rewritten.is_empty() && extensions.is_empty();
+    let published_extensions: Vec<Vec<u8>> = extensions.iter().map(|(_, b, _)| b.clone()).collect();
+    let committed = if one_write {
+        crate::mft_io::restore_mft_record_io(io, parent_rec, &final_record)
+    } else {
+        extensions
+            .iter()
+            .zip(&published_extensions)
+            .try_for_each(|((number, _, _), bytes)| {
                 crate::mft_io::restore_mft_record_io(io, *number, bytes)
             })
-        })
-        .and_then(|()| crate::mft_io::restore_mft_record_io(io, parent_rec, &record));
+            .and_then(|()| crate::mft_io::restore_mft_record_io(io, parent_rec, &record))
+            .and_then(|()| Ok(io.sync()?))
+            .and_then(|()| {
+                rewritten.iter().try_for_each(|(vcn, block, _)| {
+                    idx_block::write_indx_block_io(io, ia, *vcn, block)
+                })
+            })
+            .and_then(|()| Ok(io.sync()?))
+            .and_then(|()| {
+                extensions
+                    .iter()
+                    .zip(&final_extensions)
+                    .try_for_each(|((number, _, _), bytes)| {
+                        crate::mft_io::restore_mft_record_io(io, *number, bytes)
+                    })
+            })
+            .and_then(|()| {
+                if final_record == record {
+                    Ok(())
+                } else {
+                    crate::mft_io::restore_mft_record_io(io, parent_rec, &final_record)
+                }
+            })
+    };
     let Err(e) = committed else {
         return Ok(());
     };
@@ -3353,6 +3488,7 @@ fn commit_index_split_io<T: BlockIo + ?Sized>(
                 crate::mft_io::restore_mft_record_io(io, *number, old)
             })
         })
+        .and_then(|()| crate::mft_io::restore_mft_record_io(io, parent_rec, &old_record))
         .and_then(|()| Ok(io.sync()?));
     if rollback.is_ok() {
         allocator.release(io)?;
@@ -3592,7 +3728,7 @@ fn mkdir_unstamped_io<T: BlockIo + ?Sized>(
     }
     if parent_has_overflow {
         let ia = idx_block::load_for_directory_io(io, parent_rec)?;
-        for vcn in ia.allocated_block_vcns() {
+        for vcn in ia.tree_block_vcns(io)? {
             let blk = idx_block::read_indx_block_io(io, &ia, vcn)?;
             if index_io::find_entry_in_indx_block(&blk, basename, Some(&upcase))?.is_some() {
                 return Err(Error::exists(format!(
@@ -4845,7 +4981,7 @@ where
         return Ok(());
     }
     let ia = idx_block::load_for_directory_io(io, parent)?;
-    for vcn in ia.allocated_block_vcns() {
+    for vcn in ia.tree_block_vcns(io)? {
         let mut block = idx_block::read_indx_block_io(io, &ia, vcn)?;
         if let Some(entry) = index_io::find_entry_in_indx_block(&block, name, Some(upcase))? {
             if entry.file_record_number != rec || !patch(&mut block, &entry)? {
@@ -5513,7 +5649,7 @@ fn refresh_entry_sizes_io<T: BlockIo + ?Sized>(
         return Ok(());
     }
     let ia = idx_block::load_for_directory_io(io, parent_rec)?;
-    for vcn in ia.allocated_block_vcns() {
+    for vcn in ia.tree_block_vcns(io)? {
         let mut block = idx_block::read_indx_block_io(io, &ia, vcn)?;
         if let Some(entry) = index_io::find_entry_in_indx_block(&block, name, Some(upcase))? {
             if entry.file_record_number != rec
@@ -6224,7 +6360,7 @@ fn link_unstamped_io<T: BlockIo + ?Sized>(
     }
     if parent_has_overflow {
         let ia = idx_block::load_for_directory_io(io, new_parent_rec)?;
-        for vcn in ia.allocated_block_vcns() {
+        for vcn in ia.tree_block_vcns(io)? {
             let blk = idx_block::read_indx_block_io(io, &ia, vcn)?;
             if index_io::find_entry_in_indx_block(&blk, new_basename, Some(&upcase))?.is_some() {
                 return Err(Error::exists(format!(
@@ -8193,7 +8329,7 @@ fn remove_parent_index_entry_io<T: BlockIo + ?Sized>(
     } else if ir_flags & index_io::IH_FLAG_HAS_SUBNODES != 0 {
         let ia = idx_block::load_for_directory_io(io, parent_rec)?;
         let mut removed = false;
-        for vcn in ia.allocated_block_vcns() {
+        for vcn in ia.tree_block_vcns(io)? {
             let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
             if let Some(entry) =
                 index_io::find_entry_in_indx_block(&block, basename, Some(&upcase))?
@@ -8671,7 +8807,7 @@ fn clear_index_block_bits_of(
             as usize;
     let length = bitmap.resident_value_length.unwrap_or(0) as usize;
     for &vcn in vcns {
-        let block = vcn * ia.params.cluster_size / ia.block_size;
+        let block = vcn * ia.vcn_unit() / ia.block_size;
         let byte = (block / 8) as usize;
         if byte >= length {
             return Err(Error::io(format!(
@@ -8714,6 +8850,9 @@ fn remove_dir_record_io<T: BlockIo + ?Sized>(
     let mut index_runs: Vec<(u64, u64)> = Vec::new();
     if ir_flags & index_io::IH_FLAG_HAS_SUBNODES != 0 {
         let ia = idx_block::load_for_directory_io(io, dir_rec)?;
+        // EVERY allocated block, not the ones the tree reaches: a block a cut left
+        // allocated and unreachable may still hold names, and a directory is not
+        // removed over them (fsck gives such a block back).
         for vcn in ia.allocated_block_vcns() {
             let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
             let mut entries = Vec::new();
@@ -9313,7 +9452,7 @@ fn find_existing_entry_record_io<T: BlockIo + ?Sized>(
         .ok_or_else(|| missing_index_root(&parent_record_bytes, "add a name to a directory"))?;
     if ir_flags & index_io::IH_FLAG_HAS_SUBNODES != 0 {
         let ia = idx_block::load_for_directory_io(io, parent_rec)?;
-        for vcn in ia.allocated_block_vcns() {
+        for vcn in ia.tree_block_vcns(io)? {
             let blk = idx_block::read_indx_block_io(io, &ia, vcn)?;
             if let Some(e) = index_io::find_entry_in_indx_block(&blk, name, Some(&upcase))? {
                 return Ok(Some(e.file_record_number));
