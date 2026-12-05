@@ -986,6 +986,15 @@ jobs:
           core_ref="$(sed -n 's/^  FS_CORE_REF: *//p' chores.yml | tr -d '\r')"
           git clone --quiet --depth 1 --branch "$core_ref" \
             https://github.com/antimatter-studios/rust-fs-core.git ../rust-fs-core
+      # include/fs_ntfs.h as MSVC lays it out on Windows x86_64 equals the
+      # Rust #[repr(C)] types (#1464): src/c_abi_layout.rs builds the probe
+      # with cl.exe through vcvars64.bat. The filter must run both tests.
+      - name: C header layout matches MSVC on Windows x86_64
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --profile test-opt --locked --lib c_abi_layout 2>&1 | tee c-abi-layout.log
+          grep -q 'test result: ok. 2 passed' c-abi-layout.log
       - name: Compare Windows descriptors and verify retained evidence
         shell: bash
         timeout-minutes: 10
@@ -2005,10 +2014,11 @@ jobs:
           # plus four #1015 rescue CLI contracts, two #1040 self-entry contracts and two #1043 type-order contracts,
           # plus one #1047 name-order measurement contract and one #935
           # corrupt-journal resume contract, plus two #952 layered-device
-          # journal contracts.
-          echo "tests executed: $n (floor 1412)"
-          if [ "$n" -lt 1412 ]; then
-              echo "::error::only $n tests executed, floor is 1412 -- baseline: 1427 ran on 2026-09-17 in run 34985102618, plus eight model contracts in #680, eight generator contracts in #681, four image-harness contracts in #682, one recursive-walk fault contract in #644, three named-stream contracts in #731, three EA contracts in #732 two CLI EA JSON contracts in #658 one fsck --apply CLI contract in #910 one fsck --apply --in-place CLI contract in #922 four journal device-relationship contracts in #948 one fsck --dry-run --plan CLI contract in #906 and one directory-stream contract in #815 and two directory-index contracts in #816 and two rescue-resume comparison contracts in #983 and one foreign-capture resume contract in #984 and one listed-index fold-back contract in #817 and three attribute-list contracts in #821 and three unlisted-extension contracts in #822 and three rescue-export contracts in #993 and one capture-export contract in #994 and two incomplete-export contracts in #1000 and three dirty-flag contracts in #1001 and four rescue CLI contracts in #1015 and one rescue exit-status contract in #1020 and two self-entry contracts in #1040 and two type-order contracts in #1043 and one name-order measurement contract in #1047 one corrupt-journal resume contract in #935 and two layered-device journal contracts in #952. The suite passed, so this is not a failing test and not a missing fixture (a missing fixture makes the suite FAIL, loudly). Something stopped tests from being selected: a renamed or unbuilt test binary, or a changed filter. Read tmp/logs/suite.log, uploaded as test-logs-integration."
+          # journal contracts, plus two C ABI layout, one callback error,
+          # and six callback behavior contracts in #1544.
+          echo "tests executed: $n (floor 1421)"
+          if [ "$n" -lt 1421 ]; then
+              echo "::error::only $n tests executed, floor is 1421 -- baseline: 1427 ran on 2026-09-17 in run 34985102618, plus eight model contracts in #680, eight generator contracts in #681, four image-harness contracts in #682, one recursive-walk fault contract in #644, three named-stream contracts in #731, three EA contracts in #732 two CLI EA JSON contracts in #658 one fsck --apply CLI contract in #910 one fsck --apply --in-place CLI contract in #922 four journal device-relationship contracts in #948 one fsck --dry-run --plan CLI contract in #906 and one directory-stream contract in #815 and two directory-index contracts in #816 and two rescue-resume comparison contracts in #983 and one foreign-capture resume contract in #984 and one listed-index fold-back contract in #817 and three attribute-list contracts in #821 and three unlisted-extension contracts in #822 and three rescue-export contracts in #993 and one capture-export contract in #994 and two incomplete-export contracts in #1000 and three dirty-flag contracts in #1001 and four rescue CLI contracts in #1015 and one rescue exit-status contract in #1020 and two self-entry contracts in #1040 and two type-order contracts in #1043 and one name-order measurement contract in #1047 one corrupt-journal resume contract in #935 and two layered-device journal contracts in #952 and nine C ABI contracts in #1544. The suite passed, so this is not a failing test and not a missing fixture (a missing fixture makes the suite FAIL, loudly). Something stopped tests from being selected: a renamed or unbuilt test binary, or a changed filter. Read tmp/logs/suite.log, uploaded as test-logs-integration."
               exit 1
           fi
       # Every test the suite ran, by name, with its outcome, in the
