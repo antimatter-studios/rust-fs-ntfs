@@ -24,7 +24,8 @@ a test that has two outcomes, or a log with no tests at all. A list that
 quietly missed a line would hide exactly the change it exists to show.
 
 `compare` exits 0 only when both lists hold the same names with the same
-outcomes, and prints each difference otherwise.
+outcomes, and prints each difference otherwise. Both lists must contain at
+least one test, unique names, and recognized outcomes.
 """
 import re
 import sys
@@ -81,9 +82,15 @@ def read_list(path):
     with open(path, encoding="utf-8") as f:
         for n, line in enumerate(f, 1):
             name, sep, outcome = line.rstrip("\n").rpartition("\t")
-            if not sep or not name:
+            if not sep or not name or "\t" in name:
                 raise SystemExit(f"test-outcomes: {path}:{n}: not `name<TAB>outcome`")
+            if outcome not in ("ok", "FAILED", "ignored"):
+                raise SystemExit(f"test-outcomes: {path}:{n}: invalid outcome {outcome!r}")
+            if name in rows:
+                raise SystemExit(f"test-outcomes: {path}:{n}: duplicate test {name}")
             rows[name] = outcome
+    if not rows:
+        raise SystemExit(f"test-outcomes: {path}: no test outcomes found")
     return rows
 
 
