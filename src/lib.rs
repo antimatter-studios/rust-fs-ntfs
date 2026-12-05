@@ -107,6 +107,8 @@ pub use volume::{NtfsVolumeAPI, RawVolume, Volume};
 pub use {file::FileAPI, primitives::PrimitiveAPI, volume::VolumeAPI};
 
 #[cfg(test)]
+mod test_extend_decoy;
+#[cfg(test)]
 mod test_image;
 #[cfg(test)]
 mod test_scratch;
@@ -3950,7 +3952,7 @@ fn repair_in_place(
     use repair_journal::{
         apply_in_place_observed, check_journal_location, resume_in_place_observed, InPlaceError,
     };
-    use repair_plan::{check_plan_source, load_plan};
+    use repair_plan::{check_plan_source, load_plan, PlanSourceError};
     use sha2::{Digest, Sha256};
     use std::path::Path;
     let (device, plan, journal) = (Path::new(paths.0), Path::new(paths.1), Path::new(paths.2));
@@ -3979,6 +3981,20 @@ fn repair_in_place(
             return -1;
         }
     };
+    // The journal is held exclusively, as the device is, so that a second
+    // holder of either is refused before anything is written. A resume
+    // takes the journal's hold first, so the refusal names the journal.
+    let hold_journal = || {
+        block_io::PathIo::open_exclusive(journal).map_err(|e| {
+            err_int(Error::io(format!(
+                "{func}: journal '{journal_name}' refused, nothing written: {e}"
+            )))
+        })
+    };
+    let held = match resume.then(hold_journal).transpose() {
+        Ok(held) => held,
+        Err(code) => return code,
+    };
     let mut io = match block_io::PathIo::open_exclusive(device) {
         Ok(io) => io,
         Err(e) => {
@@ -4004,9 +4020,9 @@ fn repair_in_place(
             )));
         }
     }
-    let mut journal_io = match block_io::PathIo::open_rw(journal) {
+    let mut journal_io = match held.map_or_else(hold_journal, Ok) {
         Ok(j) => j,
-        Err(e) => return err_int(Error::io(format!("{func}: {e}"))),
+        Err(code) => return code,
     };
     let sha: [u8; 32] = Sha256::digest(&bytes).into();
     let done = if resume {
@@ -4022,6 +4038,14 @@ fn repair_in_place(
         Err(InPlaceError::Cancelled { applied }) => {
             report(applied);
             FS_NTFS_REPAIR_CANCELLED
+        }
+        Err(InPlaceError::Device(
+            e @ (PlanSourceError::DeviceSize { .. } | PlanSourceError::DeviceSerial { .. }),
+        )) => {
+            set_einval(&format!(
+                "{func}: {name}: refused for plan '{plan_name}', nothing written: {e}"
+            ));
+            -1
         }
         Err(e) => err_int(Error::io(format!(
             "{func}: {name}: in-place repair stopped: {e}; the journal '{journal_name}' holds \

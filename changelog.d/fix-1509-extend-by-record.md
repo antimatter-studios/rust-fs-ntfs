@@ -1,0 +1,3 @@
+### Fixed
+
+- **A regular file named like `$Extend` in another case no longer stands in for the system directory.** A volume written by a case-sensitive driver can hold a root file such as `$EXTEND` beside `$Extend`. `fsck.ntfs -n` reported such a healthy volume's quota unreadable and exited 4, and reading the change journal or quota table, setting or removing a reparse point or object ID, and creating a file in a directory charged to a quota owner each failed with "is not a directory". `$Extend` is now found as MFT record 11, so all of these work, and the regular file can still be reached by its own spelling.
