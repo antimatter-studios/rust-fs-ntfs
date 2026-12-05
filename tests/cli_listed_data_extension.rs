@@ -159,16 +159,30 @@ fn truncate_resizes_a_listed_stream_whose_data_is_in_an_extension_record() {
 #[test]
 fn write_replaces_a_listed_stream_whose_data_is_in_an_extension_record() {
     let (img, _) = listed_file("write", 64 * 1024);
+    let mut io = PathIo::open_ro(Path::new(&img)).expect("open_ro");
+    let record = read::resolve_path(&mut io, "/f").expect("resolve /f");
+    drop(io);
     let shorter: Vec<u8> = (0..40_000u32).map(|i| (i * 13 % 251) as u8).collect();
     ok(
         &cli(&["fs", &img, "write", "/f"], &shorter),
         "fs.ntfs write /f (shorter)",
     );
     graded(&img, &shorter);
+    let mut io = PathIo::open_ro(Path::new(&img)).expect("reopen after shorter write");
+    assert_eq!(
+        read::resolve_path(&mut io, "/f").expect("resolve /f"),
+        record
+    );
+    drop(io);
     let longer: Vec<u8> = (0..90_000u32).map(|i| (i * 17 % 251) as u8).collect();
     ok(
         &cli(&["fs", &img, "write", "/f"], &longer),
         "fs.ntfs write /f (longer)",
     );
     graded(&img, &longer);
+    let mut io = PathIo::open_ro(Path::new(&img)).expect("reopen after longer write");
+    assert_eq!(
+        read::resolve_path(&mut io, "/f").expect("resolve /f"),
+        record
+    );
 }

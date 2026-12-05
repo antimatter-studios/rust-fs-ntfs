@@ -16,6 +16,7 @@ use std::io::Write;
 use clap::{value_parser, Arg, ArgAction, ArgMatches, Command as Cmd};
 
 use super::device::{self, Device};
+use fs_core::cli::listing::{bound_reached, recursive_args, ListBounds};
 use fs_core::cli::transfer::{self, ExportRequest, FileSource};
 use fs_core::cli::{CliError, Format, Json, Outcome, Tool};
 use fs_ntfs::attr_io::{self, AttrType};
@@ -142,21 +143,7 @@ fn command() -> Cmd {
         .subcommand(
             Cmd::new("ls")
                 .about("List a directory: name, type, size, mode, mtime (and a link's target)")
-                .arg(
-                    Arg::new("recursive").long("recursive").short('R')
-                        .action(ArgAction::SetTrue)
-                        .help("Walk depth first, names sorted as bytes; never follow a reparse point"),
-                )
-                .arg(
-                    Arg::new("max-depth").long("max-depth").value_name("N")
-                        .value_parser(value_parser!(u64)).requires("recursive")
-                        .help("How deep --recursive may go (default: 64); a directory's entries are depth 1"),
-                )
-                .arg(
-                    Arg::new("limit").long("limit").value_name("N")
-                        .value_parser(value_parser!(u64)).requires("recursive")
-                        .help("How many entries --recursive may list (default: 100000)"),
-                )
+                .args(listing_args())
                 .arg(
                     Arg::new("path")
                         .value_name("PATH")
@@ -258,26 +245,41 @@ fn command() -> Cmd {
         )
         .subcommand(
             Cmd::new("export")
-                .about("Export a regular file in bounded chunks, publishing it only when complete")
-                .args(transfer::export_args())
+                .about("Export a regular file or, with --recursive, a directory tree, in bounded chunks, publishing each file only when complete")
+                .args(transfer::export_args_with_tree())
+                .arg(preserve_arg(
+                    "Not yet kept by export: each value given is refused with exit 3, \
+                     and nothing is published",
+                ))
                 .after_help(
                     "Examples:\n  fs.ntfs disk.img export /notes.txt notes.txt\n  \
-                     fs.ntfs disk.img export /notes.txt notes.txt --replace\n  \
-                     fs.ntfs disk.img export /notes.txt - > notes.txt\n\n\
+                     fs.ntfs disk.img export /notes.txt notes.txt --replace --verify\n  \
+                     fs.ntfs disk.img export /notes.txt - > notes.txt\n  \
+                     fs.ntfs disk.img export --recursive /Users/me ./me\n\n\
                      Copies the unnamed data stream in fixed-size chunks. A local file is \
                      published only when complete; an existing name needs --replace. \
                      Directories and reparse points are refused. A compressed stream is \
                      decompressed one compression unit at a time; encrypted streams are \
-                     refused. Only single files are supported.",
+                     refused. --recursive copies a directory tree, each file published \
+                     only when complete and each item reported; reparse points in it are \
+                     reported unsupported and never followed, and an encrypted file is \
+                     refused by name while its siblings continue. --verify reads each \
+                     staged file back before publishing it. --preserve is refused: export \
+                     keeps no metadata yet.",
                 ),
         )
         .subcommand(
             Cmd::new("import")
-                .about("Import one regular file or stdin through bounded staged writes")
+                .about("Import a regular file, stdin or, with --recursive, a local tree, through bounded staged writes")
                 .arg(Arg::new("source").value_name("SRC").required(true).value_parser(value_parser!(OsString)))
                 .arg(Arg::new("path").value_name("PATH").required(true).value_parser(value_parser!(OsString)))
                 .arg(Arg::new("replace").long("replace").action(ArgAction::SetTrue))
                 .arg(Arg::new("verify").long("verify").action(ArgAction::SetTrue))
+                .args(import_tree_args())
+                .arg(preserve_arg(
+                    "Keep the source's times (modification and access); links, sparse \
+                     and xattrs are refused with exit 3 before the image is written",
+                ))
                 .after_help(
                     "Examples:\n  fs.ntfs disk.img import --verify backup.tar /backup.tar\n  \
                      cat backup.tar | fs.ntfs disk.img import - /backup.tar\n\n\
@@ -287,7 +289,14 @@ fn command() -> Cmd {
                      staged SHA-256 before publication. An existing PATH is refused; \
                      --replace exits 3, since this driver's rename cannot replace a name in \
                      one step. A kill may leave the .partial file, visible through ls. Only \
-                     single files are supported.",
+                     single files are supported. --preserve=times sets the staged file's \
+                     times before it is renamed, so PATH appears with them; SRC - has no \
+                     times to keep. SRC may not be the image itself. --recursive imports \
+                     a local tree: directories merge, each file is staged and renamed \
+                     like a single import, and each item is reported, so a refused or \
+                     failed item leaves its siblings and no partial file. Names Windows \
+                     cannot hold, or that match an existing name in another spelling, \
+                     are refused.",
                 ),
         )
         .subcommand(
@@ -331,6 +340,12 @@ fn command() -> Cmd {
             Cmd::new("write")
                 .about("Create or replace a file, or patch an existing file with --at")
                 .arg(
+                    Arg::new("atomic")
+                        .long("atomic")
+                        .action(ArgAction::SetTrue)
+                        .help("Require atomic replacement (refused on NTFS)"),
+                )
+                .arg(
                     Arg::new("at")
                         .long("at")
                         .value_name("BYTES")
@@ -348,8 +363,14 @@ fn command() -> Cmd {
                      tar cf - ./dir | fs.ntfs disk.img write /backup.tar\n  \
                      fs.ext4 src.img read /f | fs.ntfs dst.img write /f\n  \
                      fs.ntfs disk.img write --at 4095 /notes.txt < patch.bin\n\n\
-                     Plain write creates or replaces; the parent must exist. With --at, \
-                     PATH must already be a regular file. Its prefix and suffix are kept; \
+                     Plain write creates a file or overwrites it in place. The parent must exist. \
+                     --atomic exits 3 before reading stdin or opening TARGET. This driver \
+                     does not log its own changes in $LogFile, so it cannot replace a file \
+                     in one step.\n\n\
+                     `write --at` changes the file in place. A crash or power loss part-way \
+                     through can leave that range half written: part old bytes, part new. \
+                     `--atomic` does not apply to it.\n\n\
+                     With --at, PATH must already be a regular file. Its prefix and suffix are kept; \
                      a write past EOF grows the file and fills any gap with zeros. Empty \
                      input changes nothing, even past EOF. Directories, missing files and \
                      read-only files fail; symbolic links and other reparse points are \
@@ -633,8 +654,28 @@ fn run(matches: &ArgMatches) -> Result<Outcome, CliError> {
         }
         "export" => {
             let request = ExportRequest::from_matches(sub)?;
+            if let Some(what) = preserved(sub).first() {
+                return Err(CliError::not_implemented(format!(
+                    "export --preserve={what}: export keeps no metadata yet"
+                )));
+            }
+            let tree = transfer::TreeOptions::from_matches(sub)?;
+            let image = std::path::Path::new(target);
             let (mut dev, _) = device::mount(target, offset, false)?;
-            export(&mut dev, &request)
+            if tree.recursive {
+                transfer::export_tree(
+                    &request,
+                    &mut super::tree::TreeExport::new(&mut dev, image),
+                    tree,
+                )
+            } else {
+                export(
+                    &mut dev,
+                    image,
+                    &request,
+                    transfer::ExportOptions::from_matches(sub)?,
+                )
+            }
         }
         "import" => super::import::run(
             target,
@@ -642,8 +683,14 @@ fn run(matches: &ArgMatches) -> Result<Outcome, CliError> {
             path_arg(sub)?,
             sub.get_one::<OsString>("source")
                 .expect("clap requires source"),
-            sub.get_flag("replace"),
-            sub.get_flag("verify"),
+            super::import::Options {
+                replace: sub.get_flag("replace"),
+                verify: sub.get_flag("verify"),
+                preserve: preserved(sub),
+                recursive: sub
+                    .get_flag("recursive")
+                    .then(|| *sub.get_one::<usize>("max-depth").expect("clap default")),
+            },
         ),
         "read" => {
             let (mut dev, _) = device::mount(target, offset, false)?;
@@ -683,6 +730,10 @@ fn run(matches: &ArgMatches) -> Result<Outcome, CliError> {
         }
         "rescue" => super::rescue::run(target, offset, sub),
         "set" => set(target, offset, sub),
+        "write" if sub.get_flag("atomic") => Err(CliError::refused(
+            "--atomic: NTFS cannot replace a file in one step with this driver \
+             (it does not log its own changes in $LogFile); nothing was written",
+        )),
         "write" => match sub.get_one::<u64>("at") {
             Some(at) => write_at(target, offset, path_arg(sub)?, *at),
             None => write(target, offset, path_arg(sub)?),
@@ -740,7 +791,7 @@ pub(super) fn ntfs_error(path: &str, e: Error) -> CliError {
 /// matches whatever the message says; every other error is
 /// [`ntfs_error`]'s. Only path resolution maps this way, so metadata that
 /// turns out missing part-way through a read is not taken for a missing path.
-fn read_error(path: &str, e: Error) -> CliError {
+pub(super) fn read_error(path: &str, e: Error) -> CliError {
     match e.kind() {
         Kind::NotFound => CliError::not_found(format!("{path}: {e}")),
         _ => ntfs_error(path, e),
@@ -904,6 +955,45 @@ fn recursive_entry(item: Json, path: String, depth: u64, revisited: bool) -> Jso
     Json::Obj(fields)
 }
 
+/// `--recursive`, `--max-depth` and `--limit` from rust-fs-core, so the
+/// defaults are the family's. Only `--recursive`'s help is NTFS's own: the
+/// walk follows no reparse point, junctions included, not only symlinks.
+fn listing_args() -> [Arg; 3] {
+    let [recursive, max_depth, limit] = recursive_args();
+    [
+        recursive.help("Walk depth first, names sorted as bytes; never follow a reparse point"),
+        max_depth,
+        limit,
+    ]
+}
+
+/// What a transfer may be asked to keep: the family's `links`, `times` and
+/// `sparse`, and NTFS's `xattrs` (extended attributes and named streams).
+/// Each verb keeps what it can and refuses the rest by name, never dropping
+/// a requested piece silently.
+fn preserve_arg(help: &'static str) -> Arg {
+    Arg::new("preserve")
+        .long("preserve")
+        .value_name("WHAT")
+        .value_parser(["links", "times", "sparse", "xattrs"])
+        .value_delimiter(',')
+        .action(ArgAction::Append)
+        .help(help)
+}
+
+/// Core's `--recursive` and `--max-depth` for a tree import; `--preserve`
+/// is NTFS's own ([`preserve_arg`]).
+fn import_tree_args() -> [Arg; 2] {
+    let [_, _, _, recursive, max_depth, _] = transfer::import_args_with_tree();
+    [recursive, max_depth]
+}
+
+fn preserved(sub: &ArgMatches) -> Vec<String> {
+    sub.get_many::<String>("preserve")
+        .map(|values| values.cloned().collect())
+        .unwrap_or_default()
+}
+
 /// An iterative depth-first walk: one directory's remaining entries per
 /// level on the heap, with directory records visited globally. Bounds
 /// refuse the next entry, so exact fits (including empty trees) succeed.
@@ -923,17 +1013,13 @@ fn ls_recursive(
     );
     let (first, descend) = entry_info(dev, start.rsplit('/').next().unwrap_or(""), record)
         .map_err(|e| ntfs_error(path, e))?;
-    let max_depth = sub.get_one::<u64>("max-depth").copied().unwrap_or(64);
-    let limit = sub.get_one::<u64>("limit").copied().unwrap_or(100_000);
+    let ListBounds { max_depth, limit } = ListBounds::from_matches(sub);
     let all = sub.get_flag("all");
-    let reached = |bound: &str, value: u64, at: &str| {
-        CliError::failed(format!("{bound} {value} reached at {at}"))
-    };
     let mut entries = Vec::new();
     let walked = (|| {
         if !descend {
             if limit == 0 {
-                return Err(reached("--limit", limit, &start));
+                return Err(bound_reached("--limit", limit, &start));
             }
             entries.push(recursive_entry(first, start, 0, false));
             return Ok(());
@@ -952,10 +1038,10 @@ fn ls_recursive(
             let path = format!("{}/{}", parent.trim_end_matches('/'), child.name);
             let depth = *parent_depth + 1;
             if entries.len() as u64 >= limit {
-                return Err(reached("--limit", limit, &path));
+                return Err(bound_reached("--limit", limit, &path));
             }
             if depth > max_depth {
-                return Err(reached("--max-depth", max_depth, &path));
+                return Err(bound_reached("--max-depth", max_depth, &path));
             }
             let (item, descend) = entry_info(dev, &child.name, child.record_number)
                 .map_err(|e| ntfs_error(&path, e))?;
@@ -1089,7 +1175,11 @@ fn times(created: u64, modified: u64, changed: u64, accessed: u64) -> Vec<(&'sta
 
 /// The records holding a file's attributes of `kind`: its base record,
 /// and every extension record its `$ATTRIBUTE_LIST` names for that kind.
-fn records_holding(dev: &mut Device, record: u64, kind: AttrType) -> Result<Vec<u64>, Error> {
+pub(super) fn records_holding(
+    dev: &mut Device,
+    record: u64,
+    kind: AttrType,
+) -> Result<Vec<u64>, Error> {
     let mut records = vec![record];
     if let Some(list) =
         read::read_attribute_value_if_present(dev, record, AttrType::AttributeList, None)?
@@ -1489,12 +1579,19 @@ fn xattr(
 /// compression unit when the stream is compressed.
 struct ExportFile<'a> {
     dev: &'a mut Device,
+    image: &'a std::path::Path,
     record: u64,
     size: u64,
     path: &'a str,
 }
 
 impl FileSource for ExportFile<'_> {
+    /// The backing image, so the shared export refuses a destination that
+    /// is the image itself, by any name, before staging anything.
+    fn image_path(&self) -> Option<&std::path::Path> {
+        Some(self.image)
+    }
+
     fn size(&self) -> u64 {
         self.size
     }
@@ -1514,7 +1611,12 @@ impl FileSource for ExportFile<'_> {
     }
 }
 
-fn export(dev: &mut Device, request: &ExportRequest) -> Result<Outcome, CliError> {
+fn export(
+    dev: &mut Device,
+    image: &std::path::Path,
+    request: &ExportRequest,
+    options: transfer::ExportOptions,
+) -> Result<Outcome, CliError> {
     let path = request
         .path
         .to_str()
@@ -1532,9 +1634,25 @@ fn export(dev: &mut Device, request: &ExportRequest) -> Result<Outcome, CliError
             "{path}: is a reparse point; export does not follow links or transformed data"
         )));
     }
-    // The native encrypted range reader would materialise the whole stream.
-    // Check the actual attribute flags in every extent, not just SI's flags,
-    // so this adapter never silently falls back to a whole-file buffer.
+    refuse_encrypted(dev, record, path)?;
+    transfer::export_with_options(
+        request,
+        &mut ExportFile {
+            dev,
+            image,
+            record,
+            size: st.size,
+            path,
+        },
+        options,
+    )
+}
+
+/// Refuse a file whose unnamed `$DATA` is encrypted, by name (exit 3). The
+/// native encrypted range reader would materialise the whole stream, so the
+/// actual attribute flags in every extent are checked, not just
+/// `$STANDARD_INFORMATION`'s, and no export falls back to a whole-file buffer.
+pub(super) fn refuse_encrypted(dev: &mut Device, record: u64, path: &str) -> Result<(), CliError> {
     for holder in records_holding(dev, record, AttrType::Data).map_err(|e| ntfs_error(path, e))? {
         let (_, bytes) =
             fs_ntfs::mft_io::read_mft_record_io(dev, holder).map_err(|e| ntfs_error(path, e))?;
@@ -1551,15 +1669,7 @@ fn export(dev: &mut Device, request: &ExportRequest) -> Result<Outcome, CliError
             }
         }
     }
-    transfer::export(
-        request,
-        &mut ExportFile {
-            dev,
-            record,
-            size: st.size,
-            path,
-        },
-    )
+    Ok(())
 }
 
 /// Stream a regular file's selected `$DATA`. Each chunk is read before it is

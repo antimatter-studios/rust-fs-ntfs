@@ -165,7 +165,7 @@ pub(crate) fn indx_child_vcn(
 /// be up to 510 bytes long -- and two of the four entry walks in this
 /// file sliced `record[name_start .. name_start + name_length * 2]`
 /// with no bound at all, having proved only that the entry's own
-/// `length` fits in the buffer. `collect_entries` is the walk that does
+/// `length` fits in the buffer. `visit_entries` is the walk that does
 /// bound every read; this is that bound, written once.
 fn entry_name(buf: &[u8], cursor: usize, length: usize) -> Result<Vec<u16>, Error> {
     let name_length = usize::from(
@@ -737,19 +737,19 @@ pub struct DirEntryRaw {
     pub file_attributes: u32,
 }
 
-/// Append every real `$FILE_NAME` entry in one index node (an `$INDEX_ROOT`
-/// value or an INDX block) to `out`. `ih_start` is the byte offset of the
+/// Visit every real `$FILE_NAME` entry in one index node (an `$INDEX_ROOT`
+/// value or an INDX block). `ih_start` is the byte offset of the
 /// node's INDEX_HEADER within `buf`. Stops at the `IE_FLAG_LAST` sentinel.
 /// Shared by the two public enumerators below so the entry walk lives in one
 /// place (mirrors [`scan_entries_for_name`] but collects instead of matching).
-fn collect_entries(
+fn visit_entries(
     buf: &[u8],
     ih_start: usize,
     // The exclusive end of the thing holding this index node: an
     // `$INDEX_ROOT`'s resident value, or an INDX block. `total_size`
     // comes off the disk and does not get to exceed it.
     limit: usize,
-    out: &mut Vec<DirEntryRaw>,
+    mut visit: impl FnMut(u64, &[u8], u8, u32),
 ) -> Result<(), Error> {
     // Same rule as `find_index_entry`: `read_u32_le` is bounded by
     // `buf.len()` -- the whole MFT record for an `$INDEX_ROOT` -- while
@@ -807,25 +807,17 @@ fn collect_entries(
             let file_attributes = read_u32_le(buf, key_start + 0x38).unwrap_or(0);
             // The UTF-16 name must lie within the key (hence within the entry).
             if name_start + name_length * 2 <= key_start + key_length {
-                let name: String = char::decode_utf16(
-                    buf[name_start..name_start + name_length * 2]
-                        .chunks_exact(2)
-                        .map(|c| u16::from_le_bytes([c[0], c[1]])),
-                )
-                .map(|r| r.unwrap_or('\u{FFFD}'))
-                .collect();
                 let file_ref = u64::from_le_bytes(
                     buf[cursor + IE_FILE_REFERENCE..cursor + IE_FILE_REFERENCE + 8]
                         .try_into()
                         .unwrap(),
                 );
-                out.push(DirEntryRaw {
-                    file_record_number: file_ref & 0x0000_FFFF_FFFF_FFFF,
-                    sequence: (file_ref >> 48) as u16,
-                    name,
+                visit(
+                    file_ref,
+                    &buf[name_start..name_start + name_length * 2],
                     namespace,
                     file_attributes,
-                });
+                );
             }
         }
         cursor += length;
@@ -920,6 +912,16 @@ pub(crate) fn collect_view_indx_block_keys(
 
 /// Enumerate the `$FILE_NAME` entries in a directory's resident `$INDEX_ROOT`.
 pub fn collect_index_root_entries(record: &[u8], out: &mut Vec<DirEntryRaw>) -> Result<(), Error> {
+    visit_index_root_entries(record, |reference, name, namespace, attributes| {
+        out.push(decode_dir_entry(reference, name, namespace, attributes));
+    })
+}
+
+/// Visit a resident directory index without losing the original UTF-16 spelling.
+pub(crate) fn visit_index_root_entries(
+    record: &[u8],
+    visit: impl FnMut(u64, &[u8], u8, u32),
+) -> Result<(), Error> {
     let ir = attr_io::find_attribute(record, AttrType::IndexRoot, Some(stream::I30))
         .ok_or_else(|| Error::io("$INDEX_ROOT:$I30 not found"))?;
     // BY CHECK, NOT BY CONSEQUENCE.
@@ -959,22 +961,53 @@ pub fn collect_index_root_entries(record: &[u8], out: &mut Vec<DirEntryRaw>) -> 
         .ok_or(Error::io("no value_offset"))? as usize;
     let value_end = index_root_value_end(record, &ir)?;
     let ih_start = ir.attr_offset + ir_value_offset + IR_INDEX_HEADER_OFFSET;
-    collect_entries(record, ih_start, value_end, out)
+    visit_entries(record, ih_start, value_end, visit)
 }
 
 /// Enumerate the `$FILE_NAME` entries in one `$INDEX_ALLOCATION` (INDX) block
 /// (already read + USA-fixed).
 pub fn collect_indx_block_entries(block: &[u8], out: &mut Vec<DirEntryRaw>) -> Result<(), Error> {
+    visit_indx_block_entries(block, |reference, name, namespace, attributes| {
+        out.push(decode_dir_entry(reference, name, namespace, attributes));
+    })
+}
+
+/// Visit the names in one fixed-up INDX block.
+pub(crate) fn visit_indx_block_entries(
+    block: &[u8],
+    visit: impl FnMut(u64, &[u8], u8, u32),
+) -> Result<(), Error> {
     if block.len() < 4 || &block[0..4] != b"INDX" {
         return Err(Error::io("not an INDX block (fixup missing?)"));
     }
     // An INDX block is its own buffer; the block is what holds the node.
-    collect_entries(
+    visit_entries(
         block,
         crate::idx_block::INDX_INDEX_HEADER_OFFSET,
         block.len(),
-        out,
+        visit,
     )
+}
+
+fn decode_dir_entry(
+    reference: u64,
+    name: &[u8],
+    namespace: u8,
+    file_attributes: u32,
+) -> DirEntryRaw {
+    let name = char::decode_utf16(
+        name.chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]])),
+    )
+    .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+    .collect();
+    DirEntryRaw {
+        file_record_number: reference & 0x0000_FFFF_FFFF_FFFF,
+        sequence: (reference >> 48) as u16,
+        name,
+        namespace,
+        file_attributes,
+    }
 }
 
 /// Overwrite the UTF-16 name bytes inside an existing index entry's
