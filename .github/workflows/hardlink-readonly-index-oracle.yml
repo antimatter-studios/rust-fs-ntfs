@@ -1,12 +1,22 @@
 name: Hard-link read-only index Windows observation
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
+# A new head cancels this workflow's obsolete runs of the same pull request.
+# Every other run has a group of its own, so main pushes, merge groups,
+# scheduled and manual runs, and `red:` evidence are never cancelled or
+# replaced (#1360). tests/scripts/ci-concurrency.sh holds this block.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'red:') && !startsWith(github.head_ref, 'red/') && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'red:') && !startsWith(github.head_ref, 'red/') }}
+
 permissions:
   contents: read
 jobs:
 
   hardlink-readonly-index-gate:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -16,6 +26,7 @@ jobs:
         run: runner-gate pick windows-x64
 
   hardlink-readonly-index:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     needs: hardlink-readonly-index-gate
     runs-on: ${{ needs.hardlink-readonly-index-gate.outputs.runner }}
     timeout-minutes: 20

@@ -87,7 +87,15 @@ vars:
   # guest run gets a private disk-backed temporary directory.
   # v0.11.1: ci-setup-linux.sh leaves an already read-write /dev/kvm alone,
   # so a runner with no udev daemon passes setup.
-  LINUX_HARNESS_REF: v0.11.1
+  # v0.11.2: a run profile's preparation waits for a slow QEMU exit instead
+  # of forcing the guest down and refusing the profile.
+  # v0.12.0: runner setup refreshes only the Ubuntu and HashiCorp package
+  # indexes, so another vendor's outage cannot block installing the VM host.
+  # latest: follow the harness's moving tag (v0.13.0 at the switch), never a
+  # per-release pin. Keep the install-virtiofsd action refs in
+  # .github/workflows in sync. A cache keyed on the harness must use the
+  # resolved commit, not this word.
+  LINUX_HARNESS_REF: latest
 
   # The in-house VHD writer (rust-img-vhd) the Windows jobs build to wrap
   # a raw image for Windows. Not a cargo dependency, so this is the only
@@ -265,6 +273,11 @@ tasks:
             # Already there? Say nothing. This task runs before every
             # build, and a line of output per sibling per invocation is
             # noise that trains people to stop reading it.
+            # A moving tag: refresh the local copy first, or a stale tag
+            # reads as "already there" (a plain fetch never moves a tag).
+            if [ "$ref" = latest ]; then
+              git -C "$dir" fetch --quiet origin '+refs/tags/latest:refs/tags/latest'
+            fi
             if [ "$(git -C "$dir" rev-parse HEAD)" = "$(git -C "$dir" rev-parse "$ref^{commit}" 2>/dev/null || echo x)" ]; then
               continue
             fi
@@ -508,7 +521,7 @@ tasks:
     # because ci-ok takes its runner from it).
     # A job added to ci.yml goes into ci-ok's needs, or here with a reason.
     cmds:
-      - "CI_GATE_NON_GATING='asan asan-gate box-cache box-cache-gate validate-mkfs-windows validate-mkfs-windows-gate ci-ok-gate' bash ../rust-fs-core/scripts/ci-gate.sh"
+      - "CI_GATE_NON_GATING='asan asan-gate box-cache box-cache-gate validate-mkfs-windows validate-mkfs-windows-gate ci-ok-gate' bash scripts/check-ready-ci-gate.sh"
 
   build:
     desc: Debug build
@@ -589,9 +602,10 @@ tasks:
     # A harness session: this run detaches when cargo ends, however it ends,
     # while the shared guest stays up for the next consumer. The
     # floor fails a run that built no kernel test, which `cargo test` would
-    # report as a green `0 passed`.
+    # report as a green `0 passed`. One test at a time: the mounts take turns
+    # anyway, and the guest CI gives them is small.
     cmds:
-      - bash ../rust-fs-core/scripts/tier.sh --refuse-skips kernel -- ../fs-linux-test-harness/scripts/vm.sh session cargo test --profile test-opt --locked --features cli,harness,kernel --test kernel_ntfs3
+      - bash ../rust-fs-core/scripts/tier.sh --refuse-skips kernel -- ../fs-linux-test-harness/scripts/vm.sh session cargo test --profile test-opt --locked --features cli,harness,kernel --test kernel_ntfs3 -- --test-threads=1
       - bash ../rust-fs-core/scripts/test-floor.sh kernel 6
 
   test:
@@ -734,14 +748,9 @@ tasks:
     cmds:
       - |
         set -u
-        out=$(cargo test --profile test-opt --locked --features cli,harness -- --ignored 2>&1)
-        printf '%s\n' "$out" | grep -E '^test .* \.\.\. (ok|FAILED)' || true
-        passed=$(printf '%s\n' "$out" | grep -cE '^test .* \.\.\. ok' || true)
-        if [ "${passed:-0}" -gt 0 ]; then
-            echo "test:ignored: $passed ignored test(s) PASSED -- the defect each documents is fixed; drop its #[ignore]" >&2
-        else
-            echo "test:ignored: every ignored test still fails, which is what 'known defect' means"
-        fi
+        mkdir -p tmp/logs
+        cargo test --profile test-opt --locked --features cli,harness -- --ignored > tmp/logs/ignored.log 2>&1
+        bash scripts/ignored-report.sh tmp/logs/ignored.log
 
   check:semver:
     desc: Refuse a public-API break the version in Cargo.toml does not declare

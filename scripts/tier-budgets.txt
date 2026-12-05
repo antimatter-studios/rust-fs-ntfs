@@ -19,7 +19,7 @@
 #   unit        998 / 64,086 (CI macOS, queue run 39937271599)    1,330 / 85,500
 #   unit-debug  866 / 58,333 (CI Linux, the same run)            1,330 / 85,500
 #   mkfs        115 / 3,858 cold (Mac), 24 / 1,022 warm           160 / 5,200
-#   suite       3,711 / 198,039 (CI Linux, run 45764045320, dff73ebc4) 3,900 / 264,000
+#   suite       4,493 lines (CI Linux, run 46175581937, #1438)          5,120 / 264,000
 #   kernel      259 / 15,083 (run 46194318511, job 141134471616)  325 / 17,200
 #   asan        1,079 / 74,049 (run 46194318511, job 141134415869) 1,100 / 84,500
 #   scripts     214 / 8,156 (CI Linux, run 43296761823)           285 / 10,900
@@ -60,6 +60,14 @@
 # the tier (run 38233380518, job 114770169342, x86_64 with KVM) passed all
 # four tests and printed 243 lines / 10,875 bytes on a cold runner. Raised
 # to that plus a third, by the same rule as every other row.
+
+# THE SUITE LINE CAP MOVED ON 2026-12-01, from 3,900 to 5,120, for #1438.
+# Run 46175581937, job 141113829287 (full test suite) passed every test and
+# exited 65 at 4,493 lines: scripts/cargo-test-each.py runs each test program
+# with its own `cargo test`, and each call prints cargo's own Finished and
+# Running lines. The new cap is the measurement plus about 14%; the byte cap
+# is unchanged. No output is suppressed and no test changes.
+# Evidence: https://github.com/antimatter-studios/rust-fs-ntfs/actions/runs/46175581937/job/141113829287
 
 # THE KERNEL AND ASAN BYTE BUDGETS MOVED ON 2026-11-29. Run 46194318511
 # passed every test in both tiers, then exceeded the byte budgets: kernel
@@ -278,7 +286,7 @@ clippy        260   11500
 unit         1330   85500
 unit-debug   1330   85500
 mkfs          160    5200
-suite        3900  264000
+suite        5120  264000
 kernel        325    17200
 asan         1100   84500
 scripts       285   10900

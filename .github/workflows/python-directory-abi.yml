@@ -2,7 +2,16 @@ name: Focused Python directory ABI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
+
+# A new head cancels this workflow's obsolete runs of the same pull request.
+# Every other run has a group of its own, so main pushes, merge groups,
+# scheduled and manual runs, and `red:` evidence are never cancelled or
+# replaced (#1360). tests/scripts/ci-concurrency.sh holds this block.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'red:') && !startsWith(github.head_ref, 'red/') && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'red:') && !startsWith(github.head_ref, 'red/') }}
 
 permissions:
   contents: read
@@ -10,6 +19,7 @@ permissions:
 jobs:
 
   directory-abi-gate:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -19,6 +29,7 @@ jobs:
         run: runner-gate pick linux-x64
 
   directory-abi:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     needs: directory-abi-gate
     runs-on: ${{ needs.directory-abi-gate.outputs.runner }}
     timeout-minutes: 10
@@ -29,16 +40,11 @@ jobs:
       - name: Install the reference reader and C toolchain
         run: |
           packages=(ntfs-3g)
-          apt_options=(-o Acquire::Retries=3)
+          # The gated runner image has no C toolchain; the hosted image does.
           if [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
             packages+=(build-essential)
-            sources="$RUNNER_TEMP/directory-abi-ubuntu.sources"
-            sed -E 's@http://(archive|security|ports)[.]ubuntu[.]com/@https://\1.ubuntu.com/@g' \
-              /etc/apt/sources.list.d/ubuntu.sources > "$sources"
-            apt_options+=(-o "Dir::Etc::sourcelist=$sources" -o Dir::Etc::sourceparts=-)
           fi
-          sudo apt-get "${apt_options[@]}" -o APT::Update::Error-Mode=any update
-          sudo apt-get "${apt_options[@]}" install -y "${packages[@]}"
+          bash scripts/apt-ubuntu.sh "${packages[@]}"
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
