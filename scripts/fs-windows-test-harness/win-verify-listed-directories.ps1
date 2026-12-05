@@ -8,6 +8,7 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\_lib.ps1"
 New-Item -ItemType Directory -Path $Diag -Force | Out-Null
 $Vhd = Get-VhdPathFor -ImagePath $ImagePath
+$opFailed = $false
 try {
     $state = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag
     $letter = Mount-VhdAndGetLetter -Vhd $state.Vhd
@@ -33,8 +34,9 @@ try {
     $report | Out-File "$Diag\verify-listed-directories.txt" -Encoding UTF8
     exit 0
 } catch {
+    $opFailed = $true
     $_.Exception.Message | Out-File "$Diag\verify-listed-directories-error.txt" -Encoding UTF8
     throw
 } finally {
-    Dismount-VhdAndCleanup -Vhd $Vhd -ImagePath $ImagePath -KeepImage ($KeepImage -match '^(?i:true|1|yes)$')
+    Dismount-VhdAndCleanup -OperationFailed $opFailed -Vhd $Vhd -ImagePath $ImagePath -KeepImage ($KeepImage -match '^(?i:true|1|yes)$')
 }

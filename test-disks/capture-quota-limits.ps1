@@ -63,6 +63,7 @@ $stream = [System.IO.File]::Create($image)
 try { $stream.SetLength(256MB) } finally { $stream.Close() }
 
 $vhd = Get-VhdPathFor -ImagePath $image
+$opFailed = $false
 try {
     $state = Initialize-VhdFromImg -ImagePath $image -Diag $diag
     $letter = Mount-VhdAndGetLetter -Vhd $state.Vhd
@@ -119,7 +120,10 @@ try {
     # A sync that fails throws here: the .img would not be the volume
     # fsutil described.
     Sync-VhdToImg -Vhd $vhd -ImagePath $image
+} catch {
+    $opFailed = $true
+    throw
 } finally {
-    Dismount-VhdAndCleanup -Vhd $vhd -ImagePath $image -KeepImage $true -SyncBack $false
+    Dismount-VhdAndCleanup -OperationFailed $opFailed -Vhd $vhd -ImagePath $image -KeepImage $true -SyncBack $false
     Remove-Item -LiteralPath $vhd -Force -EA SilentlyContinue
 }

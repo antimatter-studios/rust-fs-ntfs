@@ -143,11 +143,10 @@ jobs:
       - name: Build the shared library without changing the declared crate types
         run: cargo rustc --profile test-opt --lib --crate-type cdylib
       - name: Download Windows-authored native read fixtures
-        uses: actions/download-artifact@v4
-        with:
-          name: ntfs-windows-native-read-fixtures
-          path: test-disks
-      # The images arrive dense, and most of each is zeros.
+        uses: ./.github/actions/windows-native-fixtures
+      - name: The Windows-authored fixture download is complete
+        run: python3 scripts/fixture-manifest.py check test-disks/ntfs-windows-native-read-fixtures.sha256.tsv --artifact ntfs-windows-native-read-fixtures
+      # The images arrive sparse; this proves their SHA-256 and digs any hole left.
       - name: Make the downloaded images sparse, their SHA-256 unchanged
         run: bash scripts/sparse-fixtures.sh test-disks
       - name: Python client agrees with fsutil fsinfo ntfsinfo
@@ -393,9 +392,9 @@ jobs:
         run: pwsh -NoProfile -File tests/scripts/windows-format-geometry.ps1
 
       # The Windows harness's image sync, run through the real function with
-      # the storage cmdlets mocked: dismount, then offline, then copy, and a
-      # failed dismount stops the copy. Linux only: the test stands an
-      # ordinary file in for \\.\PhysicalDriveN, which is a device on Windows.
+      # the storage cmdlets mocked: detach, then copy. A detach that fails, or
+      # does not finish within its limit on two tries, stops the copy and fails
+      # the operation.
       - name: Sync-VhdToImg order test
         shell: pwsh
         run: pwsh -NoProfile -File tests/scripts/sync-vhd-order.ps1
@@ -961,6 +960,11 @@ jobs:
     # the 30-minute limit at step 28 of 34. Allow cold Rust builds and every
     # native capture while keeping the whole job bounded.
     timeout-minutes: 45
+    env:
+      # Keep the dev profile's checks and target/debug paths. Debug symbols
+      # consume disk and linker memory for every native oracle binary.
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_BUILD_JOBS: '2'
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
@@ -976,7 +980,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-${{ runner.arch }}-fixtures-cargo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-native-fixtures-no-debuginfo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
       - name: Check out rust-fs-core at the sibling pin
         shell: bash
         run: |
@@ -1018,9 +1022,23 @@ jobs:
           $vhd = (Select-String -Path chores.yml -Pattern '^\s*IMG_VHD_REF:\s*(\S+)').Matches[0].Groups[1].Value
           git clone --depth 1 --branch $vhd https://github.com/antimatter-studios/rust-img-vhd.git $env:RUNNER_TEMP/rust-img-vhd
           cargo install --locked --path $env:RUNNER_TEMP/rust-img-vhd --features cli --bin rust-img-vhd
+      - name: Prove the native fixture watchdog interrupts a blocked phase
+        shell: pwsh
+        run: python tests/python/test_fixture_process.py FixtureProcess.test_blocked_dotnet_phase_and_its_descendant_end_at_the_phase_deadline
       - name: Build Windows-authored fixtures
         shell: pwsh
-        run: pwsh -File test-disks/build-windows-native-read-fixtures.ps1
+        run: >-
+          python scripts/run-fixture-process.py --watch-phases --timeout-seconds 900
+          --log-dir tmp/native-fixture-process
+          --lifecycle tmp/native-fixture-process/lifecycle.log
+          -- pwsh -NoProfile -File test-disks/build-windows-native-read-fixtures.ps1
+      - name: Retain native fixture watchdog diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ntfs-native-fixture-watchdog
+          path: tmp/native-fixture-process/
+          if-no-files-found: warn
       - name: Grade attribute-list extension records with read-only Windows chkdsk
         shell: pwsh
         env:
@@ -1077,12 +1095,20 @@ jobs:
           cargo test --locked --test check_io_attribute_list_attributes
           if ($LASTEXITCODE -ne 0) { throw 'attribute-list checker disagreed with its cases' }
           foreach ($case in @('clean', 'type', 'name', 'vcn', 'instance', 'unlisted-attribute', 'unlisted-record', 'self-entry', 'order-type')) {
-            $shape = if ($case -eq 'clean') { 'Clean' } else { 'Damaged' }
+            # Clean records a single raw verdict. The grader below checks
+            # the report for the expected damage, without a repair or rescan.
+            $started = Get-Date
             pwsh -File scripts/fs-windows-test-harness/win-chkdsk.ps1 `
               -ImagePath (Join-Path $PWD "tmp/list-check/$case.img") `
-              -Diag "tmp/list-check/$case" -Modes readonly -VerdictShape $shape
-            if ($LASTEXITCODE -ne 0) { throw "chkdsk disagreed with $case" }
+              -Diag "tmp/list-check/$case" -Modes readonly -VerdictShape Clean
+            Write-Host "${case}: harness exited $LASTEXITCODE after $((Get-Date) - $started)"
+            if ($LASTEXITCODE -notin @(0, 1)) { throw "${case}: harness exited $LASTEXITCODE" }
           }
+          exit 0
+      - name: Every attribute-list entry copy has a matching Windows verdict
+        if: always()
+        shell: bash
+        run: python3 scripts/check-attrlist-records-chkdsk.py --entries
       - name: Retain both checkers' attribute-list findings
         if: always()
         uses: actions/upload-artifact@v4
@@ -1090,6 +1116,7 @@ jobs:
           name: attribute-list-entry-checks
           path: |
             tmp/list-check/*.txt
+            tmp/list-check/comparisons.json
             tmp/list-check/*/*.txt
             tmp/list-check/*/verdict.json
           if-no-files-found: error
@@ -1299,7 +1326,7 @@ jobs:
           $m = Get-Content -Raw $env:NTFS_I30_SLACK_MANIFEST | ConvertFrom-Json
           $h = (Get-FileHash $env:NTFS_I30_SLACK_IMAGE -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($h -ne $m.image_sha256) { throw "image $h is not the captured $($m.image_sha256)" }
-          cargo test --profile test-opt --locked --lib --features windows-i30-oracle index_slack::windows_capture
+          cargo test --locked --lib --features windows-i30-oracle index_slack::windows_capture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # The capture writes its manifest and raw-scan diagnostic before it
       # judges PRECONDITION i30-raw-deleted-candidate, so a failed capture or
@@ -1369,11 +1396,13 @@ jobs:
             test-disks/usn-read-probe.wrong-id-control.tsv
           if-no-files-found: warn
           retention-days: 7
-      - name: Upload Windows-authored fixtures
-        uses: actions/upload-artifact@v4
-        with:
-          name: ntfs-windows-native-read-fixtures
-          path: |
+      # The upload's file list, and every file's SHA-256 for the consumers to
+      # check right after their download: download-artifact can report
+      # success with test-disks only partly written (run 47351656101).
+      - name: List the Windows-authored fixtures with their SHA-256
+        id: native-fixture-manifest
+        env:
+          NATIVE_READ_FIXTURES: |
             test-disks/usn-v2-capture.bin
             test-disks/usn-v2-capture.tsv
             test-disks/usn-journal-data.tsv
@@ -1411,6 +1440,13 @@ jobs:
             test-disks/ntfs-ls-recursive.windows.tsv
             test-disks/ntfs-i30-slack.img
             test-disks/ntfs-i30-slack.manifest.json
+        shell: pwsh
+        run: python scripts/fixture-manifest.py write test-disks/ntfs-windows-native-read-fixtures.sha256.tsv --paths-from-env NATIVE_READ_FIXTURES --github-output paths
+      - name: Upload Windows-authored fixtures
+        uses: actions/upload-artifact@v4
+        with:
+          name: ntfs-windows-native-read-fixtures
+          path: ${{ steps.native-fixture-manifest.outputs.paths }}
           if-no-files-found: error
           retention-days: 1
       - name: Upload the change journal measurements
@@ -1478,6 +1514,9 @@ jobs:
         with:
           name: ntfs-windows-native-read-fixtures
           path: test-disks
+      - name: The Windows-authored fixture download is complete
+        shell: pwsh
+        run: python scripts/fixture-manifest.py check test-disks/ntfs-windows-native-read-fixtures.sha256.tsv --artifact ntfs-windows-native-read-fixtures
       - name: The fixture producer has an independent process deadline
         shell: pwsh
         run: python tests/python/test_fixture_process.py
@@ -1890,11 +1929,10 @@ jobs:
       - name: Generate NTFS read-path fixtures
         run: bash test-disks/build-ntfs-feature-images.sh
       - name: Download Windows-authored native read fixtures
-        uses: actions/download-artifact@v4
-        with:
-          name: ntfs-windows-native-read-fixtures
-          path: test-disks
-      # The images arrive dense, and most of each is zeros.
+        uses: ./.github/actions/windows-native-fixtures
+      - name: The Windows-authored fixture download is complete
+        run: python3 scripts/fixture-manifest.py check test-disks/ntfs-windows-native-read-fixtures.sha256.tsv --artifact ntfs-windows-native-read-fixtures
+      # The images arrive sparse; this proves their SHA-256 and digs any hole left.
       - name: Make the downloaded images sparse, their SHA-256 unchanged
         run: bash scripts/sparse-fixtures.sh test-disks
       # The Windows checkpoint captures these two steps read are pinned
@@ -2557,6 +2595,15 @@ jobs:
             --vm-host="${USERNAME}@localhost" \
             --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
             --vm-workdir=C:/rust-fs-ntfs-matrix
+      # Windows writes compressed files on a quota-tracked volume and retains
+      # native layout, readback, quota and chkdsk evidence (#1401).
+      - name: Validate Windows compressed files with quota tracking
+        shell: bash
+        run: |
+          bash scripts/run-matrix.sh win-format-win-quota-compressed-win-chkdsk \
+            --vm-host=runneradmin@localhost \
+            --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
+            --vm-workdir=C:/rust-fs-ntfs-matrix
       # Windows hard-linking one file past what its base record holds: which
       # attributes it moves out to extension records lands in the
       # diagnostics, measured before fs.ntfs ln matches it (#1069).
@@ -3025,11 +3072,10 @@ jobs:
       - name: chore test:cli:host
         run: chore test:cli:host
       - name: Download Windows-authored native read fixtures
-        uses: actions/download-artifact@v4
-        with:
-          name: ntfs-windows-native-read-fixtures
-          path: test-disks
-      # The images arrive dense, and most of each is zeros.
+        uses: ./.github/actions/windows-native-fixtures
+      - name: The Windows-authored fixture download is complete
+        run: python3 scripts/fixture-manifest.py check test-disks/ntfs-windows-native-read-fixtures.sha256.tsv --artifact ntfs-windows-native-read-fixtures
+      # The images arrive sparse; this proves their SHA-256 and digs any hole left.
       - name: Make the downloaded images sparse, their SHA-256 unchanged
         run: bash scripts/sparse-fixtures.sh test-disks
       # Volumes Windows formatted and wrote, read by the installed fs.ntfs

@@ -12,28 +12,29 @@ extern "system" {
     fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> *mut c_void;
     fn SetEvent(event: *mut c_void) -> i32;
     fn CloseHandle(handle: *mut c_void) -> i32;
-    fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
 }
 
-/// A runner may pass its inherited ignore-Ctrl-C flag to the child. The
-/// harness tests the real console handler, so enable delivery for this child.
-pub(super) fn enable_ctrl_c() -> Result<(), CliError> {
-    if std::env::var_os("FS_NTFS_TEST_CONSOLE_READY").is_some()
-        // SAFETY: NULL/FALSE enables Ctrl-C delivery in this process only.
-        && unsafe { SetConsoleCtrlHandler(None, 0) } == 0
-    {
+pub(super) fn wait_for_cancel(
+    cancelled: &AtomicBool,
+    handler: std::io::Result<()>,
+) -> Result<(), CliError> {
+    let Some(name) = std::env::var_os("FS_NTFS_TEST_CONSOLE_READY") else {
+        return Ok(());
+    };
+    handler.map_err(|error| {
+        CliError::failed(format!(
+            "install console-test cancellation handler: {error}"
+        ))
+    })?;
+    // A parent can pass down the ignore-Ctrl-C setting even when the CLI
+    // starts in a private console. Clear it before announcing readiness.
+    // SAFETY: NULL with FALSE changes only this process's Ctrl-C setting.
+    if unsafe { super::SetConsoleCtrlHandler(None, 0) } == 0 {
         return Err(CliError::failed(format!(
             "enable console-test Ctrl-C: {}",
             std::io::Error::last_os_error()
         )));
     }
-    Ok(())
-}
-
-pub(super) fn wait_for_cancel(cancelled: &AtomicBool) -> Result<(), CliError> {
-    let Some(name) = std::env::var_os("FS_NTFS_TEST_CONSOLE_READY") else {
-        return Ok(());
-    };
     let wide: Vec<u16> = name.encode_wide().chain(Some(0)).collect();
     // EVENT_MODIFY_STATE, with no handle inheritance. The test owns the
     // named event; announcing readiness proves the handler is installed.

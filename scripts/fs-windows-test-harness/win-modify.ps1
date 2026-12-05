@@ -86,8 +86,9 @@ New-Item -ItemType Directory -Path $Diag -Force | Out-Null
 
 $Vhd = Get-VhdPathFor -ImagePath $ImagePath
 
+$opFailed = $false
 try {
-    $state = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag
+    $state = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag -Disposable:(-not $KeepImageBool)
     $letter = Mount-VhdAndGetLetter -Vhd $state.Vhd
 
     $target = "${letter}:\$relPath"
@@ -102,7 +103,7 @@ try {
             # switch to chunked writes the way win-write does.
             if ($lengthInt -gt [int]::MaxValue) {
                 [Console]::Error.WriteLine("win-modify: -Length $lengthInt exceeds the single-buffer cap; chunked writes not yet implemented")
-                exit 2
+                $opFailed = $true; exit 2
             }
             $buf = New-Object byte[] ([int]$lengthInt)
             for ($i = 0; $i -lt $buf.Length; $i++) { $buf[$i] = 0xFF }
@@ -121,12 +122,12 @@ try {
                 # weren't supposed to be there.
                 if ($offsetInt -gt ([int64]::MaxValue - $lengthInt)) {
                     [Console]::Error.WriteLine("win-modify: -Offset + -Length overflows Int64 (offset=$offsetInt, len=$lengthInt)")
-                    exit 2
+                    $opFailed = $true; exit 2
                 }
                 $endExclusive = $offsetInt + $lengthInt
                 if ($endExclusive -gt $fs.Length) {
                     [Console]::Error.WriteLine("win-modify: target file too small (file length=$($fs.Length), need >= $endExclusive for offset=$offsetInt + len=$lengthInt)")
-                    exit 2
+                    $opFailed = $true; exit 2
                 }
                 $fs.Seek($offsetInt, [System.IO.SeekOrigin]::Begin) | Out-Null
                 $fs.Write($buf, 0, $buf.Length)
@@ -142,6 +143,9 @@ try {
     }
 
     exit 0
+} catch {
+    $opFailed = $true
+    throw
 } finally {
-    Dismount-VhdAndCleanup -Vhd $Vhd -ImagePath $ImagePath -KeepImage $KeepImageBool
+    Dismount-VhdAndCleanup -OperationFailed $opFailed -Vhd $Vhd -ImagePath $ImagePath -KeepImage $KeepImageBool
 }
