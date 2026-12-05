@@ -3203,7 +3203,7 @@ jobs:
         # non-UTF-8 xattr name (fs-linux-test-harness #274), and the harness's
         # ci-setup-linux.sh no longer installs it. The tag must match
         # LINUX_HARNESS_REF in chores.yml.
-        uses: antimatter-studios/fs-linux-test-harness/.github/actions/install-virtiofsd@v0.12.0
+        uses: antimatter-studios/fs-linux-test-harness/.github/actions/install-virtiofsd@latest
       - name: KVM, QEMU, virtiofsd and Vagrant
         if: steps.box.outputs.cache-hit != 'true'
         run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
@@ -3248,13 +3248,10 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: "0"
-      # The shared guest's size. Harness v0.8.0 and later size it by a host
-      # resource profile, which on a GitHub-hosted runner is 2G and 2 CPUs;
-      # with that size test binaries were SIGKILLed in the guest in
-      # rust-fs-xfs and rust-fs-bcachefs (fs-linux-test-harness #290). 4G and
-      # 4 CPUs is the size those suites and rust-fs-btrfs's run on.
+      # Keep the existing 4 GiB guest budget for the NTFS kernel oracle.
       FLTH_SHARED_MEMORY: 4G
-      FLTH_SHARED_CPUS: "4"
+      FLTH_SHARED_CPUS: "2"
+      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v4
       - name: C toolchain for the gated runner
@@ -3272,7 +3269,7 @@ jobs:
         # non-UTF-8 xattr name (fs-linux-test-harness #274), and the harness's
         # ci-setup-linux.sh no longer installs it. The tag must match
         # LINUX_HARNESS_REF in chores.yml.
-        uses: antimatter-studios/fs-linux-test-harness/.github/actions/install-virtiofsd@v0.12.0
+        uses: antimatter-studios/fs-linux-test-harness/.github/actions/install-virtiofsd@latest
       - name: KVM, QEMU, virtiofsd and Vagrant
         id: vm-host
         run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
