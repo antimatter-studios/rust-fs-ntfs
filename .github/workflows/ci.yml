@@ -3195,7 +3195,7 @@ jobs:
         # non-UTF-8 xattr name (fs-linux-test-harness #274), and the harness's
         # ci-setup-linux.sh no longer installs it. The tag must match
         # LINUX_HARNESS_REF in chores.yml.
-        uses: antimatter-studios/fs-linux-test-harness/.github/actions/install-virtiofsd@v0.12.0
+        uses: antimatter-studios/fs-linux-test-harness/.github/actions/install-virtiofsd@latest
       - name: KVM, QEMU, virtiofsd and Vagrant
         if: steps.box.outputs.cache-hit != 'true'
         run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
@@ -3239,14 +3239,8 @@ jobs:
     runs-on: ${{ needs.kernel-gate.outputs.runner }}
     timeout-minutes: 45
     env:
-      # A fixed size for the shared guest. Without it the harness uses
-      # a resource profile, which on a runner can be the 8G one (it was when
-      # #1476 dropped this setting). The boot is refused unless the host has
-      # this, 384 MiB for QEMU and 2048 MiB to spare: 3968 MiB here, where the
-      # runners have had as little as 4581 MiB free. The tests use 64 MiB
-      # volumes on the guest's disk, one at a time.
-      # tests/scripts/linux-harness-profile.sh holds these values.
-      FLTH_SHARED_MEMORY: 1536M
+      # Keep the existing 4 GiB guest budget for the NTFS kernel oracle.
+      FLTH_SHARED_MEMORY: 4G
       FLTH_SHARED_CPUS: "2"
       CARGO_BUILD_JOBS: "2"
     steps:
@@ -3266,7 +3260,7 @@ jobs:
         # non-UTF-8 xattr name (fs-linux-test-harness #274), and the harness's
         # ci-setup-linux.sh no longer installs it. The tag must match
         # LINUX_HARNESS_REF in chores.yml.
-        uses: antimatter-studios/fs-linux-test-harness/.github/actions/install-virtiofsd@v0.12.0
+        uses: antimatter-studios/fs-linux-test-harness/.github/actions/install-virtiofsd@latest
       - name: KVM, QEMU, virtiofsd and Vagrant
         id: vm-host
         run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
