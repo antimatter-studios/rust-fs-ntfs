@@ -6,7 +6,7 @@
 //! Windows-generated). `build-windows-native-read-fixtures.ps1` creates them;
 //! CI publishes them from a Windows job to the full Linux integration suite.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::AttrType;
 use fs_ntfs::block_io::{BlockIo, PathIo};

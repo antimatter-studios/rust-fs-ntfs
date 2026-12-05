@@ -5,7 +5,7 @@
 //! The control is a path that runs through a file: the same entry points
 //! answer ENOTDIR, so ENOENT is not a blanket errno for a failed lookup.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::PathIo;
 use fs_ntfs::mkfs::format_filesystem;
@@ -75,7 +75,7 @@ fn calls(image: *const c_char, path: *const c_char) -> Vec<(&'static str, c_int,
 fn assert_refused(tag: &str, paths: &[&str], errno: i32) {
     let image = volume(tag);
     let before = common::temp_image_path(format!("capi_not_found_{tag}_before"));
-    std::fs::copy(&image, &before).expect("keep the volume as it was");
+    common::copy_sparse(&image, &before).expect("keep the volume as it was");
     let image_c = CString::new(image.as_str()).unwrap();
     for path in paths {
         let path_c = CString::new(*path).unwrap();

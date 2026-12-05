@@ -13,7 +13,7 @@
 //! touched, so the image is byte-for-byte what it was. The root directory
 //! is record 5 and stays writable.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::error::Kind;

@@ -1,31 +1,56 @@
 use fs_ntfs::block_io::BlockIo;
 use fs_ntfs::{fsck, write};
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 
+#[cfg(test)]
+#[path = "../src/test_scratch.rs"]
+mod test_scratch;
+
+// This disposable fixture needs only one flush after the batch of edits.
 struct FixtureIo {
-    bytes: Vec<u8>,
+    file: File,
+    len: u64,
+}
+
+impl FixtureIo {
+    fn open(image: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
+        let file = OpenOptions::new().read(true).write(true).open(image)?;
+        let len = file.metadata()?.len();
+        Ok(Self { file, len })
+    }
+
+    fn seek_range(&mut self, offset: u64, len: usize) -> Result<(), String> {
+        if offset
+            .checked_add(len as u64)
+            .is_none_or(|end| end > self.len)
+        {
+            return Err("access past fixture".into());
+        }
+        self.file
+            .seek(SeekFrom::Start(offset))
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
 }
 
 impl BlockIo for FixtureIo {
     fn read_exact_at(&mut self, offset: u64, buffer: &mut [u8]) -> Result<(), String> {
-        let start = usize::try_from(offset).map_err(|error| error.to_string())?;
-        let end = start.checked_add(buffer.len()).ok_or("read overflows")?;
-        buffer.copy_from_slice(self.bytes.get(start..end).ok_or("read past fixture")?);
-        Ok(())
+        self.seek_range(offset, buffer.len())?;
+        self.file
+            .read_exact(buffer)
+            .map_err(|error| error.to_string())
     }
 
     fn write_all_at(&mut self, offset: u64, buffer: &[u8]) -> Result<(), String> {
-        let start = usize::try_from(offset).map_err(|error| error.to_string())?;
-        let end = start.checked_add(buffer.len()).ok_or("write overflows")?;
-        self.bytes
-            .get_mut(start..end)
-            .ok_or("write past fixture")?
-            .copy_from_slice(buffer);
-        Ok(())
+        self.seek_range(offset, buffer.len())?;
+        self.file
+            .write_all(buffer)
+            .map_err(|error| error.to_string())
     }
 
     fn size(&self) -> u64 {
-        self.bytes.len() as u64
+        self.len
     }
 }
 
@@ -42,9 +67,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "a create or remove action and positive hole and cluster counts are required".into(),
         );
     }
-    let mut io = FixtureIo {
-        bytes: std::fs::read(image)?,
-    };
+    let mut io = FixtureIo::open(image)?;
     fsck::prepare_rw_mount_io(&mut io)?;
     fsck::retire_usn_journal_io(&mut io)?;
     let per_dir = 500;
@@ -65,9 +88,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             write::unlink_io(&mut io, &format!("/c/{}/{index}", index / per_dir))?;
         }
     }
-    let mut file = std::fs::OpenOptions::new().write(true).open(image)?;
-    file.write_all(&io.bytes)?;
-    file.sync_all()?;
+    io.file.sync_all()?;
     Ok(())
 }
 
@@ -77,7 +98,9 @@ mod tests {
 
     #[test]
     fn fixture_io_preserves_bytes_and_refuses_out_of_bounds_access() {
-        let mut io = FixtureIo { bytes: vec![0; 8] };
+        let image = test_scratch::temp_image_path("split-extent-holes");
+        File::create(&image).unwrap().set_len(8).unwrap();
+        let mut io = FixtureIo::open(&image).unwrap();
         io.write_all_at(3, &[1, 2, 3]).unwrap();
         let mut buffer = [0; 8];
         io.read_exact_at(0, &mut buffer).unwrap();
@@ -87,6 +110,11 @@ mod tests {
         assert!(io.write_all_at(8, &[1]).is_err());
         assert!(io.read_exact_at(u64::MAX, &mut [0]).is_err());
         assert!(io.write_all_at(u64::MAX, &[1]).is_err());
-        assert_eq!(io.bytes, buffer);
+        let mut persisted = [0; 8];
+        File::open(image)
+            .unwrap()
+            .read_exact(&mut persisted)
+            .unwrap();
+        assert_eq!(persisted, buffer);
     }
 }

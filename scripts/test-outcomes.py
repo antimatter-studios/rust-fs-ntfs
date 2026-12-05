@@ -16,7 +16,9 @@ build hash, then `::`, then libtest's test name:
     Doc-tests fs_ntfs::src/lib.rs - open (line 12)      ok
 
 The target is part of the name because two test files may hold tests of the
-same name. The outcome is libtest's word: `ok`, `FAILED` or `ignored`.
+same name. For the combined integration executable, the first module names
+the original target file so lists can still be compared across the change.
+The outcome is libtest's word: `ok`, `FAILED` or `ignored`.
 
 `list` fails, writing nothing, when the log does not account for itself: a
 target whose `running N tests` disagrees with the outcomes found under it,
@@ -60,7 +62,14 @@ def parse(path):
             if m:
                 if target is None:
                     raise SystemExit(f"test-outcomes: {path}: a test outcome before any target: {line}")
-                name = f"{target}::{m.group(1)}"
+                test = m.group(1)
+                if target.replace("\\", "/") == "tests/main.rs":
+                    module, sep, nested_name = test.partition("::")
+                    if not sep:
+                        raise SystemExit(f"test-outcomes: {path}: missing integration module: {test}")
+                    name = f"tests/{module}.rs::{nested_name}"
+                else:
+                    name = f"{target}::{test}"
                 if name in outcomes:
                     raise SystemExit(f"test-outcomes: {path}: two outcomes for {name}")
                 outcomes[name] = m.group(2)

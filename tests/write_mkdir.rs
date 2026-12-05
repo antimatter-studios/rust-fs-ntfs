@@ -1,7 +1,7 @@
 //! Tests for `write::mkdir` (W3 MVP — parent must have resident-only
 //! `$INDEX_ROOT`).
 
-mod common;
+use crate::common;
 
 use fs_ntfs::write;
 use ntfs::Ntfs;
@@ -12,7 +12,7 @@ const BASIC_IMG: &str = "test-disks/ntfs-basic.img";
 
 fn working_copy(tag: &str) -> String {
     let dst = common::temp_image_path(format!("mkdir_{tag}"));
-    std::fs::copy(BASIC_IMG, &dst).expect("copy");
+    common::copy_sparse(BASIC_IMG, &dst).expect("copy");
     dst
 }
 

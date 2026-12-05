@@ -14,6 +14,9 @@ NAME="$(basename "$0" .sh)"
 REPO="$(cd "$(dirname "$0")/../.." && pwd -P)"
 CRATE="$(sed -n 's/^name *= *"\(.*\)"/\1/p' "$REPO/Cargo.toml" | head -n 1)"
 
+# shellcheck source=scripts/test-image-io.sh
+source "$REPO/scripts/test-image-io.sh"
+
 passed=0
 fails=0
 ok() { passed=$((passed + 1)); }

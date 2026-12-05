@@ -2,7 +2,7 @@
 //! attribute to mutate safely is `$VOLUME_NAME` on record 3 — changing
 //! its value renames the volume label, which upstream reads back.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::attr_resize::{resize_resident_value, set_resident_value};
@@ -15,7 +15,7 @@ const BASIC_IMG: &str = "test-disks/ntfs-basic.img";
 
 fn working_copy(tag: &str) -> String {
     let dst = common::temp_image_path(format!("attr_resize_{tag}"));
-    std::fs::copy(BASIC_IMG, &dst).expect("copy");
+    common::copy_sparse(BASIC_IMG, &dst).expect("copy");
     dst
 }
 

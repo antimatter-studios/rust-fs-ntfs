@@ -1,6 +1,5 @@
 //! Contract for the independent expected-state model, without a disk or driver.
-#[path = "op_sequence_model/model.rs"]
-mod model;
+use crate::op_sequence_readback::runner::model;
 
 use model::{Error, Model, MAX_FILE_BYTES, NEED_EA};
 

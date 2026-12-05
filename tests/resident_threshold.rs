@@ -20,7 +20,7 @@
 //!                   same N bytes, byte-for-byte, regardless of whether
 //!                   the driver chose resident or non-resident layout.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::facade::Filesystem;

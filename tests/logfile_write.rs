@@ -20,22 +20,23 @@ use fs_ntfs::logfile_replay::{plan, Plan};
 use fs_ntfs::logfile_write::{append_resident_update, ResidentUpdate};
 use fs_ntfs::mft_io::{self, BootParams};
 use sha2::{Digest, Sha256};
+use std::io::Read;
+use std::process::Stdio;
+
+use crate::common;
 
 const IMAGE: &str = "test-disks/windows-interrupted-1.img.gz";
 const IMAGE_SHA256: &str = "c45659e95104eca5f793c3f21061f42705a01783e62d1c7a46c63e4089db0b9a";
 
-/// The partition, in memory: nothing here writes to it.
-struct Image(Vec<u8>);
+/// The partition, decompressed to a sparse file on disk: nothing here
+/// writes to it, and a write is refused.
+struct Image(common::ScratchVolume);
 
 impl BlockIo for Image {
     fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
-        let at = usize::try_from(offset).map_err(|e| e.to_string())?;
-        let src = self
-            .0
-            .get(at..at + buf.len())
-            .ok_or_else(|| format!("read of {} bytes at {offset:#x} past the image", buf.len()))?;
-        buf.copy_from_slice(src);
-        Ok(())
+        self.0
+            .read_exact_at(offset, buf)
+            .map_err(|e| format!("read of {} bytes at {offset:#x}: {e}", buf.len()))
     }
     fn write_all_at(&mut self, offset: u64, _: &[u8]) -> Result<(), String> {
         Err(format!(
@@ -43,22 +44,45 @@ impl BlockIo for Image {
         ))
     }
     fn size(&self) -> u64 {
-        self.0.len() as u64
+        self.0.len()
+    }
+}
+
+/// The bytes `gzip` streams, hashed as they pass, so the capture is checked
+/// without being held.
+struct Hashing<R> {
+    inner: R,
+    digest: Sha256,
+}
+
+impl<R: Read> Read for Hashing<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.inner.read(buf)?;
+        self.digest.update(&buf[..count]);
+        Ok(count)
     }
 }
 
 fn image() -> Image {
-    let out = std::process::Command::new("gzip")
+    let mut gzip = std::process::Command::new("gzip")
         .args(["-dc", IMAGE])
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .expect("install gzip to read the Windows captures");
+    let mut stream = Hashing {
+        inner: gzip.stdout.take().expect("gzip's output"),
+        digest: Sha256::new(),
+    };
+    let volume = common::ScratchVolume::from_reader("logfile-write", &mut stream);
+    let out = gzip.wait_with_output().expect("wait for gzip");
     assert!(out.status.success(), "gzip -dc {IMAGE}: {:?}", out.stderr);
     assert_eq!(
-        format!("{:x}", Sha256::digest(&out.stdout)),
+        format!("{:x}", stream.digest.finalize()),
         IMAGE_SHA256,
         "{IMAGE} is not the captured partition"
     );
-    Image(out.stdout)
+    Image(volume)
 }
 
 fn replay(img: &mut Image, params: &BootParams, log: &[u8]) -> Plan {

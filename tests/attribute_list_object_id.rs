@@ -11,7 +11,7 @@
 //! where it is, and `$Extend\$ObjId:$O` to be keyed by the id while the
 //! file has it and not after.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};

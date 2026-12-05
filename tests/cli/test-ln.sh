@@ -133,7 +133,7 @@ check "ln through --offset wrote nothing before the volume" \
 refused() {
     local status="$1" pattern="$2"
     shift 2
-    cp "$img" "$SANDBOX/before.img"
+    copy_image "$img" "$SANDBOX/before.img"
     fs.ntfs "$img" ln "$@" >"$SANDBOX/x.out" 2>"$SANDBOX/x.err"
     local rc=$?
     check "ln $* exits $status (got $rc: $(cat "$SANDBOX/x.err"))" test "$rc" -eq "$status"
@@ -189,7 +189,7 @@ check "/max.txt's record counts 1024 links" \
 refused 1 '1024 links' /max.txt /max-2.txt
 
 # The usage errors: exit 2, nothing on stdout.
-cp "$img" "$SANDBOX/before.img"
+copy_image "$img" "$SANDBOX/before.img"
 fs.ntfs "$img" ln /a2.txt >"$SANDBOX/u.out" 2>/dev/null
 check "ln without PATH is a usage error" test $? -eq 2
 check "ln without PATH prints nothing on stdout" test ! -s "$SANDBOX/u.out"

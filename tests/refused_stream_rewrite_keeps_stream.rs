@@ -9,7 +9,7 @@
 //! gone: a refused write that deleted the data it was only meant to
 //! replace.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::AttrType;
 use fs_ntfs::bitmap;

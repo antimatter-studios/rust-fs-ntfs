@@ -1,7 +1,7 @@
 //! Tests for `write::write_named_stream_resident` + `delete_named_stream`
 //! (W4.1 — Alternate Data Streams).
 
-mod common;
+use crate::common;
 
 use fs_ntfs::write;
 use ntfs::{Ntfs, NtfsAttributeType, NtfsReadSeek};
@@ -12,7 +12,7 @@ const BASIC_IMG: &str = "test-disks/ntfs-basic.img";
 
 fn working_copy(tag: &str) -> String {
     let dst = common::temp_image_path(format!("ads_{tag}"));
-    std::fs::copy(BASIC_IMG, &dst).expect("copy");
+    common::copy_sparse(BASIC_IMG, &dst).expect("copy");
     dst
 }
 

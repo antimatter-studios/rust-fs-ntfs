@@ -9,7 +9,7 @@
 //! every stream back, `check_io` reports the volume clean, and the list is
 //! checked to name every attribute where it is.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::bitmap;

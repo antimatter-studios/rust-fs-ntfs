@@ -3,7 +3,7 @@
 
 #![allow(unused_unsafe)]
 
-mod common;
+use crate::common;
 
 use fs_ntfs::{fs_ntfs_mount, fs_ntfs_readlink, fs_ntfs_stat, fs_ntfs_umount, write};
 use std::ffi::CString;
@@ -33,7 +33,7 @@ struct FsNtfsAttr {
 
 fn working_copy(tag: &str) -> String {
     let dst = common::temp_image_path(format!("readlink_{tag}"));
-    std::fs::copy(BASIC_IMG, &dst).expect("copy");
+    common::copy_sparse(BASIC_IMG, &dst).expect("copy");
     dst
 }
 

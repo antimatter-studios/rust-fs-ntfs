@@ -841,7 +841,10 @@ mod tests {
 
     use crate::block_io::BlockIo;
     use crate::data_runs::DataRun;
+    use crate::test_image::ScratchVolume;
 
+    // A 2 KiB toy device holding one non-resident `$MFT:$Bitmap`; it holds
+    // no volume image. Formatted volumes use `ScratchVolume`, on disk.
     struct MemDev {
         buf: Vec<u8>,
     }
@@ -883,9 +886,9 @@ mod tests {
     /// be built by hand to be exercised at all. Everything below goes
     /// through the real `locate_io`, so the layout under test is the one
     /// a foreign volume would hand us.
-    fn resident_bitmap_volume(bitmap_bytes: &[u8]) -> MemDev {
+    fn resident_bitmap_volume(bitmap_bytes: &[u8]) -> ScratchVolume {
         const SIZE: u64 = 64 * 1024 * 1024;
-        let mut dev = MemDev::new(SIZE as usize);
+        let mut dev = ScratchVolume::new("mft-bitmap", SIZE);
         crate::mkfs::format_filesystem(&mut dev as &mut dyn BlockIo, SIZE, 4096, 4096, None, None)
             .expect("format_filesystem");
 
@@ -911,7 +914,7 @@ mod tests {
     /// the `MftBitmap` `locate_io` derives from it. Both halves are needed:
     /// the resident layout addresses `$MFT`'s record, so the reads and the
     /// writes below are real I/O against `dev`.
-    fn resident_bm(bytes: &[u8]) -> (MemDev, MftBitmap) {
+    fn resident_bm(bytes: &[u8]) -> (ScratchVolume, MftBitmap) {
         let mut dev = resident_bitmap_volume(bytes);
         let bm_val = locate_io(&mut dev).expect("locate resident $MFT:$Bitmap");
         (dev, bm_val)

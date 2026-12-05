@@ -9,7 +9,7 @@
 //! crate's own reader scans the whole record, which is why nothing here
 //! noticed.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io;
 use fs_ntfs::block_io::{BlockIo, PathIo};

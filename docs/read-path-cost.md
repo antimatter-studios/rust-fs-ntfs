@@ -164,7 +164,7 @@ repeat.
 ## How to take the measurement again
 
 ```sh
-cargo test --release --test read_path_cost -- --nocapture
+cargo test --profile test-opt --test main -- read_path_cost:: --nocapture
 ```
 
 It skips without fixtures. Build them with

@@ -3,7 +3,7 @@
 //! The fixture builder calls NtSetEaFile with the same two entries and zero,
 //! one or two FILE_NEED_EA flags. No image is checked into the repository.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::ea_io::{self, Ea};
 use ntfs::{NtfsAttributeType, NtfsReadSeek};

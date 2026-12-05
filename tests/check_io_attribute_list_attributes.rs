@@ -1,6 +1,6 @@
 //! One field of one Windows-authored list entry is changed per copy (#821).
 //! CI mounts these exact copies and requires Windows chkdsk to find damage.
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};
@@ -25,7 +25,7 @@ fn copy(tag: &str) -> (PathBuf, u64, Vec<u8>) {
         "run test-disks/build-windows-native-read-fixtures.ps1 on Windows"
     );
     let img = image(tag);
-    std::fs::copy(fixture, &img).unwrap();
+    common::copy_sparse_oracle_image(fixture, &img).expect("copy the fixture");
     let mut io = PathIo::open_ro(&img).unwrap();
     let base = write::resolve_path_to_record_number_io(&mut io, "/many.bin").unwrap();
     let list = read::read_attribute_value(&mut io, base, AttrType::AttributeList, None).unwrap();

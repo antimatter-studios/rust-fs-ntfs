@@ -9,7 +9,7 @@
 //! host as one path component full of backslashes. Each side round-tripped
 //! only with itself.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::mkfs::format_filesystem;

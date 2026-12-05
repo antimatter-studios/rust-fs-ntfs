@@ -12,7 +12,7 @@
 //! `win-format-win-write-views-mac-write-views-win-chkdsk` also grade
 //! insertions into indexes Windows itself spilled, with chkdsk.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::fsck;
@@ -20,7 +20,6 @@ use fs_ntfs::view_index::{self, OBJID_INDEX, OBJID_PATH, REPARSE_INDEX, REPARSE_
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 const NAME: &str = "windows-interrupted-quota.recovered";
 const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
@@ -28,13 +27,8 @@ const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 
 fn unpack() -> String {
     let path = common::temp_image_path(format!("view_index_spilled_{}", NAME.replace('.', "_")));
-    let out = File::create(&path).expect("create image copy");
-    let status = Command::new("gzip")
-        .args(["-dc", &format!("test-disks/{NAME}.img.gz")])
-        .stdout(Stdio::from(out))
-        .status()
-        .expect("run gzip");
-    assert!(status.success(), "decompress test-disks/{NAME}.img.gz");
+    common::unpack_gzip_sparse(format!("test-disks/{NAME}.img.gz"), &path)
+        .unwrap_or_else(|error| panic!("decompress test-disks/{NAME}.img.gz: {error}"));
     path
 }
 

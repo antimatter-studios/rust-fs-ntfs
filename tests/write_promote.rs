@@ -1,7 +1,7 @@
 //! Tests for W2.2 promotion (resident → non-resident) and the
 //! high-level `write_file_contents` dispatcher.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::write;
 use ntfs::{Ntfs, NtfsAttributeType, NtfsReadSeek};
@@ -12,7 +12,7 @@ const BASIC_IMG: &str = "test-disks/ntfs-basic.img";
 
 fn working_copy(tag: &str) -> String {
     let dst = common::temp_image_path(format!("promote_{tag}"));
-    std::fs::copy(BASIC_IMG, &dst).expect("copy");
+    common::copy_sparse(BASIC_IMG, &dst).expect("copy");
     dst
 }
 
@@ -125,7 +125,7 @@ fn promote_with_large_content() {
 fn promote_rejects_already_nonresident() {
     let img = working_copy("already_nonres");
     let lg = common::temp_image_path("promote_already_nonres_src");
-    std::fs::copy("test-disks/ntfs-large-file.img", &lg).unwrap();
+    common::copy_sparse("test-disks/ntfs-large-file.img", &lg).unwrap();
     let err =
         write::promote_resident_data_to_nonresident(Path::new(&lg), "/big.bin", b"xx").unwrap_err();
     assert!(err.contains("non-resident"), "{err:?}");

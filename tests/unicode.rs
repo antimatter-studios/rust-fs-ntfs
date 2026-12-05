@@ -1,7 +1,7 @@
 //! unicode fixture: filenames covering three UTF-16 ranges — BMP Latin,
 //! CJK, and astral (emoji via surrogate pair).
 
-mod common;
+use crate::common;
 
 const IMG: &str = "test-disks/ntfs-unicode.img";
 

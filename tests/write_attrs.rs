@@ -1,6 +1,6 @@
 //! Round-trip tests for `write::set_file_attributes`.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::write::{self, file_attr, FileAttributesChange};
 use ntfs::structured_values::NtfsStandardInformation;
@@ -11,7 +11,7 @@ const BASIC_IMG: &str = "test-disks/ntfs-basic.img";
 
 fn working_copy(tag: &str) -> String {
     let dst = common::temp_image_path(format!("write_attrs_{tag}"));
-    std::fs::copy(BASIC_IMG, &dst).expect("copy");
+    common::copy_sparse(BASIC_IMG, &dst).expect("copy");
     dst
 }
 

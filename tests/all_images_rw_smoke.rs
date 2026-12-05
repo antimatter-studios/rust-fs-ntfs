@@ -8,7 +8,7 @@
 
 #![allow(unused_unsafe)]
 
-mod common;
+use crate::common;
 
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -99,7 +99,7 @@ fn run_round_trip(image_basename: &str) {
         return;
     }
     let scratch = common::temp_image_path(format!("smoke_{image_basename}"));
-    std::fs::copy(&src, &scratch).expect("copy fixture to scratch");
+    common::copy_sparse(&src, &scratch).expect("copy fixture to scratch");
 
     let result = std::panic::catch_unwind(|| {
         let f = std::fs::OpenOptions::new()

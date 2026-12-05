@@ -10,7 +10,7 @@
 //! CI without root, so that comparison is tested over `stat` values.
 #![cfg(all(feature = "plan-file", unix))]
 
-mod common;
+use crate::common;
 
 use std::fs::File;
 use std::path::{Path, PathBuf};

@@ -3416,31 +3416,11 @@ mod tests {
 
     // --- root $I30 shape by MFT record size (#436) -------------------------
 
-    struct MemDev {
-        buf: Vec<u8>,
-    }
+    use crate::test_image::ScratchVolume;
 
-    impl crate::block_io::BlockIo for MemDev {
-        fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
-            let off = offset as usize;
-            buf.copy_from_slice(&self.buf[off..off + buf.len()]);
-            Ok(())
-        }
-        fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), String> {
-            let off = offset as usize;
-            self.buf[off..off + buf.len()].copy_from_slice(buf);
-            Ok(())
-        }
-        fn size(&self) -> u64 {
-            self.buf.len() as u64
-        }
-    }
-
-    fn formatted_with_records(record_size: u32) -> MemDev {
+    fn formatted_with_records(record_size: u32) -> ScratchVolume {
         const SIZE: u64 = 64 * 1024 * 1024;
-        let mut dev = MemDev {
-            buf: vec![0u8; SIZE as usize],
-        };
+        let mut dev = ScratchVolume::new("mkfs", SIZE);
         format_filesystem(
             &mut dev as &mut dyn BlockIo,
             SIZE,
@@ -3454,7 +3434,7 @@ mod tests {
     }
 
     /// Every name in the root directory, read by the upstream `ntfs` crate.
-    fn upstream_root_names(dev: &mut MemDev) -> Vec<String> {
+    fn upstream_root_names(dev: &mut ScratchVolume) -> Vec<String> {
         use ntfs::Ntfs;
         let mut reader = crate::block_io::IoReadSeek::new(dev);
         let mut ntfs = Ntfs::new(&mut reader).expect("Ntfs::new");
@@ -3549,9 +3529,7 @@ mod tests {
         const SIZE: u64 = 64 * 1024 * 1024;
         for cluster in [512u32, 1024, 4096, 16384] {
             let plan = plan_format(SIZE, cluster, 4096, Some("PLAN"), Some(0x698)).expect("plan");
-            let mut dev = MemDev {
-                buf: vec![0u8; SIZE as usize],
-            };
+            let mut dev = ScratchVolume::new("mkfs", SIZE);
             format_with_plan(&mut dev as &mut dyn BlockIo, &plan).expect("format_with_plan");
 
             let mut reader = crate::block_io::IoReadSeek::new(&mut dev);
@@ -3634,12 +3612,11 @@ mod tests {
         const SIZE: u64 = 64 * 1024 * 1024;
         let mut plan = plan_format(SIZE, 4096, 4096, None, Some(1)).expect("plan");
         plan.mftmirr_lcn += 1;
-        let mut dev = MemDev {
-            buf: vec![0u8; SIZE as usize],
-        };
+        let mut dev = ScratchVolume::new("mkfs", SIZE);
+        let before = dev.snapshot();
         let err = format_with_plan(&mut dev as &mut dyn BlockIo, &plan).expect_err("refused");
         assert!(err.to_string().contains("plan again"), "{err}");
-        assert!(dev.buf.iter().all(|&b| b == 0), "nothing written");
+        assert!(dev.matches(&before), "nothing written");
     }
 
     /// `format_filesystem` keeps a label to the 32 UTF-16 code units
@@ -3647,9 +3624,8 @@ mod tests {
     #[test]
     fn format_filesystem_refuses_a_label_volume_name_cannot_hold() {
         const SIZE: u64 = 64 * 1024 * 1024;
-        let mut dev = MemDev {
-            buf: vec![0u8; SIZE as usize],
-        };
+        let mut dev = ScratchVolume::new("mkfs", SIZE);
+        let before = dev.snapshot();
         let long = "x".repeat(MAX_LABEL_UNITS + 1);
         let err = format_filesystem(
             &mut dev as &mut dyn BlockIo,
@@ -3661,6 +3637,6 @@ mod tests {
         )
         .expect_err("refused");
         assert!(err.to_string().contains("UTF-16 code units"), "{err}");
-        assert!(dev.buf.iter().all(|&b| b == 0), "nothing written");
+        assert!(dev.matches(&before), "nothing written");
     }
 }

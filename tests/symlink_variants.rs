@@ -12,7 +12,7 @@
 //! responsibility on macOS/Windows; the driver's job is to store and
 //! retrieve them faithfully.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::facade::{FileType, Filesystem};

@@ -8,7 +8,7 @@
 //! volume this crate wrote them on in the Windows matrix
 //! (`mac-format-mac-symlink-win-chkdsk`, `mac-format-mac-objid-win-chkdsk`).
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::PathIo;
 use fs_ntfs::view_index::{self, OBJID_INDEX, OBJID_PATH, REPARSE_INDEX, REPARSE_PATH};
@@ -21,7 +21,7 @@ const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
 
 fn working_copy(tag: &str) -> String {
     let dst = common::temp_image_path(format!("extend_view_{tag}"));
-    std::fs::copy(BASIC_IMG, &dst).expect("copy");
+    common::copy_sparse(BASIC_IMG, &dst).expect("copy");
     dst
 }
 

@@ -8,7 +8,7 @@
 //! aborts the process at that point: no destructor runs, as none would for
 //! a SIGKILL or a power cut.
 
-mod common;
+use crate::common;
 
 use sha2::{Digest, Sha256};
 use std::path::Path;

@@ -276,29 +276,32 @@ pub(crate) fn scan_allocation_slack_io<T: crate::block_io::BlockIo + ?Sized>(
 mod tests {
     use super::*;
 
-    struct ZeroDev(Vec<u8>);
+    /// A read-only device over a volume kept on disk.
+    struct ZeroDev(crate::test_image::ScratchVolume);
+
+    impl ZeroDev {
+        /// `length` zero bytes.
+        fn new(length: u64) -> Self {
+            Self(crate::test_image::ScratchVolume::new("index-slack", length))
+        }
+    }
 
     impl crate::block_io::BlockIo for ZeroDev {
         fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
-            let start = offset as usize;
-            let src = self
-                .0
-                .get(start..start + buf.len())
-                .ok_or_else(|| "read past end".to_string())?;
-            buf.copy_from_slice(src);
-            Ok(())
+            crate::block_io::BlockIo::read_exact_at(&mut self.0, offset, buf)
+                .map_err(|_| "read past end".to_string())
         }
         fn write_all_at(&mut self, _offset: u64, _buf: &[u8]) -> Result<(), String> {
             Err("read-only".to_string())
         }
         fn size(&self) -> u64 {
-            self.0.len() as u64
+            crate::block_io::BlockIo::size(&self.0)
         }
     }
 
     #[test]
     fn bridge_refuses_a_volume_without_checked_geometry() {
-        let mut dev = ZeroDev(vec![0u8; 1 << 20]);
+        let mut dev = ZeroDev::new(1 << 20);
         let budget = SlackBudget {
             max_offsets: 64,
             max_candidates: 4,
@@ -368,10 +371,10 @@ mod tests {
         let block_offset = 2048 + 64;
         let block0 = indx_block(0, 0x40, block_offset, &gone);
         let block1 = indx_block(8, 0x40, 0, &[]);
-        let mut dev = ZeroDev(vec![0u8; 420 * 512]);
-        dev.0[100 * 512..100 * 512 + 2048].copy_from_slice(&block0[..2048]);
-        dev.0[300 * 512..300 * 512 + 2048].copy_from_slice(&block0[2048..]);
-        dev.0[400 * 512..400 * 512 + 4096].copy_from_slice(&block1);
+        let mut dev = ZeroDev::new(420 * 512);
+        dev.0.write(100 * 512, &block0[..2048]);
+        dev.0.write(300 * 512, &block0[2048..]);
+        dev.0.write(400 * 512, &block1);
 
         let blocks = scan_allocation_slack_io(&mut dev, &ia, WIDE).unwrap();
         assert_eq!(blocks.len(), 2);
@@ -397,8 +400,7 @@ mod tests {
         assert_eq!(device, 300 * 512 + 64);
         // The device bytes at that offset, read without the scanner, are
         // the entry itself.
-        let at = device as usize;
-        assert_eq!(&dev.0[at..at + gone.len()], &gone[..]);
+        assert_eq!(dev.0.read(device, gone.len()), gone);
         assert_eq!(first.device_offset(2047), Some(100 * 512 + 2047));
         assert_eq!(first.device_offset(4096), None);
         assert!(second.scan.candidates.is_empty());

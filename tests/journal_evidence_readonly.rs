@@ -19,7 +19,7 @@
 //!   bytes as the replay `fsck` writes to a copy, which that file grades
 //!   against Windows' recovered metadata record for record.
 
-mod common;
+use crate::common;
 
 use fs_core::BlockRead;
 use fs_ntfs::evidence::{
@@ -32,7 +32,6 @@ use fs_ntfs::volume::Volume;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::Command;
 
 const USN_IMG: &str = "test-disks/ntfs-usnjrnl.img";
 const USN_QUERY: &str = "test-disks/ntfs-usnjrnl.query.txt";
@@ -191,22 +190,28 @@ fn the_change_journal_reads_as_fsutil_reported_from_a_read_only_device() {
     );
 }
 
-/// The capture, decompressed to a scratch file, never held whole.
-fn unpack(name: &str) -> String {
-    let path = common::temp_image_path(name.replace('.', "_"));
-    let out = std::fs::File::create(&path).expect("create the image copy");
-    let status = Command::new("gzip")
-        .args(["-dc", &format!("test-disks/{name}.img.gz")])
-        .stdout(std::process::Stdio::from(out))
-        .status()
-        .expect("run gzip");
-    assert!(status.success(), "decompress test-disks/{name}.img.gz");
+fn unpack(name: &str, path: &str) {
+    common::unpack_gzip_sparse(format!("test-disks/{name}.img.gz"), path)
+        .unwrap_or_else(|error| panic!("decompress test-disks/{name}.img.gz: {error}"));
     assert_eq!(
-        std::fs::metadata(&path).unwrap().len(),
+        std::fs::metadata(path).unwrap().len(),
         133_103_616,
         "{name} is the captured partition"
     );
-    path
+}
+
+// Both readers use the same immutable capture. The on-disk fsck replay
+// still writes its own private copy.
+static INTERRUPTED: [std::sync::OnceLock<String>; CAPTURES.len()] =
+    [const { std::sync::OnceLock::new() }; CAPTURES.len()];
+
+fn interrupted_capture(index: usize) -> &'static str {
+    INTERRUPTED[index].get_or_init(|| {
+        let name = format!("windows-interrupted-{}", CAPTURES[index]);
+        let path = common::shared_temp_image_path(&name);
+        unpack(&name, &path);
+        path
+    })
 }
 
 /// Windows' manifest: path -> (size, SHA-256).
@@ -261,9 +266,8 @@ fn workload<D: BlockRead>(volume: &Volume<D>) -> BTreeMap<String, (u64, String)>
 
 #[test]
 fn the_log_windows_left_is_walked_from_a_read_only_device() {
-    for capture in CAPTURES {
-        let path = unpack(&format!("windows-interrupted-{capture}"));
-        let device = Image::open(&path).unwrap();
+    for (index, capture) in CAPTURES.into_iter().enumerate() {
+        let device = Image::open(interrupted_capture(index)).unwrap();
         assert!(
             logfile_state(&device).unwrap().needs_replay(),
             "{capture}: the log holds no work"
@@ -276,19 +280,16 @@ fn the_log_windows_left_is_walked_from_a_read_only_device() {
                 .all(|pair| pair[0].view.lsn < pair[1].view.lsn),
             "{capture}: the walk is not in LSN order"
         );
-        drop(device);
-        std::fs::remove_file(&path).unwrap();
     }
 }
 
 #[test]
 fn a_replay_held_in_memory_reaches_what_windows_recovered_and_writes_nothing() {
-    for capture in CAPTURES {
-        let name = format!("windows-interrupted-{capture}");
-        let path = unpack(&name);
-        let before = common::image_digest(&path).unwrap();
+    for (index, capture) in CAPTURES.into_iter().enumerate() {
+        let path = interrupted_capture(index);
+        let before = common::image_digest(path).unwrap();
 
-        let replayed = replay_logfile_in_memory(Image::open(&path).unwrap())
+        let replayed = replay_logfile_in_memory(Image::open(path).unwrap())
             .unwrap_or_else(|error| panic!("{capture}: replay: {error}"));
         let report = replayed.report().cloned().expect("a replay ran");
         assert!(report.records > 0, "{capture}: {report:?}");
@@ -300,7 +301,7 @@ fn a_replay_held_in_memory_reaches_what_windows_recovered_and_writes_nothing() {
 
         // The same bytes the replay fsck writes to a copy.
         let copy = common::temp_image_path(format!("evidence-{capture}"));
-        std::fs::copy(&path, &copy).unwrap();
+        common::copy_sparse(path, &copy).unwrap();
         let written = fsck::replay_logfile(&copy)
             .unwrap_or_else(|error| panic!("{capture}: fsck replay: {error}"));
         assert_eq!(written, report, "{capture}");
@@ -315,17 +316,17 @@ fn a_replay_held_in_memory_reaches_what_windows_recovered_and_writes_nothing() {
         assert_eq!(workload(&volume), manifest(capture), "{capture}");
 
         assert_eq!(
-            common::image_digest(&path).unwrap(),
+            common::image_digest(path).unwrap(),
             before,
             "{capture}: the device changed"
         );
-        std::fs::remove_file(&path).unwrap();
     }
 }
 
 #[test]
 fn a_clean_log_replays_to_the_device_unchanged() {
-    let recovered = unpack("windows-interrupted-1.recovered");
+    let recovered = common::temp_image_path("journal-evidence-recovered");
+    unpack("windows-interrupted-1.recovered", &recovered);
     let replayed = replay_logfile_in_memory(Image::open(&recovered).unwrap()).unwrap();
     assert!(replayed.report().is_none());
     assert!(replayed.changed_ranges().is_empty());

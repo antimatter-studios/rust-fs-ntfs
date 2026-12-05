@@ -11,7 +11,7 @@ for fixture in ntfs-attrlist ntfs-stat; do
             finish
         fi
     done
-    cp "$img" "$SANDBOX/before.img"
+    copy_image "$img" "$SANDBOX/before.img"
     cut -f1 "$oracle" | LC_ALL=C sort -u >"$SANDBOX/paths"
     while IFS= read -r item; do
         fs.ntfs "$img" streams "$item" >"$SANDBOX/out" 2>"$SANDBOX/err"

@@ -5,7 +5,7 @@
 //! over-long names, rmdir on non-empty/non-dir, unlink of missing/dir, etc.
 //! Self-generating volumes; each op is checked on a fresh format.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::mkfs::format_filesystem;

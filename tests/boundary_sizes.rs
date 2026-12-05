@@ -12,7 +12,7 @@
 //! largest size `write_resident_contents` accepts. One byte over must be
 //! rejected by the resident path and require promotion.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::mkfs::format_filesystem;

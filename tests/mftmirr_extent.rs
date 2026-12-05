@@ -24,7 +24,7 @@
 //! declared length and the records actually written agree, which holds
 //! whichever of the two the formatter is later decided to be right.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::AttrType;
 use fs_ntfs::block_io::{BlockIo, PathIo};

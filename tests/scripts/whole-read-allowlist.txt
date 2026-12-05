@@ -1,10 +1,34 @@
 # Exact path:line:call # reason; only files smaller than 1 MiB by construction belong here.
+# The same form names an in-memory device (`struct Name`) or a buffer above 1 MiB (`vec![...]`),
+# written without spaces as the guard prints it; only a toy device or a payload that is not a volume belongs here.
 src/cli/ntfs/device.rs:186:std::fs::read(&file) # The rehearsal source is exactly 4096 generated pattern bytes.
 src/rescue.rs:1862:std::fs::read(&at) # The archive holds a 64 KiB Sectored source plus fixed-size framing, below 70 KiB.
 src/rescue.rs:1874:std::fs::read(&at) # The refused archive is the same bounded archive, below 70 KiB.
 tests/repair_journal_location.rs:158:std::fs::read(&taken) # The destination is seeded with the fixed 20-byte string "someone else's bytes".
 tests/repair_plan_copy.rs:397:std::fs::read(&source) # This test's source_bytes() builds exactly SIZE = 4096 bytes.
 tests/repair_plan_copy.rs:403:std::fs::read(&target) # The copy-repair uses a SIZE = 4096 byte source and only in-bounds four-byte writes.
-tests/rescue_export.rs:179:fs::read(&image) # The refused destination is the fixed 12-byte string "already here".
-tests/rescue_export.rs:209:fs::read(&image) # The destination holds the fixed 25-byte string "created during the export".
-tests/rescue_scan.rs:639:std::fs::read(&existing) # The refused destination is the fixed 14-byte string "not an archive".
+tests/rescue_export.rs:191:fs::read(&image) # The refused destination is the fixed 12-byte string "already here".
+tests/rescue_export.rs:221:fs::read(&image) # The destination holds the fixed 25-byte string "created during the export".
+tests/rescue_scan.rs:646:std::fs::read(&existing) # The refused destination is the fixed 14-byte string "not an archive".
+fuzz/shared/walk.rs:15:structBytes # Holds one fuzz input or one committed record or boot-sector seed, never a volume; volume seeds go through ImageBytes on disk.
+src/block_io.rs:373:structMemDev # IoReadSeek tests hold at most eleven literal bytes.
+tests/deprecated_names.rs:11:structImage # An 8 KiB zeroed toy device that only shows the deprecated names still resolve.
+tests/repair_plan_copy.rs:61:structStoppingTarget # The copy target holds SIZE = 4096 bytes from source_bytes().
+tests/repair_plan_source.rs:6:structReadOnlySource # The plan source is a fixed 1 KiB buffer.
+tests/repair_plan_unit.rs:8:structReadOnlyDevice # The device is a fixed 32-byte buffer.
+tests/attribute_list_creation.rs:325:vec![1u8;2*VOL_SIZEasusize] # The stream payload a volume cannot hold, refused before any write; it is data, not a volume.
+tests/errno_kinds.rs:53:vec![0x5Au8;2*VOL_SIZEasusize] # The file payload a volume cannot hold, refused with ENOSPC; it is data, not a volume.
+tests/op_sequence_generator.rs:162:vec![b'';4*1024*1024+1] # One byte over the replay decoder's 4 MiB input cap, to prove the cap; it is JSON input, not a volume.
+tests/read_run_bounds.rs:62:vec![OFF_VOLUME_FILL;(DEVICE_SIZE-VOL_SIZE)asusize] # The 8 MiB marker written once past the volume's end of an on-disk image; the volume stays on disk.
+tests/refused_stream_rewrite_keeps_stream.rs:107:vec![1u8;2*VOL_SIZEasusize] # The stream payload a volume cannot hold, refused before any write; it is data, not a volume.
+tests/sparse_write.rs:275:vec![0u8;64*cs] # The file's 64-cluster contents, written to an on-disk volume; it is data, not a volume.
+src/bitmap.rs:746:structMemDev # A toy device of at most 32 KiB modelling one $Bitmap and its neighbouring clusters.
+src/fs_core_bridge.rs:80:structInMemoryFsCore # A toy device of at most 4 KiB for the fs-core bridge's short-read test; it holds no volume.
+src/fsck.rs:2276:structMemDev # The IoReader tests' device of 3 to 64 bytes; every formatted volume there is a ScratchVolume.
+src/idx_block.rs:786:structMemDev # A toy device of at most 55 KiB holding one INDX block.
+src/mft_bitmap.rs:848:structMemDev # A 2 KiB toy device holding one non-resident $MFT:$Bitmap.
+src/mft_io.rs:1244:structMemDev # A 4 KiB toy device holding one synthetic boot sector.
+tests/repair_plan_file.rs:33:structMemDev # A 79-byte toy device, too short to hold a boot sector's serial number.
+tests/layers_conformance.rs:31:structMemory # Moves to SourceDriver over a ScratchVolume once rust-fs-core 0.5.2 ships it; that change removes this line.
+tests/layers_conformance.rs:69:structOwned # Moves to SourceDriver over a ScratchVolume once rust-fs-core 0.5.2 ships it; that change removes this line.
+tests/layers_conformance.rs:98:vec![0;SIZE] # Moves to SourceDriver over a ScratchVolume once rust-fs-core 0.5.2 ships it; that change removes this line.

@@ -1,6 +1,6 @@
 //! Generated integration-test images must be isolated and panic-safe.
 
-mod common;
+use crate::common;
 
 use std::fs;
 use std::path::Path;
@@ -152,6 +152,50 @@ fn generated_image_names_are_unique_and_worker_exit_cleans_them() {
             "worker exit did not clean temporary image: {path}"
         );
     }
+}
+
+/// A file a test writes beside its generated image, named after it, goes
+/// when the image goes: an export's `<image>.img`, an incomplete export's
+/// `<image>.missing.txt`, an unfinished `<image>.partial`. Only the image
+/// itself used to be removed, and the full suite left
+/// `_cli_rescue_*.ntrescue_*.img.img` and `.missing.txt` files in
+/// `test-disks/`. A file whose name merely starts with the image's, without
+/// the dot, is not the image's and stays.
+#[test]
+fn worker_exit_cleans_files_named_after_its_generated_image() {
+    let worker = std::thread::spawn(|| {
+        let path = common::temp_image_path("sidecar_probe");
+        fs::write(&path, b"probe").expect("create sidecar probe image");
+        let beside: Vec<String> = [".img", ".missing.txt", ".partial"]
+            .iter()
+            .map(|suffix| format!("{path}{suffix}"))
+            .collect();
+        for file in &beside {
+            fs::write(file, b"probe").expect("create file beside the image");
+        }
+        let unrelated = format!("{path}0");
+        fs::write(&unrelated, b"probe").expect("create unrelated file");
+        (path, beside, unrelated)
+    });
+    let (path, beside, unrelated) = worker.join().expect("sidecar worker panicked");
+
+    let left: Vec<&String> = std::iter::once(&path)
+        .chain(&beside)
+        .filter(|file| Path::new(file).exists())
+        .collect();
+    let unrelated_kept = Path::new(&unrelated).exists();
+    let _ = fs::remove_file(&unrelated);
+    for file in &left {
+        let _ = fs::remove_file(file);
+    }
+    assert!(
+        left.is_empty(),
+        "worker exit left files named after its image: {left:?}"
+    );
+    assert!(
+        unrelated_kept,
+        "worker exit removed a file that only shares the image's prefix: {unrelated}"
+    );
 }
 
 #[test]

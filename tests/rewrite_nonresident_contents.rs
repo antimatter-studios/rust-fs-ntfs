@@ -7,7 +7,7 @@
 //! save of any file over roughly 700 bytes failed, through the Rust API,
 //! the facade and the C ABI alike.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::AttrType;
 use fs_ntfs::block_io::{BlockIo, PathIo};

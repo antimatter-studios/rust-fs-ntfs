@@ -1,6 +1,6 @@
 //! ads fixture: file with two named $DATA streams (author, summary).
 
-mod common;
+use crate::common;
 
 use ntfs::{NtfsAttributeType, NtfsReadSeek};
 

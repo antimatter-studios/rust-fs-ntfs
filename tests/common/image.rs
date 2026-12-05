@@ -169,6 +169,35 @@ pub fn copy_sparse_portable(
     sparse_copy_impl(source.as_ref(), destination.as_ref(), false)
 }
 
+/// Replace a disposable oracle image and report the payload sent to disk.
+pub fn copy_sparse_oracle_image(
+    source: impl AsRef<Path>,
+    destination: impl AsRef<Path>,
+) -> io::Result<u64> {
+    let mut source = File::open(source)?;
+    let length = source.metadata()?.len();
+    let path = destination.as_ref();
+    let mut destination = open_sparse_destination(
+        path,
+        OpenOptions::new().write(true).create(true).truncate(true),
+    )?;
+    destination.set_len(length)?;
+    let mut buffer = vec![0; IMAGE_CHUNK_SIZE];
+    let written = copy_zero_sparse(&mut source, &mut destination, length, &mut buffer)?;
+    println!(
+        "oracle image copy {}: {written} bytes written, {length} logical bytes",
+        path.display()
+    );
+    Ok(written)
+}
+
+fn open_sparse_destination(path: &Path, options: &OpenOptions) -> io::Result<File> {
+    let file = options.open(path)?;
+    #[cfg(windows)]
+    mark_sparse(&file)?;
+    Ok(file)
+}
+
 fn sparse_copy_impl(source: &Path, destination: &Path, native: bool) -> io::Result<()> {
     #[cfg(not(unix))]
     let _ = native;
@@ -183,12 +212,8 @@ fn sparse_copy_impl(source: &Path, destination: &Path, native: bool) -> io::Resu
         }
     }
     let mut source = File::open(source)?;
-    let mut destination = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(destination)?;
-    #[cfg(windows)]
-    mark_sparse(&destination)?;
+    let mut destination =
+        open_sparse_destination(destination, OpenOptions::new().write(true).create_new(true))?;
     #[cfg(target_os = "linux")]
     if native {
         use std::os::fd::AsRawFd;
@@ -205,7 +230,8 @@ fn sparse_copy_impl(source: &Path, destination: &Path, native: bool) -> io::Resu
     }
     source.seek(SeekFrom::Start(0))?;
     destination.seek(SeekFrom::Start(0))?;
-    copy_zero_sparse(&mut source, &mut destination, length, &mut buffer)
+    copy_zero_sparse(&mut source, &mut destination, length, &mut buffer)?;
+    Ok(())
 }
 
 fn copy_zero_sparse(
@@ -213,25 +239,82 @@ fn copy_zero_sparse(
     destination: &mut File,
     length: u64,
     buffer: &mut [u8],
-) -> io::Result<()> {
+) -> io::Result<u64> {
     let mut remaining = length;
+    let mut written = 0;
     while remaining != 0 {
         let count = remaining.min(buffer.len() as u64) as usize;
         source.read_exact(&mut buffer[..count])?;
-        for block in buffer[..count].chunks(4096) {
-            if block.iter().all(|&byte| byte == 0) {
-                destination.seek(SeekFrom::Current(block.len() as i64))?;
-            } else {
-                destination.write_all(block)?;
-            }
-        }
+        written += write_sparse_blocks(destination, &buffer[..count])?;
         remaining -= count as u64;
+    }
+    Ok(written)
+}
+
+fn write_sparse_blocks(destination: &mut File, bytes: &[u8]) -> io::Result<u64> {
+    let mut written = 0;
+    for block in bytes.chunks(4096) {
+        if block.iter().all(|&byte| byte == 0) {
+            destination.seek(SeekFrom::Current(block.len() as i64))?;
+        } else {
+            destination.write_all(block)?;
+            written += block.len() as u64;
+        }
+    }
+    Ok(written)
+}
+
+/// Decode gzip to a fresh sparse image, including a hole for any zero-filled tail.
+pub fn unpack_gzip_sparse(
+    source: impl AsRef<Path>,
+    destination: impl AsRef<Path>,
+) -> io::Result<()> {
+    use std::process::{Command, Stdio};
+
+    let source = source.as_ref();
+    let mut image = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)?;
+    #[cfg(windows)]
+    mark_sparse(&image)?;
+    let mut gzip = Command::new("gzip")
+        .arg("-dc")
+        .arg("--")
+        .arg(source)
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let result = (|| {
+        let mut stdout = gzip.stdout.take().expect("piped gzip stdout");
+        let mut buffer = Vec::with_capacity(IMAGE_CHUNK_SIZE);
+        loop {
+            let count = (&mut stdout)
+                .take(IMAGE_CHUNK_SIZE as u64)
+                .read_to_end(&mut buffer)?;
+            write_sparse_blocks(&mut image, &buffer)?;
+            if count < IMAGE_CHUNK_SIZE {
+                let length = image.stream_position()?;
+                return image.set_len(length);
+            }
+            buffer.clear();
+        }
+    })();
+    if result.is_err() {
+        let _ = gzip.kill();
+    }
+    let status = gzip.wait()?;
+    result?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "gzip {}: {status}",
+            source.display()
+        )));
     }
     Ok(())
 }
 
 #[cfg(windows)]
-fn mark_sparse(file: &File) -> io::Result<()> {
+pub fn mark_sparse(file: &File) -> io::Result<()> {
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
     #[link(name = "kernel32")]

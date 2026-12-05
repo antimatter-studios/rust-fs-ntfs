@@ -9,9 +9,11 @@
 //! file in a reserved record is one the metafile guard then refuses to
 //! write.
 
-mod common;
+use crate::common;
 
-use fs_ntfs::block_io::{BlockIo, PathIo};
+use crate::common::counted_saves;
+
+use counted_saves::UnsyncedIo;
 use fs_ntfs::mft_bitmap::{self, MftBitmap};
 use fs_ntfs::mkfs::format_filesystem;
 use fs_ntfs::write;
@@ -24,14 +26,19 @@ const FIRST_USER_RECORD: u64 = 24;
 
 /// A fresh volume whose bitmap shows records 16 to 23 free and every
 /// record from 24 up that `$MFT` holds in use.
-fn only_reserved_records_free(tag: &str) -> (PathIo, MftBitmap) {
+fn only_reserved_records_free(tag: &str) -> (UnsyncedIo, MftBitmap) {
     let img = common::temp_image_path(format!("reserved_{tag}"));
-    let f = File::create(&img).expect("create image");
-    f.set_len(VOL_SIZE).expect("set_len");
-    drop(f);
-    let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
-    format_filesystem(&mut io, VOL_SIZE, CLUSTER, CLUSTER, Some("RSVD"), Some(7))
-        .expect("format_filesystem");
+    static FORMATTED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    counted_saves::copy_image_seed(&FORMATTED, &img, |seed| {
+        let f = File::create(seed).expect("create image");
+        f.set_len(VOL_SIZE).expect("set_len");
+        drop(f);
+        let mut io = UnsyncedIo::open_scratch(Path::new(seed)).expect("open_rw");
+        format_filesystem(&mut io, VOL_SIZE, CLUSTER, CLUSTER, Some("RSVD"), Some(7))
+            .expect("format_filesystem");
+    })
+    .expect("copy formatted seed");
+    let mut io = UnsyncedIo::open_scratch(Path::new(&img)).expect("open_rw");
     let bm = mft_bitmap::locate_io(&mut io).expect("locate $MFT:$Bitmap");
     for n in 16..FIRST_USER_RECORD {
         if mft_bitmap::is_allocated_io(&mut io, &bm, n).expect("read a bit") {
@@ -43,7 +50,6 @@ fn only_reserved_records_free(tag: &str) -> (PathIo, MftBitmap) {
             mft_bitmap::allocate_io(&mut io, &bm, n).expect("mark a record in use");
         }
     }
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
     (io, bm)
 }
 
