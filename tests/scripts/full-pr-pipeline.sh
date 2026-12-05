@@ -37,6 +37,18 @@ def require(condition, message):
         raise AssertionError(message)
 
 
+slate_write_gate = "${{ !cancelled() && needs.slate-check.outputs.writes == 'true' }}"
+
+
+def validate_job_gate(name, job_name, job):
+    # Lifecycle gates allow validation to run after a dependency fails.
+    require(job.get("if") in (
+        None, "always()", "${{ !cancelled() }}",
+        "needs.changes.outputs.code == 'true'",
+        "needs.changes.outputs.mkfs == 'true'",
+    ), f"{name}/{job_name}: validation job has an unexpected gate")
+
+
 def validate(configuration):
     for name, workflow in configuration.items():
         triggers = workflow.get("on", {})
@@ -45,14 +57,11 @@ def validate(configuration):
         for job_name, job in workflow["jobs"].items():
             if name == "ci.yml" and job_name in ("box-cache", "box-cache-gate"):
                 continue
-            # !cancelled() is a lifecycle gate, not a filter: the job runs
-            # after a failed dependency (always() does too) and is skipped
-            # only when the run itself was cancelled. Anything narrower fails.
-            require(job.get("if") in (
-                None, "always()", "${{ !cancelled() }}",
-                "needs.changes.outputs.code == 'true'",
-                "needs.changes.outputs.mkfs == 'true'",
-            ), f"{name}/{job_name}: validation job has an unexpected gate")
+            if name == "slate-oracle.yml" and job_name in ("slate-writes-windows-gate", "slate-writes-windows"):
+                require(job.get("if") == slate_write_gate,
+                        f"{name}/{job_name}: must run when Slate produced written copies")
+            else:
+                validate_job_gate(name, job_name, job)
             for step in job.get("steps", []):
                 condition = step.get("if", "")
                 require("github.event_name" not in condition and "github.ref" not in condition,
@@ -88,7 +97,7 @@ def validate(configuration):
 validate(workflows)
 rejected = 0
 for mutation in ("missing-trigger", "path-filter", "branch-filter", "job-gate", "step-gate",
-                 "lifecycle-gate-narrowed", "windows-filter", "missing-fixtures",
+                 "lifecycle-gate-narrowed", "slate-runner-gate-removed", "windows-filter", "missing-fixtures",
                  "missing-platform", "unplanned-arm-worker", "unplanned-arm-gate",
                  "missing-darwin", "missing-darwin-build", "ungated-darwin"):
     changed = copy.deepcopy(workflows)
@@ -103,7 +112,9 @@ for mutation in ("missing-trigger", "path-filter", "branch-filter", "job-gate", 
         jobs["integration"]["if"] = "github.event_name != 'pull_request'"
     elif mutation == "lifecycle-gate-narrowed":
         changed["slate-oracle.yml"]["jobs"]["slate-writes-windows"]["if"] = (
-            "${{ !cancelled() && github.event_name != 'pull_request' }}")
+            slate_write_gate.replace(" }}", " && github.event_name != 'pull_request' }}"))
+    elif mutation == "slate-runner-gate-removed":
+        changed["slate-oracle.yml"]["jobs"]["slate-writes-windows-gate"].pop("if")
     elif mutation == "step-gate":
         jobs["test-linux-x64"]["steps"][0]["if"] = "github.event_name != 'pull_request'"
     elif mutation == "windows-filter":
