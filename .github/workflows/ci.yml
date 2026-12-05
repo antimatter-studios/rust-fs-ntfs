@@ -33,7 +33,7 @@ permissions:
 
 jobs:
   cargo-cache-gate:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
