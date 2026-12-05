@@ -129,10 +129,14 @@ class FixtureProcess(unittest.TestCase):
             "    [Threading.Thread]::Sleep(60000)\n"
             "}\n"
         )
-        result = self.run_child(source, timeout=22, executable=pwsh, watch_phases=True)
+        # The overall deadline leaves room for a slow runner to start PowerShell
+        # and load the helper before the phase begins: run 47443583897 spent
+        # 22 s there and hit the overall deadline first. The phase (3 s plus
+        # the watchdog's grace) still ends the producer long before 40 s.
+        result = self.run_child(source, timeout=40, executable=pwsh, watch_phases=True)
         self.assertEqual(result.returncode, 124, result.stdout + result.stderr)
         self.assertEqual(self.report().get("timed_out_phase"), "attach", self.report())
-        self.assertLess(self.report()["elapsed_seconds"], 20)
+        self.assertLess(self.report()["elapsed_seconds"], 38)
         self.assertIn("test-fixture attach", self.lifecycle.read_text())
         self.assertTrue(ready.exists(), "the descendant never started, so nothing was proven")
         time.sleep(13)
