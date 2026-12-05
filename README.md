@@ -514,6 +514,7 @@ it up automatically.
 chore test                     # every tier CI runs, quietly, then one total
 chore test:unit                # one tier: unit | unit:debug | mkfs | suite
 chore test -- --verbose        # the same run, streamed as it happens
+chore prove                    # every task the Linux CI jobs run, in order, then a verdict per task and its log
 cargo test --test capi_fsck_callbacks   # one file, straight through cargo
 ```
 
