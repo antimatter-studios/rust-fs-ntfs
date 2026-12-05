@@ -1122,8 +1122,23 @@ jobs:
       # The rescue scan's allocated, free and tail bytes of ntfs-cli-read.img
       # against the cluster counts fsutil reported for that volume (#970).
       - name: Rescue scan totals agree with fsutil fsinfo ntfsinfo
+        id: rescue-scan
         shell: pwsh
-        run: cargo test --locked --test rescue_scan_windows
+        run: |
+          New-Item -ItemType Directory -Force tmp/rescue-scan | Out-Null
+          # Let the pipeline finish writing the transcript before propagating cargo's verdict.
+          $PSNativeCommandUseErrorActionPreference = $false
+          cargo test --locked --test rescue_scan_windows 2>&1 | Tee-Object -FilePath tmp/rescue-scan/windows-scan.log
+          exit $LASTEXITCODE
+      - name: Retain the rescue scan Windows evidence
+        if: ${{ !cancelled() && steps.rescue-scan.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: rescue-scan-windows-evidence
+          path: |
+            tmp/rescue-scan/windows-scan.log
+            test-disks/ntfs-cli-read.ntfsinfo.txt
+          if-no-files-found: error
       # ntfs-cli-read.img rescued and exported, then handed back to Windows:
       # every file's Get-FileHash against the hash Windows recorded before the
       # rescue, and read-only chkdsk over the volume (#995).
