@@ -22,3 +22,8 @@ a row another unreleased fragment writes, edit that fragment.
   lint`) refuses a fragment that does not apply, and an `Unreleased` row
   written into the page directly.
 - `../rust-fs-core/scripts/features-gather.sh VERSION` is the release step.
+- [`docs/parity.md`](../docs/parity.md), the parity ledger, cites rows by
+  their Feature text. A fragment that changes a cited row's text, state or
+  Checked by makes `scripts/parity-ledger.py check` (scripts tier) fail
+  until `scripts/parity-ledger.py write` renders the ledger again; a row the
+  ledger calls Supported must stay Supported and natively checked.
