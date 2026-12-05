@@ -78,8 +78,10 @@ def validate(jobs):
 
     require("cargo-cache" in jobs, "the main-only cargo-cache job is missing")
     seed = jobs["cargo-cache"]
-    for name in ("cargo-cache", "cargo-cache-gate"):
-        require(jobs[name].get("if") == MAIN_ONLY, f"{name}: must run only on a push to main")
+    ready_pr = "github.event_name != 'pull_request' || !github.event.pull_request.draft"
+    require(seed.get("if") == MAIN_ONLY, "cargo-cache: must run only on a push to main")
+    require(jobs["cargo-cache-gate"].get("if") == f"({ready_pr}) && ({MAIN_ONLY})",
+            "cargo-cache-gate: must run only on a push to main and share the draft guard")
     require(set(seed["strategy"]["matrix"]["os"]) == {"linux-x64", "linux-arm64", "windows-x64"},
             "cargo-cache must seed every platform that restores")
     steps = seed["steps"]
