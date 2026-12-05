@@ -408,6 +408,8 @@ status and the log's path. `--tail N`, or `OUTPUT_BUDGET_FAIL_TAIL=N`, prints
 the tail for whoever is watching.
 
 ## What gates a merge
+See [Serial merges for stacked NTFS changes](docs/serial-merge-queue.md)
+for the repository-specific queue and squash procedure.
 
 Five required contexts on `main`: the full test suite, `test-macos-latest`,
 `test-ubuntu-latest`, `test-ubuntu-24.04-arm`, and the Windows chkdsk
