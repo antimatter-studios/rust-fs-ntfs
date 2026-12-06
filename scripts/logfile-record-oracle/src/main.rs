@@ -46,11 +46,14 @@ fn complete_pair(
         }
     }
     // BTreeMap fixes selection order independent of decoder enumeration.
+    // The physical proof reads each record from a single page, so a source
+    // or target whose client data continues on the next page is skipped.
     for record in by_lsn.values() {
         let links = [record.previous_lsn, record.undo_next_lsn];
         if !matches!(record.body, ntfslog::Body::Update(_))
             || links.contains(&0)
             || record.lsn < oldest_lsn
+            || record.spans_pages()
         {
             continue;
         }
@@ -61,6 +64,7 @@ fn complete_pair(
                         && target.client == record.client
                         && target.transaction_id == record.transaction_id
                         && matches!(target.body, ntfslog::Body::Update(_))
+                        && !target.spans_pages()
                 })
         }) {
             return Ok(record);
