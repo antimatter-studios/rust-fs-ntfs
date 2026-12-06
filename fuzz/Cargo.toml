@@ -106,4 +106,3 @@ debug-assertions = true
 overflow-checks = true
 
 [patch.crates-io]
-rust-fs-core = { git = "https://github.com/antimatter-studios/rust-fs-core", rev = "b81193d2ea2691f18f01ddec697466332493d03f" }

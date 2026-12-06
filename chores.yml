@@ -55,7 +55,7 @@ vars:
   # equal. Cargo.toml, Cargo.lock and fuzz/Cargo.lock take the registry
   # rust-fs-core at the same version; no build here path-depends on this
   # checkout, which supplies the family scripts.
-  FS_CORE_REF: keep/test-support-file-volume-b81193d
+  FS_CORE_REF: v0.5.2
 
   # The Windows-VM test harness. Not a cargo dependency — a tool this
   # repo's scripts invoke — so nothing but this pin governs which
@@ -190,7 +190,10 @@ tasks:
       - 'rustup target add {{.TRIPLE}}'
       - 'cargo build --release --target {{.TRIPLE}}'
       - 'mkdir -p "{{.OUT}}/include"'
-      - 'cp target/{{.TRIPLE}}/release/lib{{.LIBNAME}}.a "{{.OUT}}/lib{{.LIBNAME}}.a"'
+      # From the directory cargo actually built into: $CARGO_TARGET_DIR when
+      # set, target/ otherwise. A fixed target/ path would stage a stale
+      # library, or fail, whenever the caller redirects cargo's output (#1282).
+      - 'cp "${CARGO_TARGET_DIR:-target}/{{.TRIPLE}}/release/lib{{.LIBNAME}}.a" "{{.OUT}}/lib{{.LIBNAME}}.a"'
       - 'cp include/{{.LIBNAME}}.h "{{.OUT}}/include/{{.LIBNAME}}.h"'
       # Shipping fs_core.h is ours: the header we emit #includes it, so a
       # consumer handed only fs_ntfs.h cannot compile.
@@ -718,10 +721,12 @@ tasks:
     # mkdir --parents scenario (#647); 29 with truncate (#655);
     # 30 with positioned writes (#656); 31 with import (#1079); 34, the
     # group's count, with the object ID, timestamp and security id
-    # scenarios (#1065).
+    # scenarios (#1065); 36, the group's exact count, so a smaller earlier
+    # floor cannot pass for the full receipt (#1403 INFRA-02).
+    # tests/scripts/cli-host-harness-build.sh holds it to the group's size.
     deps: [build:cli, cli:install]
     cmds:
-      - 'bash ../rust-fs-core/scripts/tier.sh --refuse-skips cli-host -- python3 scripts/fs-windows-test-harness/run-host-steps --group cli --floor 34'
+      - 'bash ../rust-fs-core/scripts/tier.sh --refuse-skips cli-host -- python3 scripts/fs-windows-test-harness/run-host-steps --group cli --floor 36'
 
   test:ignored:
     desc: 'The #[ignore]d tests: known defects, run so a fix cannot go unnoticed'
