@@ -19,7 +19,7 @@ use crate::common;
 use crate::common::fragment_free_space;
 
 use fs_ntfs::attr_io::{self, AttrType};
-use fs_ntfs::block_io::{BlockIo, PathIo};
+use fs_ntfs::block_io::PathIo;
 use fs_ntfs::mkfs::format_filesystem;
 use fs_ntfs::{data_runs, fsck, mft_io, read, write};
 use ntfs::NtfsReadSeek;
@@ -42,7 +42,7 @@ fn volume_with_a_listed_file(tag: &str) -> (String, u64) {
     let f = File::create(&img).expect("create image");
     f.set_len(VOL_SIZE).expect("set_len");
     drop(f);
-    let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
+    let mut io = common::UnsyncedIo::open_rw(Path::new(&img)).expect("open_rw");
     format_filesystem(&mut io, VOL_SIZE, CLUSTER, RECORD_SIZE, None, Some(1))
         .expect("format_filesystem");
     let rec = write::create_file_io(&mut io, "/", "f").expect("create /f");
@@ -52,7 +52,7 @@ fn volume_with_a_listed_file(tag: &str) -> (String, u64) {
         write::write_named_stream_io(&mut io, "/f", &format!("s{i}"), &[b'a' + i as u8; 120])
             .unwrap_or_else(|e| panic!("write /f:s{i}: {e}"));
     }
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    io.sync_now(33);
     assert!(
         read::read_attribute_value_if_present(&mut io, rec, AttrType::AttributeList, None)
             .expect("read /f's list")
@@ -273,11 +273,12 @@ fn stream_is_true(img: &str, rec: u64, expected: &[u8], what: &str) -> usize {
     extents
 }
 
-fn rewrite(img: &str, data: &[u8], what: &str) {
-    let mut io = PathIo::open_rw(Path::new(img)).expect("open_rw");
+/// Rewrites the stream, which asks for at least `syncs` syncs.
+fn rewrite(img: &str, data: &[u8], what: &str, syncs: u64) {
+    let mut io = common::UnsyncedIo::open_rw(Path::new(img)).expect("open_rw");
     write::write_named_stream_io(&mut io, "/f", STREAM, data)
         .unwrap_or_else(|e| panic!("{what}: write {} bytes to /f:big: {e}", data.len()));
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    io.sync_now(syncs);
 }
 
 /// A split named stream grows, takes a change inside it, is rewritten
@@ -290,23 +291,23 @@ fn a_split_named_stream_keeps_its_extents_true_through_rewrites() {
     fragment_free_space(&img);
     let cluster = CLUSTER as usize;
     let mut expected = pattern(STREAM_CLUSTERS * cluster - 100);
-    rewrite(&img, &expected, "the first write");
+    rewrite(&img, &expected, "the first write", 406);
     let extents = stream_is_true(&img, rec, &expected, "the first write");
     assert!(extents > 1, "the stream is in {extents} extent, not split");
 
     // The one-cluster files left between the holes go too, so a stream as
     // long again finds room, still one cluster at a time.
-    let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
+    let mut io = common::UnsyncedIo::open_rw(Path::new(&img)).expect("open_rw");
     for i in (0..2 * HOLES).step_by(2) {
         write::unlink_io(&mut io, &format!("/c{i}")).expect("unlink a one-cluster file");
     }
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    io.sync_now(2_125);
     drop(io);
 
     // Grown past its end.
     expected.resize(expected.len() + cluster, 0);
     expected.extend_from_slice(&vec![0x7Eu8; 9 * cluster]);
-    rewrite(&img, &expected, "growing it");
+    rewrite(&img, &expected, "growing it", 807);
     let extents = stream_is_true(&img, rec, &expected, "growing it");
     assert!(
         extents > 1,
@@ -316,23 +317,23 @@ fn a_split_named_stream_keeps_its_extents_true_through_rewrites() {
     // Changed inside.
     let at = 150 * cluster + 7;
     expected[at..at + 3 * cluster].fill(0xA5);
-    rewrite(&img, &expected, "a change inside it");
+    rewrite(&img, &expected, "a change inside it", 808);
     stream_is_true(&img, rec, &expected, "a change inside it");
 
     // Rewritten whole at the same length.
     expected = expected.iter().map(|b| b ^ 0x5A).collect();
-    rewrite(&img, &expected, "a rewrite");
+    rewrite(&img, &expected, "a rewrite", 808);
     stream_is_true(&img, rec, &expected, "a rewrite");
 
     // Cut short to two clusters: one extent, the rest gone with their
     // entries.
     expected.truncate(2 * cluster - 9);
-    rewrite(&img, &expected, "cutting it short");
+    rewrite(&img, &expected, "cutting it short", 408);
     let extents = stream_is_true(&img, rec, &expected, "cutting it short");
     assert_eq!(extents, 1, "a two-cluster stream is in {extents} extents");
 
     // Extended again with zeros.
     expected.resize(300 * cluster, 0);
-    rewrite(&img, &expected, "extending it");
+    rewrite(&img, &expected, "extending it", 21);
     stream_is_true(&img, rec, &expected, "extending it");
 }
