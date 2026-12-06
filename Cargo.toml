@@ -220,7 +220,6 @@ harness = false
 # (#1298). Dev-only: ntfs is a dev-dependency, and `cargo publish` drops
 # this table.
 [patch.crates-io]
-rust-fs-core = { git = "https://github.com/antimatter-studios/rust-fs-core", rev = "b81193d2ea2691f18f01ddec697466332493d03f" }
 ntfs = { path = "vendor/ntfs" }
 
 [profile.release]
