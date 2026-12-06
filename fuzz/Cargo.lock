@@ -188,9 +188,11 @@ version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "ntfs",
+ "rust-fs-core",
  "rust-fs-ntfs",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

@@ -5,6 +5,7 @@ on:
     branches: [main]
     tags: ['v*']
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   # The merge queue's run: main plus the queued pull requests, the run that
   # decides whether they land. The queue reads ci-ok only from a workflow
   # that triggers here.
@@ -15,6 +16,14 @@ on:
   # output back in ~5 minutes. The test job runs on every push too.
   workflow_dispatch:
 
+# A new head cancels this workflow's obsolete runs of the same pull request.
+# Every other run has a group of its own, so main pushes, merge groups,
+# scheduled and manual runs, and `red:` evidence are never cancelled or
+# replaced (#1360). tests/scripts/ci-concurrency.sh holds this block.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'red:') && !startsWith(github.head_ref, 'red/') && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'red:') && !startsWith(github.head_ref, 'red/') }}
+
 # Read-only unless a job asks for more. A workflow that declares nothing
 # inherits the repository's default token, which a settings change can make
 # read-write without this file changing, so the grant is stated here, where
@@ -23,6 +32,59 @@ permissions:
   contents: read
 
 jobs:
+  cargo-cache-gate:
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: antimatter-vps-gate
+    timeout-minutes: 1
+    outputs:
+      linux-x64: ${{ steps.pick-x64.outputs.runner }}
+      linux-arm64: ${{ steps.pick-arm64.outputs.runner }}
+      windows-x64: ${{ steps.pick-windows.outputs.runner }}
+    steps:
+      - id: pick-x64
+        run: runner-gate pick linux-x64
+      - id: pick-arm64
+        run: runner-gate pick linux-arm64
+      - id: pick-windows
+        run: runner-gate pick windows-x64
+
+  cargo-cache:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: cargo-cache-gate
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [linux-x64, linux-arm64, windows-x64]
+    runs-on: ${{ needs.cargo-cache-gate.outputs[matrix.os] }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95.0"
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: cargo-deps-${{ runner.os }}-${{ runner.arch }}-
+      - name: Build dependencies and discard project artifacts
+        shell: bash
+        run: |
+          cargo test --locked --features cli,harness --lib --no-run
+          cargo test --locked --profile test-opt --features cli,harness --lib --no-run
+          cargo clean -p rust-fs-ntfs
+          cargo clean -p rust-fs-ntfs --profile test-opt
+      - uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+
   interrupted-bootstrap-gate:
     needs: changes
     runs-on: antimatter-vps-gate
@@ -82,7 +144,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux build tools
-        run: sudo apt-get update && sudo apt-get install -y build-essential
+        run: bash scripts/apt-ubuntu.sh build-essential
       - name: The aggregate gate requires every Python oracle job
         run: python3 -m unittest -v tests/python/test_ci_gate.py
       - name: The fsutil record binding refuses a wrong image or revision
@@ -106,7 +168,7 @@ jobs:
       - name: Compile the independent C directory-listing probe
         run: cc -std=c11 -Wall -Werror -Iinclude tests/python/abi_dir_listing.c -Ltarget/test-opt -lfs_ntfs -Wl,-rpath,"$PWD/target/test-opt" -o target/abi_dir_listing
       - name: Install the independent raw-directory reference
-        run: sudo apt-get update && sudo apt-get install -y ntfs-3g
+        run: bash scripts/apt-ubuntu.sh ntfs-3g
       - name: Python directory iterator agrees with the C ABI
         env:
           FS_NTFS_SHARED_LIB: ${{ github.workspace }}/target/test-opt/libfs_ntfs.so
@@ -140,7 +202,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux build tools
-        run: sudo apt-get update && sudo apt-get install -y build-essential
+        run: bash scripts/apt-ubuntu.sh build-essential
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
@@ -197,7 +259,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Install Linux build tools
-        run: sudo apt-get update && sudo apt-get install -y build-essential
+        run: bash scripts/apt-ubuntu.sh build-essential
       - name: Record and verify the exact source head
         run: |
           mkdir -p tmp/logs
@@ -213,13 +275,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: cargo-deps-${{ runner.os }}-${{ runner.arch }}-
       - name: Run the unchanged readonly test through the existing suite tier
         run: |
           bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- \
@@ -254,13 +317,22 @@ jobs:
     runs-on: ${{ needs.test-linux-x64-gate.outputs.runner }}
     env:
       CARGO_BUILD_JOBS: 2
+      # No debug info in this job's dev and test builds: the overflow-checked
+      # `cargo test --lib` below and the log record oracle. Overflow checks and
+      # debug assertions stay on, EXPECT_OVERFLOW_CHECKS still proves the build
+      # traps, and a panic still names its file and line. The debug unit build
+      # was the job's largest compile: 1.70 GB peak RSS, against 1.08 GB without
+      # debug info; its library artifacts were 166 MB, now 22 MB. test-opt
+      # already builds without it (Cargo.toml).
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     # Every pull request runs both Linux architectures and the Darwin build below.
     # Only a push to main uses quick Linux checks, after the queue validated the tree.
     needs: [changes, test-linux-x64-gate]
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux build tools
-        run: sudo apt-get update && sudo apt-get install -y build-essential gh shellcheck python3-yaml
+        run: bash scripts/apt-ubuntu.sh build-essential gh shellcheck python3-yaml
       # Tools come from scripts/install-user-tools.sh, the script developers
       # run as `chore tools`, so CI and a developer's machine set up the same
       # way. PowerShell and chore use the existing cached user installation.
@@ -273,7 +345,7 @@ jobs:
       # with the harness's own scripts/run-profile.rb. Hosted runners ship
       # Ruby; the antimatter-vps runner image does not, and allows sudo apt.
       - name: ruby for the harness's run-profile resolver
-        run: command -v ruby >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq ruby; }
+        run: command -v ruby >/dev/null || bash scripts/apt-ubuntu.sh ruby
       - name: check out sibling repos
         # Replaces `submodules: recursive`. The pins live in chores.yml,
         # so CI and a developer's machine read the same declaration
@@ -289,15 +361,14 @@ jobs:
           toolchain: "1.95.0"
           components: rustfmt, clippy
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          # runner.arch: both Linux legs report runner.os == Linux, and a
-          # shared key would restore one architecture's target/ on the other.
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: cargo-deps-${{ runner.os }}-${{ runner.arch }}-
       - run: cargo fmt --check
 
       - name: Retain independent physical positions in the immutable Windows log
@@ -659,7 +730,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux build tools
-        run: sudo apt-get update && sudo apt-get install -y build-essential gh shellcheck python3-yaml
+        run: bash scripts/apt-ubuntu.sh build-essential gh shellcheck python3-yaml
       # Tools come from scripts/install-user-tools.sh, the script developers
       # run as `chore tools`, so CI and a developer's machine set up the same
       # way. PowerShell and chore use the existing cached user installation.
@@ -686,15 +757,14 @@ jobs:
           toolchain: "1.95.0"
           components: rustfmt, clippy
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          # runner.arch: both Linux legs report runner.os == Linux, and a
-          # shared key would restore one architecture's target/ on the other.
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: cargo-deps-${{ runner.os }}-${{ runner.arch }}-
       - run: cargo fmt --check
 
       - name: cargo clippy
@@ -852,7 +922,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux build tools
-        run: sudo apt-get update && sudo apt-get install -y build-essential
+        run: bash scripts/apt-ubuntu.sh build-essential
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
@@ -972,13 +1042,14 @@ jobs:
       # Full manual, merge-group and tag runs share the dedicated oracle's
       # descriptor/rights/hash contract. ci-ok directly needs this job.
       - name: Cache the Windows fixture Rust builds
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-${{ runner.arch }}-fixtures-cargo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: cargo-deps-${{ runner.os }}-${{ runner.arch }}-
       - name: Check out rust-fs-core at the sibling pin
         shell: bash
         run: |
@@ -1482,13 +1553,14 @@ jobs:
         with:
           toolchain: "1.95.0"
       - name: Cache the Windows fixture Rust builds
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-${{ runner.arch }}-fixtures-cargo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: cargo-deps-${{ runner.os }}-${{ runner.arch }}-
       # ntfs-cli-read.sha256.tsv names the files the 4Kn volume holds.
       - name: Download Windows-authored native read fixtures
         uses: actions/download-artifact@v4
@@ -1841,7 +1913,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux build tools
-        run: sudo apt-get update && sudo apt-get install -y build-essential
+        run: bash scripts/apt-ubuntu.sh build-essential
       - name: check out sibling repos
         # Replaces `submodules: recursive`. The pins live in chores.yml,
         # so CI and a developer's machine read the same declaration
@@ -1892,7 +1964,7 @@ jobs:
         with:
           toolchain: "1.95.0"
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
@@ -1904,8 +1976,7 @@ jobs:
       # raw through the crate's own reader.
       - name: Install fixture toolchain (mkntfs + ntfs-3g)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ntfs-3g attr
+          bash scripts/apt-ubuntu.sh ntfs-3g attr
       # Generate the read-path .img fixtures. With these present the
       # fixture-driven integration tests (tests/ads.rs, tests/unicode.rs,
       # …) run instead of self-skipping. The Windows-authored fixtures arrive
@@ -2124,7 +2195,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux build tools
-        run: sudo apt-get update && sudo apt-get install -y build-essential
+        run: bash scripts/apt-ubuntu.sh build-essential
       - name: check out sibling repos
         # Replaces `submodules: recursive`. The pins live in chores.yml,
         # so CI and a developer's machine read the same declaration
@@ -2182,13 +2253,14 @@ jobs:
           echo "::notice::${ASAN_TOOLCHAIN} could not be installed, so nothing was sanitized in this run. This job is advisory and stays green; bump ASAN_TOOLCHAIN in ci.yml."
       - name: Cache cargo registry
         if: steps.nightly.outcome == 'success'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: asan-${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: cargo-deps-${{ runner.os }}-${{ runner.arch }}-
       - name: Run unit tests under ASan
         # No continue-on-error: a finding here is the job's whole output.
         if: steps.nightly.outcome == 'success'
@@ -2225,6 +2297,7 @@ jobs:
           if-no-files-found: ignore
 
   changes-gate:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -2272,6 +2345,7 @@ jobs:
   # Only a push to main is quick, after the queue validated that tree.
   # The Windows decision follows the same plan without a changed-path filter.
   changes:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: CI validation depth
     needs: changes-gate
     runs-on: ${{ needs.changes-gate.outputs.runner }}
@@ -3015,7 +3089,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux build tools
-        run: sudo apt-get update && sudo apt-get install -y build-essential
+        run: bash scripts/apt-ubuntu.sh build-essential
       - name: Install chore and check out sibling repos
         shell: bash
         run: |
@@ -3028,7 +3102,7 @@ jobs:
         with:
           toolchain: "1.95.0"
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
@@ -3040,8 +3114,7 @@ jobs:
       # reader beside Windows.
       - name: Install man-db and ntfs-3g
         run: |
-          sudo apt-get update
-          sudo apt-get install -y man-db ntfs-3g
+          bash scripts/apt-ubuntu.sh man-db ntfs-3g
       - name: chore cli:install
         run: chore cli:install
       # FIRST on PATH, so a distribution's mkfs.ntfs later on PATH is the one
@@ -3054,6 +3127,19 @@ jobs:
       # The host half of the Windows matrix's cli scenarios, without the VM:
       # a break in it used to show only in the Windows job, ten minutes in
       # (#546). Windows still grades the images there.
+      #
+      # Its images go on a tmpfs of their own. Each fs.ntfs write syncs
+      # eight times, and the empty-directory scenario alone makes about
+      # 1,200 calls: on a busy runner disk the step waited 7-12 minutes on
+      # syncs for 6.5 CPU-minutes of work. The tests read back the same
+      # bytes either way. The runner's /dev/shm is 64 MiB, under the 28 MB
+      # snapshot plus its work, so this mounts one sized for the step.
+      - name: A tmpfs for the host steps' images
+        run: |
+          dir="$RUNNER_TEMP/host-steps-tmpfs"
+          mkdir -p "$dir"
+          sudo mount -t tmpfs -o size=1g,mode=1777 tmpfs "$dir"
+          echo "HOST_STEPS_TMP=$dir" >> "$GITHUB_ENV"
       - name: chore test:cli:host
         run: chore test:cli:host
       - name: Restore Windows-authored fixtures as sparse files and verify their SHA-256
@@ -3086,7 +3172,7 @@ jobs:
           if-no-files-found: error
 
   box-cache-gate:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -3107,7 +3193,7 @@ jobs:
         # Only a self-hosted Linux runner lacks it; the hosted image has it.
         run: |
           if [ "$RUNNER_OS" = Linux ] && [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
-            sudo apt-get update && sudo apt-get install -y build-essential
+            bash scripts/apt-ubuntu.sh build-essential
           fi
       - name: Install chore and check out sibling repos
         shell: bash
@@ -3131,7 +3217,7 @@ jobs:
         # non-UTF-8 xattr name (fs-linux-test-harness #274), and the harness's
         # ci-setup-linux.sh no longer installs it. The tag must match
         # LINUX_HARNESS_REF in chores.yml.
-        uses: antimatter-studios/fs-linux-test-harness/.github/actions/install-virtiofsd@v0.11.1
+        uses: antimatter-studios/fs-linux-test-harness/.github/actions/install-virtiofsd@latest
       - name: KVM, QEMU, virtiofsd and Vagrant
         if: steps.box.outputs.cache-hit != 'true'
         run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
@@ -3176,18 +3262,16 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: "0"
-      # The shared guest's size. Harness v0.8.0 and later size it by a host
-      # resource profile, which on a GitHub-hosted runner is 2G and 2 CPUs;
-      # with that size test binaries were SIGKILLed in the guest in
-      # rust-fs-xfs and rust-fs-bcachefs (fs-linux-test-harness #290). 4G and
-      # 4 CPUs is the size those suites and rust-fs-btrfs's run on.
-      FLTH_SHARED_MEMORY: 4G
-      FLTH_SHARED_CPUS: "4"
+      # 1536 MiB is what the job's 3072 MiB QEMU budget (harness #354) admits
+      # beside the runner's 1024 MiB, and what the kernel tests run in.
+      FLTH_SHARED_MEMORY: 1536M
+      FLTH_SHARED_CPUS: "2"
+      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v4
       - name: C toolchain for the gated runner
         if: runner.environment == 'self-hosted'
-        run: sudo apt-get update && sudo apt-get install -y build-essential
+        run: bash scripts/apt-ubuntu.sh build-essential
       - name: Install chore and check out sibling repos
         shell: bash
         run: |
@@ -3200,12 +3284,12 @@ jobs:
         # non-UTF-8 xattr name (fs-linux-test-harness #274), and the harness's
         # ci-setup-linux.sh no longer installs it. The tag must match
         # LINUX_HARNESS_REF in chores.yml.
-        uses: antimatter-studios/fs-linux-test-harness/.github/actions/install-virtiofsd@v0.11.1
+        uses: antimatter-studios/fs-linux-test-harness/.github/actions/install-virtiofsd@latest
       - name: KVM, QEMU, virtiofsd and Vagrant
         id: vm-host
         run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
       - name: Cache the Vagrant box
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ~/.vagrant.d/boxes
           key: ${{ steps.vm-host.outputs.box-cache-key }}
@@ -3214,7 +3298,7 @@ jobs:
         with:
           toolchain: "1.95.0"
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
@@ -3267,7 +3351,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux build tools
-        run: sudo apt-get update && sudo apt-get install -y build-essential
+        run: bash scripts/apt-ubuntu.sh build-essential
       - name: Install chore and check out sibling repos
         shell: bash
         run: |
@@ -3284,19 +3368,20 @@ jobs:
         with:
           tool: cargo-semver-checks@${{ env.CARGO_SEMVER_CHECKS_VERSION }}
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-semver-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: cargo-deps-${{ runner.os }}-${{ runner.arch }}-
       - name: chore check:semver
         run: chore check:semver
 
   validate-mkfs-windows-gate:
     needs: [changes, validate-mkfs-windows-run]
-    if: always()
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && always()
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -3309,7 +3394,7 @@ jobs:
     name: validate rust-ntfs format (Windows chkdsk)
     runs-on: ${{ needs.validate-mkfs-windows-gate.outputs.runner || 'ubuntu-24.04' }}
     timeout-minutes: 3
-    if: always()
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && always()
     needs: [changes, validate-mkfs-windows-run, validate-mkfs-windows-gate]
     steps:
       - uses: actions/checkout@v4
@@ -3322,7 +3407,7 @@ jobs:
 
   ci-ok-gate:
     needs: [readonly-file-name, test-linux-x64, test-linux-arm64, darwin-cross, windows-native-read-fixtures, windows-4kn-fixture, integration, changes, validate-mkfs-windows, cli, kernel, semver, interrupted-bootstrap, python-abi, python-volume-info-windows, op-sequence-chkdsk, interrupted-bootstrap-gate, python-abi-gate, python-volume-info-windows-gate, readonly-file-name-gate, test-linux-x64-gate, test-linux-arm64-gate, darwin-cross-gate, op-sequence-chkdsk-gate, windows-native-read-fixtures-gate, windows-4kn-fixture-gate, integration-gate, changes-gate, cli-gate, kernel-gate, semver-gate, validate-mkfs-windows-gate]
-    if: always()
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && always()
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -3339,7 +3424,7 @@ jobs:
   ci-ok:
     name: ci-ok
     runs-on: ${{ needs.ci-ok-gate.outputs.runner || 'ubuntu-latest' }}
-    if: always()
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && always()
     needs: [readonly-file-name, test-linux-x64, test-linux-arm64, darwin-cross, windows-native-read-fixtures, windows-4kn-fixture, integration, changes, validate-mkfs-windows, cli, kernel, semver, interrupted-bootstrap, python-abi, python-volume-info-windows, op-sequence-chkdsk, interrupted-bootstrap-gate, python-abi-gate, python-volume-info-windows-gate, readonly-file-name-gate, test-linux-x64-gate, test-linux-arm64-gate, darwin-cross-gate, op-sequence-chkdsk-gate, windows-native-read-fixtures-gate, windows-4kn-fixture-gate, integration-gate, changes-gate, cli-gate, kernel-gate, semver-gate, validate-mkfs-windows-gate, ci-ok-gate]
     steps:
       - uses: actions/checkout@v4
