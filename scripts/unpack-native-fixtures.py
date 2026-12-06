@@ -115,7 +115,9 @@ def validate_fixtures(stage, extracted):
                     )
                 expected.add(name)
 
-    extras = extracted - expected
+    # The artifact carries its own manifest, which the upload lists with the
+    # fixtures (fixture-manifest.py --github-output). It is not a fixture.
+    extras = extracted - expected - {"ntfs-windows-native-read-fixtures.sha256.tsv"}
     if extras:
         raise ValueError(f"unexpected native fixtures: {', '.join(sorted(extras))}")
 
