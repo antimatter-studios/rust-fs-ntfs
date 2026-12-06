@@ -294,3 +294,17 @@ mod tests {
         assert!(QuotaEntry::parse(1, &[0u8; ENTRY_HEADER - 1]).is_err());
     }
 }
+
+#[cfg(test)]
+mod extend_decoy_tests {
+    use super::*;
+
+    #[test]
+    fn quota_reads_extend_beside_a_regular_file_named_extend() {
+        // #1509: `$Quota` is found in `$Extend`, not looked for inside the
+        // regular file `$EXTEND`.
+        let mut dev = crate::test_extend_decoy::volume();
+        tables_io(&mut dev).unwrap();
+        assert!(!entries_io(&mut dev).unwrap().is_empty());
+    }
+}

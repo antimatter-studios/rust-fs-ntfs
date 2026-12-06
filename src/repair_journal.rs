@@ -20,8 +20,8 @@
 use crate::block_io::BlockIo;
 use crate::fsck::{check_io, CheckReport};
 use crate::repair_plan::{
-    check_unit_on_device, load_plan, PlanFileError, PlanSourceError, PlanUnit, PlannedWrite,
-    SavedPlan,
+    check_device_identity, check_unit_on_device, load_plan, PlanFileError, PlanSourceError,
+    PlanUnit, PlannedWrite, SavedPlan, VOLUME_SERIAL_OFFSET,
 };
 use sha2::{Digest, Sha256};
 
@@ -516,9 +516,14 @@ pub fn progress(journal: &Journal, plan: &SavedPlan) -> Result<Progress, Progres
 /// unit named is not marked applied.
 #[derive(Debug)]
 pub enum InPlaceError {
-    /// The device does not hold the unit's before-image; nothing of the
-    /// unit was written.
+    /// The device is not the plan's volume by size or serial, and nothing
+    /// was written to it or to the journal; or it does not hold the unit's
+    /// before-image, and nothing of the unit was written.
     Device(PlanSourceError),
+    /// The journal a new apply was given already holds `length` bytes,
+    /// which may be an earlier apply's only preimages; nothing was written
+    /// to it or to the device.
+    JournalNotEmpty { length: u64 },
     /// A record appended to the journal did not read back as written; the
     /// unit it is for was not written. `unit` is `None` for the header.
     JournalReadBack { unit: Option<u32>, offset: u64 },
@@ -559,6 +564,11 @@ impl std::fmt::Display for InPlaceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Device(e) => write!(f, "{e}"),
+            Self::JournalNotEmpty { length } => write!(
+                f,
+                "the journal already holds {length} bytes: a new apply needs an empty journal, \
+                 and a stopped one is resumed"
+            ),
             Self::JournalReadBack { unit: None, offset } => write!(
                 f,
                 "the journal header did not read back as written (at byte {offset})"
@@ -664,8 +674,13 @@ impl ApplyObserver for Unwatched {}
 /// Apply `plan` in place to `device`, the source it was made from,
 /// through `journal`, an empty journal outside that device. The plan
 /// file's SHA-256 `plan_sha256` and the plan's source bind the journal's
-/// header, which is appended, flushed and read back first. Then, for each
-/// unit in order:
+/// header, which is appended, flushed and read back first.
+///
+/// Before the header, a journal that already holds any byte is refused
+/// with [`InPlaceError::JournalNotEmpty`], and `device` is checked with
+/// [`check_device_identity`]; either refusal writes nothing.
+///
+/// Then, for each unit in order:
 ///
 /// 1. [`check_unit_on_device`] checks the unit's ranges on the device; a
 ///    mismatch stops the apply with nothing of the unit written.
@@ -715,6 +730,11 @@ pub fn apply_in_place_observed<D: BlockIo + ?Sized, J: BlockIo + ?Sized>(
         source_size: plan.source_size,
         volume_serial: plan.volume_serial,
     };
+    let length = journal.size();
+    if length != 0 {
+        return Err(InPlaceError::JournalNotEmpty { length });
+    }
+    check_device_identity(plan, device).map_err(InPlaceError::Device)?;
     let mut at = 0u64;
     append_durably(journal, &mut at, &header_record(&binding), None)?;
     let mut done = ApplyProgress::of(plan);
@@ -763,6 +783,12 @@ pub fn apply_in_place_observed<D: BlockIo + ?Sized, J: BlockIo + ?Sized>(
 /// changed, or a tail after the last unit's applied record -- was not left
 /// by a torn append, and refuses the resume with
 /// [`JournalFault::TornTailDiffers`] before anything is written.
+///
+/// Before anything is written, the device's size and volume serial number
+/// must be the plan's, so another volume holding the same bytes in the
+/// plan's ranges is refused. Where the plan itself writes the serial, the
+/// device may hold what the applied units left there, and for each byte
+/// the open unit writes, its preimage or redo.
 ///
 /// A journal holding no whole record is started again from its header.
 /// The record appended over a torn one is always the record that was torn,
@@ -824,14 +850,15 @@ pub fn resume_in_place_observed<D: BlockIo + ?Sized, J: BlockIo + ?Sized>(
             }));
         }
     }
+    let applied = stopped.applied as usize;
+    let open = stopped.open.map(|o| o as usize);
+    check_resumed_identity(plan, device, applied, open).map_err(InPlaceError::Device)?;
     let mut at = read.torn.map_or(length as u64, |t| t.offset);
     if read.records.is_empty() {
         at = 0;
         append_durably(journal, &mut at, &header_record(&binding), None)?;
     }
 
-    let applied = stopped.applied as usize;
-    let open = stopped.open.map(|o| o as usize);
     let open_writes: &[PlannedWrite] = open.map_or(&[], |o| &plan.units[o].writes);
     for u in 0..applied {
         for (w, write) in plan.units[u].writes.iter().enumerate() {
@@ -894,6 +921,60 @@ pub fn resume_in_place_observed<D: BlockIo + ?Sized, J: BlockIo + ?Sized>(
         observer.progress(done);
     }
     audit(device)
+}
+
+/// [`check_device_identity`] for a device an apply has already written:
+/// its units `0..applied` are on it, and the `open` unit may be there
+/// whole, in part or not at all. The size must be the plan's. Each byte of
+/// the volume serial number must be the plan's source's with the applied
+/// units' writes laid over it, or the preimage or redo of an open unit's
+/// write that covers it.
+fn check_resumed_identity<D: BlockIo + ?Sized>(
+    plan: &SavedPlan,
+    device: &mut D,
+    applied: usize,
+    open: Option<usize>,
+) -> Result<(), PlanSourceError> {
+    let size = device.size();
+    if size != plan.source_size {
+        return Err(PlanSourceError::DeviceSize {
+            device: size,
+            plan: plan.source_size,
+        });
+    }
+    let mut held = [0u8; 8];
+    device
+        .read_exact_at(VOLUME_SERIAL_OFFSET, &mut held)
+        .map_err(PlanSourceError::Read)?;
+    let source = PlannedWrite {
+        offset: VOLUME_SERIAL_OFFSET,
+        before: Vec::new(),
+        after: plan.volume_serial.to_le_bytes().to_vec(),
+    };
+    let left = lay_over(
+        &source,
+        source.after.clone(),
+        plan.units[..applied].iter().flat_map(|u| &u.writes),
+    );
+    let open_writes: &[PlannedWrite] = open.map_or(&[], |o| &plan.units[o].writes);
+    let ours = held.iter().enumerate().all(|(i, &byte)| {
+        let at = VOLUME_SERIAL_OFFSET + i as u64;
+        byte == left[i]
+            || open_writes.iter().any(|w| {
+                at.checked_sub(w.offset).is_some_and(|within| {
+                    let within = within as usize;
+                    w.before.get(within) == Some(&byte) || w.after.get(within) == Some(&byte)
+                })
+            })
+    });
+    if ours {
+        Ok(())
+    } else {
+        Err(PlanSourceError::DeviceSerial {
+            device: u64::from_le_bytes(held),
+            plan: plan.volume_serial,
+        })
+    }
 }
 
 /// Audit `device` once every unit of a plan is applied and read back

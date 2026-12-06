@@ -28,7 +28,10 @@ fn metadata(r: &ntfslog::LogRecord) -> [u64; 7] {
     ]
 }
 
-fn varied(records: &[ntfslog::LogRecord]) -> Result<Vec<&ntfslog::LogRecord>, &'static str> {
+fn varied(
+    records: &[ntfslog::LogRecord],
+    oldest_lsn: u64,
+) -> Result<Vec<&ntfslog::LogRecord>, &'static str> {
     if records.len() > 1_000_000 {
         return Err("native-metadata precondition: inventory budget exceeded");
     }
@@ -42,8 +45,11 @@ fn varied(records: &[ntfslog::LogRecord]) -> Result<Vec<&ntfslog::LogRecord>, &'
             return Err("native-metadata precondition: ambiguous or zero independent identity");
         }
     }
-    let checkpoint = identities
-        .values()
+    // A record older than the client's oldest LSN survives only as a stale
+    // copy from an earlier pass of the circular log, so it is no longer part
+    // of the log and a strict lookup refuses it.
+    let live = || identities.range(oldest_lsn..).map(|(_, r)| r);
+    let checkpoint = live()
         .find(|r| matches!(r.body, ntfslog::Body::Checkpoint(_)))
         .ok_or("native-metadata precondition: no independent checkpoint")?;
     let base = metadata(checkpoint);
@@ -51,7 +57,7 @@ fn varied(records: &[ntfslog::LogRecord]) -> Result<Vec<&ntfslog::LogRecord>, &'
     // One independently decoded witness per varying field; no production lookup
     // participates. Zero values are ordinary observations, never filtered out.
     for (field, value) in base.iter().enumerate() {
-        if let Some(r) = identities.values().find(|r| metadata(r)[field] != *value) {
+        if let Some(r) = live().find(|r| metadata(r)[field] != *value) {
             if !selected.iter().any(|s| s.lsn == r.lsn) {
                 selected.push(*r);
             }
@@ -111,7 +117,16 @@ pub(super) fn run(mode: &str, bytes: &[u8], sha: &str, path: &str) -> Result<(),
         }
         records
     } else {
-        varied(&decoded.records)?
+        let clients: Vec<_> = restart
+            .area
+            .clients
+            .iter()
+            .filter(|c| c.name == "NTFS")
+            .collect();
+        if clients.len() != 1 {
+            return Err("native-metadata precondition: unique NTFS client required".into());
+        }
+        varied(&decoded.records, clients[0].oldest_lsn)?
     };
     println!("capture\tsha256\toracle_revision\tlsn\tphysical_offset\tfield\toracle\trecord_view");
     let mut failures = Vec::new();
@@ -219,8 +234,8 @@ mod tests {
             .find(|r| matches!(r.body, ntfslog::Body::Checkpoint(_)))
             .unwrap()
             .clone();
-        assert!(varied(&[]).is_err());
-        assert!(varied(std::slice::from_ref(&checkpoint)).is_err());
+        assert!(varied(&[], 0).is_err());
+        assert!(varied(std::slice::from_ref(&checkpoint), 0).is_err());
         let update = seed
             .records
             .iter()
@@ -234,17 +249,70 @@ mod tests {
         controlled.client = checkpoint.client;
         controlled.transaction_id = checkpoint.transaction_id;
         controlled.flags = checkpoint.flags;
-        assert!(varied(&[checkpoint.clone(), controlled.clone()]).is_err());
+        assert!(varied(&[checkpoint.clone(), controlled.clone()], 0).is_err());
         controlled.transaction_id ^= 1;
         assert_eq!(
-            varied(&[checkpoint.clone(), controlled.clone()])
+            varied(&[checkpoint.clone(), controlled.clone()], 0)
                 .unwrap()
                 .len(),
             2
         );
-        assert!(varied(&[checkpoint, controlled.clone(), controlled]).is_err());
+        assert!(varied(&[checkpoint, controlled.clone(), controlled], 0).is_err());
         assert!(checkpoint_length_identity(1, 2).is_err());
         assert!(checkpoint_length_identity(0, 0).is_err());
         assert!(checkpoint_length_identity(1, 1).is_ok());
+    }
+    /// A record older than the NTFS client's oldest LSN is no longer part of
+    /// the log: only a stale copy from an earlier pass of the circular log
+    /// survives, which a strict lookup refuses. It supplies no witness (#1431).
+    #[test]
+    fn native_metadata_controls_select_only_live_records() {
+        let seed = crate::selector_tests::decoded_seed();
+        let checkpoint = seed
+            .records
+            .iter()
+            .find(|r| matches!(r.body, ntfslog::Body::Checkpoint(_)))
+            .unwrap();
+        let update = seed
+            .records
+            .iter()
+            .find(|r| matches!(r.body, ntfslog::Body::Update(_)))
+            .unwrap();
+        // Controlled identities are selector-policy evidence only.
+        let at = |source: &ntfslog::LogRecord, lsn: u64| {
+            let mut record = source.clone();
+            record.lsn = lsn;
+            record.offset = lsn * 8;
+            record
+        };
+        // The update differs from the checkpoint in type and transaction only.
+        let mut varying = update.clone();
+        varying.previous_lsn = checkpoint.previous_lsn;
+        varying.undo_next_lsn = checkpoint.undo_next_lsn;
+        varying.client = checkpoint.client;
+        varying.flags = checkpoint.flags;
+        varying.transaction_id = checkpoint.transaction_id ^ 1;
+        let records = [
+            at(checkpoint, 0x100),
+            at(&varying, 0x110),
+            at(checkpoint, 0x200),
+            at(&varying, 0x210),
+        ];
+        let lsns =
+            |oldest| varied(&records, oldest).map(|s| s.iter().map(|r| r.lsn).collect::<Vec<_>>());
+        let live = lsns(0x200).unwrap();
+        assert_eq!(live.first(), Some(&0x200), "stale checkpoint selected");
+        assert!(
+            live.iter().all(|lsn| *lsn >= 0x200),
+            "stale witness: {live:x?}"
+        );
+        // The oldest LSN itself is live.
+        assert_eq!(lsns(0x100).unwrap().first(), Some(&0x100));
+        // Stale records alone never satisfy the variation precondition.
+        assert!(lsns(0x210).is_err());
+        assert!(varied(&records[..3], 0x200).is_err());
+        // A duplicated identity stays ambiguous even when it is stale.
+        let duplicated = [records[0].clone(), records[0].clone(), records[2].clone()];
+        assert!(varied(&duplicated, 0x200).is_err());
     }
 }

@@ -70,6 +70,13 @@ pub fn resolve_path<T: BlockIo + ?Sized>(io: &mut T, path: &str) -> Result<u64, 
             _ => {}
         }
 
+        if record_number == ROOT_RECORD_NUMBER && component == EXTEND_NAME {
+            if let Some(extend) = system_extend_record(io) {
+                record_number = extend;
+                continue;
+            }
+        }
+
         let (_, dir_bytes) = read_directory_record_io(io, record_number)?;
         if record_flags(&dir_bytes) & MFT_FLAG_DIRECTORY == 0 {
             return Err(Error::not_directory(format!(
@@ -82,6 +89,33 @@ pub fn resolve_path<T: BlockIo + ?Sized>(io: &mut T, path: &str) -> Result<u64, 
     }
 
     Ok(record_number)
+}
+
+/// The system directory's name, exactly as the library writes it in its own
+/// paths (`/$Extend/$Quota`, `/$Extend/$UsnJrnl`, ...).
+const EXTEND_NAME: &str = "$Extend";
+
+/// `$Extend` is always MFT record 11. A name lookup in the root is not
+/// enough to find it: a volume written by a case-sensitive driver can hold
+/// a regular file named `$EXTEND` beside it, and the case-insensitive
+/// lookup could land on that file instead (#1509). So `/$Extend`, spelt
+/// exactly so, goes to record 11 when that record is the in-use directory
+/// named `$Extend` in the root, and to the name lookup otherwise (a
+/// volume older than NTFS 3.0 has no `$Extend`).
+fn system_extend_record<T: BlockIo + ?Sized>(io: &mut T) -> Option<u64> {
+    let record_number = u64::from(crate::mkfs::rec::EXTEND);
+    let (_, record) = read_mft_record_io(io, record_number).ok()?;
+    let flags = record_flags(&record);
+    if flags & crate::mft_io::MFT_FLAG_IN_USE == 0 || flags & MFT_FLAG_DIRECTORY == 0 {
+        return None;
+    }
+    let names = crate::write::file_names_in_record(&record).ok()?;
+    names
+        .iter()
+        .any(|n| {
+            n.name == EXTEND_NAME && n.parent_reference & 0xFFFF_FFFF_FFFF == ROOT_RECORD_NUMBER
+        })
+        .then_some(record_number)
 }
 
 /// A directory's MFT record as the index readers take it: with its
@@ -2788,5 +2822,24 @@ mod tests {
         let e = read_stat(&mut dev, rec).unwrap_err();
         assert!(e.contains("$STANDARD_INFORMATION"), "{e}");
         assert_eq!(e.kind(), crate::error::Kind::Io);
+    }
+}
+
+#[cfg(test)]
+mod extend_decoy_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_path_finds_extend_beside_a_regular_file_named_extend() {
+        // #1509: `$Extend` is record 11 even when a regular root file
+        // `$EXTEND` sorts ahead of it.
+        let mut dev = crate::test_extend_decoy::fresh();
+        let decoy = crate::test_extend_decoy::plant(&mut dev);
+        let extend = u64::from(crate::mkfs::rec::EXTEND);
+        assert_eq!(resolve_path(&mut dev, "/$Extend").unwrap(), extend);
+        resolve_path(&mut dev, "/$Extend/$Quota").unwrap();
+        // Another spelling still goes by name, so the regular file stays
+        // reachable.
+        assert_eq!(resolve_path(&mut dev, "/$EXTEND").unwrap(), decoy);
     }
 }
