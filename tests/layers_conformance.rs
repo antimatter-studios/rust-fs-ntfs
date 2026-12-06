@@ -3,9 +3,10 @@
 //! beside: [`NtfsVolume::open`] and the file layer reading every file (#1385).
 //!
 //! The images are volumes this crate's `mkfs` makes and its write path
-//! fills, in memory: a healthy one holding a deleted file, as Windows
-//! leaves one (the record kept, its in-use flag clear), and damaged copies,
-//! each with the evidence the set requires it to show:
+//! fills, in a sparse file on disk: a healthy one holding a deleted file, as
+//! Windows leaves one (the record kept, its in-use flag clear), and damaged
+//! cases, each an [`Overlay`] of its damage over the healthy file, with the
+//! evidence the set requires it to show:
 //!
 //! - a boot sector with its signature broken: a `Signature` finding;
 //! - a file's record with a torn update sequence: a candidate whose
@@ -15,76 +16,21 @@
 //!
 //! The Windows-made volume is judged by `tests/layers_windows.rs`.
 
-use fs_core::layers::conformance::salvage::{run, Damaged, Driver, Evidence};
+use crate::common;
+
+use common::ScratchVolume;
+use fs_core::layers::conformance::salvage::{
+    run_sources, DamagedSource, Evidence, Overlay, SourceDriver,
+};
 use fs_core::layers::{DamageKind, Extent, FileAPI, NodeKind, OpenVolume};
-use fs_core::{BlockDevice, BlockRead};
-use fs_ntfs::block_io::BlockIo;
+use fs_core::BlockRead;
 use fs_ntfs::file::NtfsFileAPI;
 use fs_ntfs::layers::{LayerError, NtfsAdapter, NtfsVolume};
 use fs_ntfs::mft_io::parse_boot_sector;
 use fs_ntfs::volume::{NtfsVolumeAPI, Volume};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, OnceLock};
 
-const SIZE: usize = 16 * 1024 * 1024;
-
-#[derive(Clone)]
-struct Memory(Arc<Mutex<Vec<u8>>>);
-
-impl BlockRead for Memory {
-    fn read_at(&self, offset: u64, output: &mut [u8]) -> fs_core::Result<()> {
-        let data = self.0.lock().unwrap();
-        output.copy_from_slice(&data[offset as usize..offset as usize + output.len()]);
-        Ok(())
-    }
-    fn size_bytes(&self) -> u64 {
-        self.0.lock().unwrap().len() as u64
-    }
-}
-
-impl BlockDevice for Memory {
-    fn write_at(&self, offset: u64, input: &[u8]) -> fs_core::Result<()> {
-        let mut data = self.0.lock().unwrap();
-        data[offset as usize..offset as usize + input.len()].copy_from_slice(input);
-        Ok(())
-    }
-    fn is_writable(&self) -> bool {
-        true
-    }
-}
-
-impl BlockIo for Memory {
-    fn read_exact_at(&mut self, offset: u64, output: &mut [u8]) -> Result<(), String> {
-        BlockRead::read_at(self, offset, output).map_err(|e| e.to_string())
-    }
-    fn write_all_at(&mut self, offset: u64, input: &[u8]) -> Result<(), String> {
-        BlockDevice::write_at(self, offset, input).map_err(|e| e.to_string())
-    }
-    fn size(&self) -> u64 {
-        self.size_bytes()
-    }
-}
-
-/// An owned copy of a source, for the strict API, which takes its source by
-/// value.
-struct Owned(Vec<u8>);
-
-impl BlockRead for Owned {
-    fn read_at(&self, offset: u64, output: &mut [u8]) -> fs_core::Result<()> {
-        let end = offset
-            .checked_add(output.len() as u64)
-            .filter(|&end| end <= self.0.len() as u64)
-            .ok_or(fs_core::Error::OutOfBounds {
-                offset,
-                len: output.len() as u64,
-                size: self.0.len() as u64,
-            })?;
-        output.copy_from_slice(&self.0[offset as usize..end as usize]);
-        Ok(())
-    }
-    fn size_bytes(&self) -> u64 {
-        self.0.len() as u64
-    }
-}
+const SIZE: u64 = 16 * 1024 * 1024;
 
 fn pattern(seed: u8, length: usize) -> Vec<u8> {
     (0..length)
@@ -92,20 +38,12 @@ fn pattern(seed: u8, length: usize) -> Vec<u8> {
         .collect()
 }
 
-/// The healthy volume, and the record numbers of a live file and of the
-/// deleted one.
-fn healthy() -> (Vec<u8>, u64) {
-    let mut memory = Memory(Arc::new(Mutex::new(vec![0; SIZE])));
-    fs_ntfs::mkfs::format_filesystem(
-        &mut memory,
-        SIZE as u64,
-        4096,
-        1024,
-        Some("LAYERS"),
-        Some(7),
-    )
-    .unwrap();
-    let volume = Volume::open_writable(memory.clone()).unwrap();
+/// The healthy volume, and the record number of the live file `kept.bin`.
+fn healthy() -> (Arc<ScratchVolume>, u64) {
+    let mut disk = ScratchVolume::new("layers-conformance", SIZE);
+    fs_ntfs::mkfs::format_filesystem(&mut disk, SIZE, 4096, 1024, Some("LAYERS"), Some(7)).unwrap();
+    let disk = Arc::new(disk);
+    let volume = Volume::open_writable(Arc::clone(&disk)).unwrap();
     volume.create_directory("/", "docs").unwrap();
     let kept = volume.create_file("/docs", "kept.bin").unwrap();
     volume
@@ -122,18 +60,24 @@ fn healthy() -> (Vec<u8>, u64) {
     volume.remove_file("/gone.bin").unwrap();
     NtfsVolumeAPI::flush(&volume).unwrap();
     drop(volume);
-    let bytes = memory.0.lock().unwrap().clone();
-    (bytes, kept)
+    (disk, kept)
 }
 
-fn record_offset(image: &[u8], number: u64) -> usize {
-    let boot = parse_boot_sector(&image[..512]).unwrap();
-    (boot.mft_lcn * boot.cluster_size + number * boot.file_record_size) as usize
+fn record_offset(image: &dyn BlockRead, number: u64) -> u64 {
+    let mut sector = [0; 512];
+    image.read_at(0, &mut sector).unwrap();
+    let boot = parse_boot_sector(&sector).unwrap();
+    boot.mft_lcn * boot.cluster_size + number * boot.file_record_size
 }
 
-struct NtfsDriver;
+/// The record number of `kept.bin`, which `healthy` learns when it builds
+/// the volume that `damaged` is handed.
+#[derive(Default)]
+struct NtfsDriver {
+    kept: OnceLock<u64>,
+}
 
-impl Driver for NtfsDriver {
+impl SourceDriver for NtfsDriver {
     type Adapter = NtfsAdapter;
     type StrictError = String;
 
@@ -141,10 +85,8 @@ impl Driver for NtfsDriver {
         NtfsAdapter::from_source(source)
     }
 
-    fn strict(&self, source: &dyn BlockRead) -> Result<(), String> {
-        let mut bytes = vec![0; source.size_bytes() as usize];
-        source.read_at(0, &mut bytes).map_err(|e| e.to_string())?;
-        let volume = NtfsVolume::open(Owned(bytes)).map_err(|e| e.to_string())?;
+    fn strict(&self, source: Arc<dyn BlockRead>) -> Result<(), String> {
+        let volume = NtfsVolume::open(source).map_err(|e| e.to_string())?;
         let mut pending = vec![volume.root().map_err(|e: LayerError| e.to_string())?];
         while let Some(directory) = pending.pop() {
             for entry in volume.read_dir(&directory).map_err(|e| e.to_string())? {
@@ -161,45 +103,50 @@ impl Driver for NtfsDriver {
         Ok(())
     }
 
-    fn healthy(&self) -> Vec<u8> {
-        healthy().0
+    fn healthy(&self) -> Arc<dyn BlockRead> {
+        let (disk, kept) = healthy();
+        let known = *self.kept.get_or_init(|| kept);
+        assert_eq!(
+            known, kept,
+            "every healthy volume puts kept.bin in one record"
+        );
+        disk
     }
 
-    fn damaged(&self) -> Vec<Damaged> {
-        let (image, kept) = healthy();
-        let mut boot = image.clone();
-        boot[3..11].copy_from_slice(b"NOTNTFS ");
-        let mut torn = image.clone();
-        let at = record_offset(&image, kept);
-        torn[at + 510] ^= 0xff;
-        let unreadable = image.clone();
+    fn damaged(&self, healthy: &Arc<dyn BlockRead>) -> Vec<DamagedSource> {
+        let kept = *self.kept.get().expect("the healthy volume is built first");
+        let at = record_offset(healthy.as_ref(), kept);
+        let mut torn = [0; 1];
+        healthy.read_at(at + 510, &mut torn).unwrap();
+        let boot = Overlay::new(Arc::clone(healthy)).patch(3, *b"NOTNTFS ");
+        let torn = Overlay::new(Arc::clone(healthy)).patch(at + 510, [torn[0] ^ 0xff]);
         vec![
-            Damaged::new(
+            DamagedSource::new(
                 "boot signature",
-                boot,
+                Arc::new(boot),
                 Evidence::Damage(DamageKind::Signature),
             ),
-            Damaged::new("torn record", torn, Evidence::FailedCandidate),
-            Damaged::new(
+            DamagedSource::new("torn record", Arc::new(torn), Evidence::FailedCandidate),
+            DamagedSource::new(
                 "unreadable record",
-                unreadable,
+                Arc::clone(healthy),
                 Evidence::Damage(DamageKind::Unreadable),
             )
-            .unreadable(Extent::new(at as u64, 1024)),
+            .unreadable(Extent::new(at, 1024)),
         ]
     }
 }
 
 #[test]
 fn the_salvage_adapter_passes_the_core_conformance_set() {
-    run(&NtfsDriver).assert_conforms();
+    run_sources(&NtfsDriver::default()).assert_conforms();
 }
 
 #[test]
 fn the_healthy_volume_passes_the_core_checks() {
     use fs_core::layers::conformance::{self, Expected, Limits};
-    let (image, _) = healthy();
-    let volume = NtfsVolume::open(Owned(image)).unwrap();
+    let (disk, _) = healthy();
+    let volume = NtfsVolume::open(disk).unwrap();
     conformance::check_healthy(
         &volume,
         &[

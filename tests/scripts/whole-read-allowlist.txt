@@ -29,6 +29,3 @@ src/idx_block.rs:786:structMemDev # A toy device of at most 55 KiB holding one I
 src/mft_bitmap.rs:848:structMemDev # A 2 KiB toy device holding one non-resident $MFT:$Bitmap.
 src/mft_io.rs:1244:structMemDev # A 4 KiB toy device holding one synthetic boot sector.
 tests/repair_plan_file.rs:33:structMemDev # A 79-byte toy device, too short to hold a boot sector's serial number.
-tests/layers_conformance.rs:31:structMemory # Moves to SourceDriver over a ScratchVolume once rust-fs-core 0.5.2 ships it; that change removes this line.
-tests/layers_conformance.rs:69:structOwned # Moves to SourceDriver over a ScratchVolume once rust-fs-core 0.5.2 ships it; that change removes this line.
-tests/layers_conformance.rs:98:vec![0;SIZE] # Moves to SourceDriver over a ScratchVolume once rust-fs-core 0.5.2 ships it; that change removes this line.
