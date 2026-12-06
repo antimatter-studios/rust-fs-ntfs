@@ -61,6 +61,4 @@ deny = []
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# The temporary core pin for source conformance (Cargo.toml's [patch.crates-io]).
-# Parts of test_support ship in rust-fs-core before its 0.5.2 release.
-allow-git = ["https://github.com/antimatter-studios/rust-fs-core"]
+allow-git = []
