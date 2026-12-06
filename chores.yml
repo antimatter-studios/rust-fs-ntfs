@@ -63,7 +63,7 @@ vars:
   #
   # v4.4.0 is the release whose persistent QEMU guest (scripts/local-vm.py)
   # is the local Windows VM; the vm:* tasks below run it in place.
-  HARNESS_REF: v4.4.0
+  HARNESS_REF: v4.8.0
 
   # The Linux test VM (fs-linux-test-harness): where Linux's own ntfs3
   # mounts what this crate writes, `chore test:kernel` (#486). Not a cargo
