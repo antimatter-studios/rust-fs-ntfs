@@ -18,6 +18,7 @@
 //! Everything here is behind the `plan-file` feature.
 
 use crate::block_io::BlockIo;
+use crate::fsck::Seen;
 use crate::fsck::{check_io, CheckReport};
 use crate::repair_plan::{
     check_unit_on_device, load_plan, PlanFileError, PlanSourceError, PlanUnit, PlannedWrite,
@@ -697,6 +698,29 @@ pub fn apply_in_place<D: BlockIo + ?Sized, J: BlockIo + ?Sized>(
     apply_in_place_observed(plan, plan_sha256, device, journal, &mut Unwatched)
 }
 
+/// Refuse to apply or resume `plan` on a device Windows is hibernated on, as
+/// it is or as the plan leaves it, or where either cannot be told.
+/// Windows may have been started and hibernated since the plan was made, or
+/// since an apply of it stopped. Writes nothing.
+pub fn refuse_hibernated<D: BlockIo + ?Sized>(
+    plan: &SavedPlan,
+    device: &mut D,
+) -> Result<(), InPlaceError> {
+    crate::fsck::refuse_hibernated_after_io(device, &after_images(&plan.units), DOING)
+        .map_err(|e| InPlaceError::Io(e.to_string()))
+}
+
+const DOING: &str = "in-place repair";
+
+/// What `units` leave, in the order they write it.
+fn after_images(units: &[PlanUnit]) -> Vec<(u64, &[u8])> {
+    units
+        .iter()
+        .flat_map(|unit| &unit.writes)
+        .map(|w| (w.offset, w.after.as_slice()))
+        .collect()
+}
+
 /// [`apply_in_place`], telling `observer` the progress before the first
 /// unit and after each unit is marked applied, and asking it before each
 /// unit begins whether to stop (#956). A stop returns
@@ -710,6 +734,7 @@ pub fn apply_in_place_observed<D: BlockIo + ?Sized, J: BlockIo + ?Sized>(
     journal: &mut J,
     observer: &mut dyn ApplyObserver,
 ) -> Result<CheckReport, InPlaceError> {
+    refuse_hibernated(plan, device)?;
     let binding = JournalBinding {
         plan_sha256,
         source_size: plan.source_size,
@@ -792,6 +817,17 @@ pub fn resume_in_place_observed<D: BlockIo + ?Sized, J: BlockIo + ?Sized>(
     journal: &mut J,
     observer: &mut dyn ApplyObserver,
 ) -> Result<CheckReport, InPlaceError> {
+    // Looked at first. Where the disk cannot be told, the repair may have been
+    // cut while it wrote what the look needs: that is for after the journal
+    // and the device have been checked against each other, below.
+    let unreadable = match crate::fsck::refuse_if_hibernated(device, DOING) {
+        Ok(Seen::NotHibernated) => {
+            refuse_hibernated(plan, device)?;
+            None
+        }
+        Ok(Seen::Unreadable(refusal)) => Some(refusal),
+        Err(e) => return Err(InPlaceError::Io(e.to_string())),
+    };
     let binding = JournalBinding {
         plan_sha256,
         source_size: plan.source_size,
@@ -824,6 +860,9 @@ pub fn resume_in_place_observed<D: BlockIo + ?Sized, J: BlockIo + ?Sized>(
             }));
         }
     }
+    if let (Some(refusal), None, 0) = (&unreadable, stopped.open, stopped.applied) {
+        return Err(InPlaceError::Io(refusal.to_string()));
+    }
     let mut at = read.torn.map_or(length as u64, |t| t.offset);
     if read.records.is_empty() {
         at = 0;
@@ -855,6 +894,27 @@ pub fn resume_in_place_observed<D: BlockIo + ?Sized, J: BlockIo + ?Sized>(
         }
     }
 
+    if let (Some(refusal), None) = (&unreadable, open) {
+        // Cut between units, each of which was just read back whole. What the
+        // apply looked at when it began is the device with their before-images.
+        let mut before = Vec::new();
+        for write in plan.units[..applied]
+            .iter()
+            .rev()
+            .flat_map(|u| u.writes.iter().rev())
+        {
+            before.push((write.offset, write.before.as_slice()));
+        }
+        crate::fsck::refuse_hibernated_resume_io(
+            device,
+            &before,
+            &after_images(&plan.units[applied..]),
+            refusal,
+            DOING,
+        )
+        .map_err(|e| InPlaceError::Io(e.to_string()))?;
+    }
+
     let mut done = ApplyProgress::of(plan);
     for unit in &plan.units[..applied] {
         done.past(unit);
@@ -876,6 +936,16 @@ pub fn resume_in_place_observed<D: BlockIo + ?Sized, J: BlockIo + ?Sized>(
                     end,
                 });
             }
+        }
+        if let Some(refusal) = &unreadable {
+            crate::fsck::refuse_hibernated_resume_io(
+                device,
+                &after_images(std::slice::from_ref(unit)),
+                &after_images(&plan.units),
+                refusal,
+                DOING,
+            )
+            .map_err(|e| InPlaceError::Io(e.to_string()))?;
         }
         observer.progress(done);
         write_unit(plan, o, device, journal, &mut at)?;

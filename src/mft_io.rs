@@ -890,6 +890,7 @@ where
     F: FnOnce(&mut [u8]) -> Result<(), Error>,
 {
     let mut io = PathIo::open_rw(path)?;
+    crate::fsck::refuse_hibernated_io(&mut io, "a write to the volume")?;
     update_mft_record_io(&mut io, record_number, mutate)
 }
 

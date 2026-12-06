@@ -239,6 +239,6 @@ pub fn replay_logfile_in_memory<D: BlockRead>(device: D) -> Result<ReplayedVolum
     if !logfile_state(&replayed.device)?.needs_replay() {
         return Ok(replayed);
     }
-    replayed.report = Some(fsck::replay_logfile_io(&mut replayed)?);
+    replayed.report = Some(fsck::replay_logfile_in_memory_io(&mut replayed)?);
     Ok(replayed)
 }
