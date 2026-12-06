@@ -25,8 +25,8 @@ for flags in "" "-n" "-fn" "-y" "-p"; do
         '.fs == "ntfs" and .clean == true and .dirty == false and .exit == 0 and .found == 0 and (.findings | length) == 0' \
         "$SANDBOX/fsck.json"
 done
-jq_check "the report names the five things it checks" \
-    '.checks == ["dirty_flag", "logfile", "mft_mirror", "mft_records", "cluster_allocation"]' "$SANDBOX/fsck.json"
+jq_check "the report names the six things it checks" \
+    '.checks == ["dirty_flag", "logfile", "mft_mirror", "mft_records", "cluster_allocation", "file_name_index"]' "$SANDBOX/fsck.json"
 jq_check "the report says it is not chkdsk" '.scope | test("not a full structural check") and test("chkdsk")' "$SANDBOX/fsck.json"
 jq_check "the report counts the MFT records it read" '.scanned.mft_records >= 16' "$SANDBOX/fsck.json"
 jq_check "the report counts the clusters it accounted for" '.scanned.clusters >= 16000' "$SANDBOX/fsck.json"

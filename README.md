@@ -459,6 +459,16 @@ opened for writing, so it stays byte-identical. The report is `{"path":
 ..., "linked": true, "inode": N}`, N being the file's record for a hard
 link and the new link's for a symbolic one.
 
+Plain `write PATH` creates a file or overwrites it in place. The parent
+directory must exist. `write --atomic PATH` exits 3 before reading stdin or
+opening the image. This driver does not log its own changes in `$LogFile`,
+so it cannot replace a file in one step. Combining `--atomic` with `--at`
+gets the same refusal.
+
+`write --at` changes the file in place. A crash or power loss part-way through
+can leave that range half written: part old bytes, part new. `--atomic` does
+not apply to it.
+
 `write --at BYTES PATH` writes all of stdin at a byte position in an existing
 regular file, preserving the prefix and suffix. A write past EOF grows the
 file and zero-fills the gap, as Windows does; an empty input changes nothing.
@@ -467,9 +477,8 @@ links and other reparse points are never followed (exit 3); compressed,
 sparse and encrypted streams this driver cannot patch also answer exit 3.
 Input is buffered before opening the image, and the full edit is rehearsed
 before a writable open, so predictable refusals leave it byte-identical.
-The report is `{"path": ..., "at": N, "bytes": N, "size": N}`. Plain `write`
-still creates or replaces; `--offset` stays the filesystem's position inside
-TARGET, independent of `--at`.
+The report is `{"path": ..., "at": N, "bytes": N, "size": N}`.
+`--offset` stays the filesystem's position inside TARGET, independent of `--at`.
 
 `truncate PATH SIZE` sets a regular file's length to SIZE bytes, an unsigned
 decimal count without a suffix. Shrinking frees whole clusters past the new

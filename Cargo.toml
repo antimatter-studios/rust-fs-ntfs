@@ -73,9 +73,12 @@ test = true
 # its man section, and the licence files at the root. CAVEATS is the default,
 # packaging/CAVEATS. Core checks the names against `rust-fs-ntfs generate
 # names`, so a tool added to the binary and not here fails the package step.
+# NOTICE names the Windows data the binary embeds, and THIRD-PARTY-LICENSES.md
+# (scripts/third-party-licenses.py) every linked crate's notices; both ship
+# beside the licences (#1469). tests/scripts/package-preflight.sh holds this.
 [package.metadata.package-cli]
 names = { "fs.ntfs" = 1, "fsck.ntfs" = 8, "mkfs.ntfs" = 8 }
-licenses = ["LICENSE-APACHE", "LICENSE-MIT"]
+licenses = ["LICENSE-APACHE", "LICENSE-MIT", "NOTICE", "THIRD-PARTY-LICENSES.md"]
 
 [features]
 # The command-line tools and nothing else. The plumbing they share --
@@ -217,7 +220,6 @@ harness = false
 # (#1298). Dev-only: ntfs is a dev-dependency, and `cargo publish` drops
 # this table.
 [patch.crates-io]
-rust-fs-core = { git = "https://github.com/antimatter-studios/rust-fs-core", rev = "b81193d2ea2691f18f01ddec697466332493d03f" }
 ntfs = { path = "vendor/ntfs" }
 
 [profile.release]
