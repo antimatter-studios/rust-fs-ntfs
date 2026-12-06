@@ -29,7 +29,7 @@ require_line "$upload" '          if-no-files-found: error'
 
 scan="$(step 'Rescue scan totals agree with fsutil fsinfo ntfsinfo')"
 require_line "$scan" '        id: rescue-scan'
-require_line "$scan" '          cargo test --locked --test rescue_scan_windows 2>&1 | Tee-Object -FilePath tmp/rescue-scan/windows-scan.log'
+require_line "$scan" '          cargo test --locked --test main -- rescue_scan_windows:: 2>&1 | Tee-Object -FilePath tmp/rescue-scan/windows-scan.log'
 require_line "$scan" '          exit $LASTEXITCODE'
 if grep -q 'continue-on-error:' <<< "$scan"; then
     printf 'FAIL rescue scan evidence: grading must propagate failure\n' >&2
