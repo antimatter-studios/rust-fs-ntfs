@@ -12,16 +12,26 @@ name: Slate checker oracle (advisory)
 # measured run of reliability; until then it reports, it does not gate.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   # Daily, so #694's reliability window fills in days rather than weeks;
   # scheduled runs are always on main (#883).
   schedule:
     - cron: '17 4 * * *'
   workflow_dispatch:
+# A new head cancels this workflow's obsolete runs of the same pull request.
+# Every other run has a group of its own, so main pushes, merge groups,
+# scheduled and manual runs, and `red:` evidence are never cancelled or
+# replaced (#1360). tests/scripts/ci-concurrency.sh holds this block.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'red:') && !startsWith(github.head_ref, 'red/') && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'red:') && !startsWith(github.head_ref, 'red/') }}
+
 permissions:
   contents: read
 jobs:
 
   writer-cases-gate:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -31,6 +41,7 @@ jobs:
         run: runner-gate pick linux-x64
 
   writer-cases:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: Capture matrix data writes before Windows mounts
     needs: writer-cases-gate
     runs-on: ${{ needs.writer-cases-gate.outputs.runner }}
@@ -39,7 +50,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: C toolchain for the gated runner
         if: runner.environment == 'self-hosted'
-        run: sudo apt-get update && sudo apt-get install -y build-essential
+        run: bash scripts/apt-ubuntu.sh build-essential
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.95.0
@@ -77,8 +88,7 @@ jobs:
             >tmp/logs/slate-writer-capture.log 2>&1
       - name: Prepare a separate uninitialized-log source for Slate's write lab
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ntfs-3g
+          bash scripts/apt-ubuntu.sh ntfs-3g
           bash scripts/slate-lab-source.sh \
             tmp/slate-writer/images/cli-write-at-win-verify-chkdsk.img \
             tmp/slate-writer/lab-source/slate-write-lab-source.img
@@ -203,7 +213,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux build tools
-        run: sudo apt-get update && sudo apt-get install -y build-essential
+        run: bash scripts/apt-ubuntu.sh build-essential
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.95.0
@@ -284,7 +294,7 @@ jobs:
 
   slate-writes-windows-gate:
     needs: slate-check
-    if: ${{ !cancelled() }}
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (!cancelled())
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -301,7 +311,7 @@ jobs:
   slate-writes-windows:
     name: Windows grades each Slate-written copy
     needs: [slate-check, slate-writes-windows-gate]
-    if: ${{ !cancelled() }}
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (!cancelled())
     runs-on: ${{ needs.slate-writes-windows-gate.outputs.runner || 'windows-latest' }}
     # Three 256 MiB copies, each one read-only chkdsk and one read capture.
     timeout-minutes: 30
