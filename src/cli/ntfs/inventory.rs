@@ -62,24 +62,25 @@ extern "system" {
     fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
 }
 
-/// Route Ctrl-C and SIGTERM, or a Windows console's Ctrl-C and Ctrl-Break,
-/// to the cancellation flag, so an interrupted batch still prints its
-/// records and a cursor that resumes it.
+/// Route SIGINT and SIGTERM to the inventory cancellation flag.
+#[cfg(unix)]
 fn install_cancel_handler() {
-    #[cfg(unix)]
     // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
     unsafe {
         let handler = on_cancel_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
         libc::signal(libc::SIGINT, handler);
         libc::signal(libc::SIGTERM, handler);
     }
-    #[cfg(windows)]
-    // SAFETY: the routine only stores to an atomic and lives for the
-    // whole process. Without a console the call fails and Ctrl-C keeps
-    // its default, which is the behaviour before this handler existed.
-    unsafe {
-        SetConsoleCtrlHandler(Some(on_console_ctrl), 1);
+}
+
+/// Route Ctrl-C and Ctrl-Break to the inventory cancellation flag.
+#[cfg(windows)]
+fn install_cancel_handler() -> std::io::Result<()> {
+    // SAFETY: the routine only stores to an atomic and lives for the whole process.
+    if unsafe { SetConsoleCtrlHandler(Some(on_console_ctrl), 1) } == 0 {
+        return Err(std::io::Error::last_os_error());
     }
+    Ok(())
 }
 
 pub fn command() -> Cmd {
@@ -122,11 +123,17 @@ pub fn command() -> Cmd {
 pub fn run<T: BlockIo + ?Sized>(io: &mut T, sub: &ArgMatches) -> Result<Outcome, CliError> {
     let max_slots = *sub.get_one::<u64>("max-slots").expect("clap requires it");
     let cursor = *sub.get_one::<u64>("cursor").expect("clap defaults it");
-    #[cfg(all(windows, feature = "harness"))]
-    console_test::enable_ctrl_c()?;
+    #[cfg(unix)]
     install_cancel_handler();
-    #[cfg(all(windows, feature = "harness"))]
-    console_test::wait_for_cancel(&CANCELLED)?;
+    #[cfg(windows)]
+    {
+        let handler = install_cancel_handler();
+        #[cfg(feature = "harness")]
+        console_test::wait_for_cancel(&CANCELLED, handler)?;
+        // Inventory can also run without an attached console.
+        #[cfg(not(feature = "harness"))]
+        let _ = handler;
+    }
     let cancelled = || CANCELLED.load(Ordering::Relaxed);
     let mut out = String::new();
     for line in lines_cancellable(io, cursor, max_slots, &cancelled)? {

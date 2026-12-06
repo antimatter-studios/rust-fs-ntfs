@@ -1,0 +1,34 @@
+name: Windows-authored native read fixtures, extracted sparse
+description: >
+  Download the ntfs-windows-native-read-fixtures artifact as its zip and
+  extract it with scripts/unzip-sparse.py, so the all-zero blocks of the
+  256 MiB Windows volumes are never written. actions/download-artifact's own
+  extraction writes them dense: 3.3 GB per job, where this writes the 40 MB
+  zip and about 165 MB of data. The contents are the same byte for byte
+  (each member's CRC-32 is checked); scripts/sparse-fixtures.sh still runs
+  after it in each job and proves the SHA-256 of every image.
+inputs:
+  path:
+    description: Directory the fixtures go into
+    default: test-disks
+runs:
+  using: composite
+  steps:
+    - name: Download the fixtures' zip, unextracted
+      uses: actions/download-artifact@v8
+      with:
+        name: ntfs-windows-native-read-fixtures
+        path: ${{ runner.temp }}/ntfs-windows-native-read-fixtures-zip
+        skip-decompress: true
+    - name: Extract it sparse
+      shell: bash
+      run: |
+        set -euo pipefail
+        shopt -s nullglob
+        zips=("$RUNNER_TEMP"/ntfs-windows-native-read-fixtures-zip/*)
+        if [ "${#zips[@]}" -ne 1 ]; then
+            echo "windows-native-fixtures: expected one downloaded zip, found ${#zips[@]}: ${zips[*]}" >&2
+            exit 1
+        fi
+        python3 scripts/unzip-sparse.py "${zips[0]}" "${{ inputs.path }}"
+        rm -f "${zips[0]}"

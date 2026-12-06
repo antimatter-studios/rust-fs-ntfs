@@ -10,9 +10,33 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 RUNNER = ROOT / "scripts/run-fixture-process.py"
+# How long the watchdog may take, past its own deadline, to start, kill the
+# child's tree and return. Its own termination waits up to 10 s (the job's
+# grace, then the process wait), and a slow Windows runner with real-time
+# scanning starts each interpreter in seconds. These tests are about the
+# watchdog's deadline, so the outer bound must never be the one that fires:
+# run 47368627073 gave it 5 s past a 20 s deadline, and that ran out first.
+KILL_ALLOWANCE_SECONDS = 60
 
 
 class FixtureProcess(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # The first PowerShell process on a fresh hosted runner is slow to
+        # start and to compile the phase timer. A case that paid that cost
+        # reached its overall deadline before its phase deadline, so run one
+        # empty phase first, outside every case's deadline. The job timeout
+        # bounds this call. A case that needs PowerShell still fails without it.
+        pwsh = shutil.which("pwsh")
+        if pwsh:
+            helper = str(ROOT / "test-disks/windows-fixture.ps1").replace("'", "''")
+            subprocess.run(
+                [pwsh, "-NoProfile", "-Command",
+                 f"$ErrorActionPreference = 'Stop'; . '{helper}'; "
+                 "Invoke-FixturePhase -PhaseName warm-up -PhaseTimeoutSeconds 30 -PhaseAction { }"],
+                check=True,
+            )
+
     def setUp(self):
         self.sandbox = tempfile.TemporaryDirectory(prefix="fixture process ")
         self.addCleanup(self.sandbox.cleanup)
@@ -20,7 +44,7 @@ class FixtureProcess(unittest.TestCase):
         self.logs = self.work / "logs"
         self.lifecycle = self.work / "lifecycle.log"
 
-    def run_child(self, source, timeout=10, executable=None):
+    def run_child(self, source, timeout=10, executable=None, watch_phases=False):
         executable = executable or sys.executable
         suffix = ".ps1" if pathlib.Path(executable).stem == "pwsh" else ".py"
         script = self.work / ("child fixture" + suffix)
@@ -28,12 +52,17 @@ class FixtureProcess(unittest.TestCase):
         arguments = [executable, str(script)]
         if suffix == ".ps1":
             arguments = [executable, "-NoProfile", "-File", str(script)]
-        return subprocess.run(
-            [sys.executable, str(RUNNER), "--timeout-seconds", str(timeout),
-             "--log-dir", str(self.logs), "--lifecycle", str(self.lifecycle),
-             "--", *arguments],
-            capture_output=True, text=True, timeout=25,
-        )
+        outer = max(timeout, 1) + KILL_ALLOWANCE_SECONDS
+        try:
+            return subprocess.run(
+                [sys.executable, str(RUNNER), "--timeout-seconds", str(timeout),
+                 "--log-dir", str(self.logs), "--lifecycle", str(self.lifecycle),
+                 *(["--watch-phases"] if watch_phases else []), "--", *arguments],
+                capture_output=True, text=True, timeout=outer,
+            )
+        except subprocess.TimeoutExpired as error:
+            self.fail(f"the watchdog did not return within {KILL_ALLOWANCE_SECONDS}s of its "
+                      f"{timeout}s deadline: {error.stdout!r} {error.stderr!r}")
 
     def report(self):
         return json.loads((self.logs / "result.json").read_text(encoding="utf-8"))
@@ -52,6 +81,86 @@ class FixtureProcess(unittest.TestCase):
         self.assertEqual(self.report()["exit_code"], 7)
         self.assertIn("native failed", (self.logs / "stderr.log").read_text())
 
+    def test_phase_deadline_ends_the_producer_before_its_overall_deadline(self):
+        source = (
+            "import json,os,pathlib,time\n"
+            "print('before the stall', flush=True)\n"
+            "phase = {'id': 'phase-7', 'name': 'win-read', 'seconds': 1}\n"
+            "state = pathlib.Path(os.environ['NTFS_FIXTURE_PHASE_STATE'])\n"
+            "state.write_text(json.dumps(phase))\n"
+            "time.sleep(0.5)\n"
+            "state.write_text('{')\n"
+            "time.sleep(30)\n"
+        )
+        result = self.run_child(source, timeout=20, watch_phases=True)
+        self.assertEqual(result.returncode, 124, result.stdout + result.stderr)
+        self.assertLess(self.report()["elapsed_seconds"], 15)
+        self.assertEqual(self.report()["timed_out_phase"], "win-read")
+        self.assertIn("win-read", result.stderr)
+        self.assertIn("before the stall", result.stdout, "the job log lost the producer's output")
+
+    def test_blocked_dotnet_phase_and_its_descendant_end_at_the_phase_deadline(self):
+        pwsh = shutil.which("pwsh")
+        self.assertIsNotNone(pwsh, "install PowerShell with chore setup:tools")
+
+        def quoted(value):
+            return "'" + str(value).replace("'", "''") + "'"
+
+        marker = self.work / "descendant-survived"
+        ready = self.work / "descendant-started"
+        leaf = self.work / "leaf.py"
+        leaf.write_text(
+            "import pathlib,sys,time\n"
+            "pathlib.Path(sys.argv[1]).write_text('ready')\n"
+            "time.sleep(12)\n"
+            "pathlib.Path(sys.argv[2]).write_text('alive')\n",
+            encoding="utf-8",
+        )
+        source = (
+            "$ErrorActionPreference = 'Stop'\n"
+            f". {quoted(ROOT / 'test-disks/windows-fixture.ps1')}\n"
+            "Write-FixturePhase test-fixture attach\n"
+            "Invoke-FixturePhase -PhaseName attach -PhaseTimeoutSeconds 3 -PhaseAction {\n"
+            "    $start = [Diagnostics.ProcessStartInfo]::new()\n"
+            f"    $start.FileName = {quoted(sys.executable)}\n"
+            "    $start.UseShellExecute = $false\n"
+            f"    foreach ($a in {quoted(leaf)}, {quoted(ready)}, {quoted(marker)}) {{ $start.ArgumentList.Add($a) }}\n"
+            "    $null = [Diagnostics.Process]::Start($start)\n"
+            "    [Threading.Thread]::Sleep(60000)\n"
+            "}\n"
+        )
+        # The overall deadline leaves room for a slow runner to start PowerShell
+        # and load the helper before the phase begins: run 47443583897 spent
+        # 22 s there and hit the overall deadline first. The phase (3 s plus
+        # the watchdog's grace) still ends the producer long before 40 s.
+        result = self.run_child(source, timeout=40, executable=pwsh, watch_phases=True)
+        self.assertEqual(result.returncode, 124, result.stdout + result.stderr)
+        self.assertEqual(self.report().get("timed_out_phase"), "attach", self.report())
+        self.assertLess(self.report()["elapsed_seconds"], 38)
+        self.assertIn("test-fixture attach", self.lifecycle.read_text())
+        self.assertTrue(ready.exists(), "the descendant never started, so nothing was proven")
+        time.sleep(13)
+        self.assertFalse(marker.exists(), "the blocked phase's descendant outlived the watchdog")
+
+    def test_finished_phases_leave_a_normal_run_and_its_artifact(self):
+        pwsh = shutil.which("pwsh")
+        self.assertIsNotNone(pwsh, "install PowerShell with chore setup:tools")
+        helper = str(ROOT / "test-disks/windows-fixture.ps1").replace("'", "''")
+        artifact = self.work / "artifact"
+        target = str(artifact).replace("'", "''")
+        source = (
+            "$ErrorActionPreference = 'Stop'\n"
+            f". '{helper}'\n"
+            "foreach ($n in 1..20) {\n"
+            "    Invoke-FixturePhase -PhaseName \"quick-$n\" -PhaseTimeoutSeconds 30 -PhaseAction { }\n"
+            "}\n"
+            f"[IO.File]::WriteAllText('{target}', 'built')\n"
+        )
+        result = self.run_child(source, timeout=20, executable=pwsh, watch_phases=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(artifact.read_text(), "built")
+        self.assertEqual((self.logs / "phase.json").read_text().strip(), "null")
+
     def test_uninterruptible_phase_is_killed_and_retains_its_last_phase(self):
         pwsh = shutil.which("pwsh")
         self.assertIsNotNone(pwsh, "install PowerShell with chore setup:tools")
@@ -65,10 +174,11 @@ class FixtureProcess(unittest.TestCase):
             "    [Threading.Thread]::Sleep(30000)\n"
             "}\n"
         )
+        deadline = 20
         started = time.monotonic()
-        result = self.run_child(source, timeout=20, executable=pwsh)
+        result = self.run_child(source, timeout=deadline, executable=pwsh)
         self.assertEqual(result.returncode, 124, result.stdout + result.stderr)
-        self.assertLess(time.monotonic() - started, 60)
+        self.assertLess(time.monotonic() - started, deadline + KILL_ALLOWANCE_SECONDS)
         self.assertTrue(self.report()["timed_out"])
         self.assertIsNotNone(self.report()["exit_code"])
         self.assertIn("phase=blocking-storage state=started", self.lifecycle.read_text())
