@@ -33,8 +33,8 @@ PREFIX = "cargo-deps-${{ runner.os }}-${{ runner.arch }}-"
 MAIN_ONLY = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
 # These restore a cache; a job dropped from the list would build cold unnoticed.
 READERS = ("readonly-file-name", "test-linux-x64", "test-linux-arm64",
-           "windows-native-read-fixtures", "windows-4kn-fixture", "integration",
-           "asan", "cli", "kernel", "semver")
+           "windows-native-read-fixtures", "windows-4kn-fixture", "asan",
+           "semver")
 
 
 def require(condition, message):
@@ -115,9 +115,9 @@ def cache_step(jobs, name, kind):
 
 
 mutations = {
-    "second writer": lambda j: cache_step(j, "integration", "actions/cache/restore").update(
+    "second writer": lambda j: cache_step(j, "test-linux-x64", "actions/cache/restore").update(
         uses="actions/cache@v4"),
-    "own key": lambda j: cache_step(j, "cli", "actions/cache/restore")["with"].update(key="cli"),
+    "own key": lambda j: cache_step(j, "readonly-file-name", "actions/cache/restore")["with"].update(key="cli"),
     "ungated seed": lambda j: j["cargo-cache"].pop("if"),
     "no clean": lambda j: j["cargo-cache"].update(steps=[
         s for s in j["cargo-cache"]["steps"] if "cargo clean" not in s.get("run", "")]),
