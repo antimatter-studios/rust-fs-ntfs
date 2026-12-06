@@ -3248,8 +3248,9 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: "0"
-      # Keep the existing 4 GiB guest budget for the NTFS kernel oracle.
-      FLTH_SHARED_MEMORY: 4G
+      # 1536 MiB is what the job's 3072 MiB QEMU budget (harness #354) admits
+      # beside the runner's 1024 MiB, and what the kernel tests run in.
+      FLTH_SHARED_MEMORY: 1536M
       FLTH_SHARED_CPUS: "2"
       CARGO_BUILD_JOBS: "2"
     steps:
