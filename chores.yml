@@ -227,7 +227,7 @@ tasks:
         read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
         bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
           op-sequence-reference-model op-sequence-reference-model "$lines" "$bytes" -- \
-          cargo test --profile test-opt --locked --test op_sequence_reference_model
+          cargo test --profile test-opt --locked --test main -- op_sequence_reference_model::
         n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/op-sequence-reference-model.log | awk '{s+=$4} END{print s+0}')
         # Eight declared contracts in #680, #731's named streams and #732's
         # EAs; zero selected is never a pass.
@@ -236,7 +236,7 @@ tasks:
         read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
         bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
           op-sequence-generator op-sequence-generator "$lines" "$bytes" -- \
-          cargo test --profile test-opt --locked --test op_sequence_generator
+          cargo test --profile test-opt --locked --test main -- op_sequence_generator::
         n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/op-sequence-generator.log | awk '{s+=$4} END{print s+0}')
         # Eight declared fixture-free contracts in #681, #684's pin format,
         # #731's stream opcodes and #732's EA opcodes, on every host leg,
@@ -246,7 +246,7 @@ tasks:
         read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
         bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
           op-sequence-readback op-sequence-readback "$lines" "$bytes" -- \
-          cargo test --profile test-opt --locked --test op_sequence_readback
+          cargo test --profile test-opt --locked --test main -- op_sequence_readback::
         n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/op-sequence-readback.log | awk '{s+=$4} END{print s+0}')
         # Four original seeds, four declared #682 image-harness contracts,
         # #683's corpus replay, #684's three shrink and capture contracts,
@@ -291,7 +291,7 @@ tasks:
 
         bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- \
           nice -n 10 cargo test --profile test-opt --locked --features cli,harness \
-          --test field_exhaustion_fn readonly_attribute_reflected_in_file_name -- --exact --nocapture
+          --test main -- field_exhaustion_fn::readonly_attribute_reflected_in_file_name --exact --nocapture
         grep -Fxq 'test readonly_attribute_reflected_in_file_name ... ok' tmp/logs/suite.log
         grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' tmp/logs/suite.log
         sha256sum --check tmp/logs/readonly-test.sha256
