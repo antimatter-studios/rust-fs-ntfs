@@ -171,6 +171,7 @@ tasks:
         --not-covered "windows-native-read-fixtures: Windows-authored fixtures require Windows"
         --not-covered "windows-4kn-fixture: Windows 4Kn fixtures require Windows"
         --not-covered "validate-mkfs-windows-run: the Windows matrix requires Windows"
+        --not-covered "cargo-cache: GitHub cache seeding, which builds but runs no test"
         lint clippy test:logfile-oracle test:scripts test:pwsh-scripts test:unit
         test:repair-journal test:mkfs test:repair-plan-copy test:op-sequence-models
         test:op-sequence-oracle check:op-sequence-samples test:unit:debug build:darwin-cross
