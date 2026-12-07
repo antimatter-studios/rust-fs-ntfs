@@ -3359,6 +3359,21 @@ fn a_copy_repair_reaches_what_windows_recovered_and_never_writes_its_source() {
         let _ = std::fs::remove_file(&target);
         copy_repair(&loaded, Path::new(&src), Path::new(&target))
             .unwrap_or_else(|e| panic!("{k}: copy-repair: {e}"));
+        // The capture is a 133 MiB partition with a few MiB of data. The
+        // target must keep the rest as holes: a dense copy wrote every zero
+        // and cost 133 MiB for each copy, which is what the interrupted
+        // suite's 25 GB was made of. `blocks` is the allocated size, not
+        // the apparent length.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let allocated = std::fs::metadata(&target).unwrap().blocks() * 512;
+            assert!(
+                allocated < loaded.source_size,
+                "{k}: the copy-repair target is {allocated} bytes allocated for a \
+                 133 MiB capture: the holes were written as zeros"
+            );
+        }
         assert_eq!(
             common::sha256_file(&src).unwrap(),
             pristine_sha,

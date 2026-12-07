@@ -779,18 +779,32 @@ fn copy_source<T: BlockIo + ?Sized>(
     mut file: std::fs::File,
     target: &std::path::Path,
 ) -> Result<(), CopyRepairError> {
-    use std::io::Write;
+    use std::io::{Seek, SeekFrom, Write};
     let copy_err =
         |e: String| CopyRepairError::Io(format!("copy into '{}': {e}", target.display()));
     let mut chunk = vec![0u8; COPY_CHUNK];
     let mut at = 0;
+    // A 133 MiB partition is a few MiB of data in a hole. Writing every
+    // chunk made a dense target and paid 133 MiB for each copy; a chunk
+    // that reads as zeros is a hole in the source and is left as one here.
+    // The copy still reads every byte the source has, and the target still
+    // reads as the same image.
     while at < plan.source_size {
         let n = (plan.source_size - at).min(COPY_CHUNK as u64) as usize;
         from.read_exact_at(at, &mut chunk[..n]).map_err(copy_err)?;
-        file.write_all(&chunk[..n])
-            .map_err(|e| copy_err(e.to_string()))?;
+        if chunk[..n].iter().all(|&b| b == 0) {
+            file.seek(SeekFrom::Current(n as i64))
+                .map_err(|e| copy_err(e.to_string()))?;
+        } else {
+            file.write_all(&chunk[..n])
+                .map_err(|e| copy_err(e.to_string()))?;
+        }
         at += n as u64;
     }
+    // A last hole is not written by a seek, so the length is set
+    // explicitly; ``set_len`` does not allocate the blocks.
+    file.set_len(plan.source_size)
+        .map_err(|e| copy_err(e.to_string()))?;
     // The copy is durable before the first unit lands on it.
     file.sync_all().map_err(|e| copy_err(e.to_string()))
 }
