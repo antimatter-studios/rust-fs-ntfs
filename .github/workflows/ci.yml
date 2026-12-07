@@ -6,6 +6,11 @@ on:
     tags: ['v*']
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+  # Callable, so release.yml runs THIS gate on a tag rather than keeping
+  # its own copy of the suite and the Windows chkdsk run. The two drifted
+  # while they were separate, and a release gate weaker than the branch
+  # gate is worse than none, because it still reports green.
+  workflow_call:
   # The merge queue's run: main plus the queued pull requests, the run that
   # decides whether they land. The queue reads ci-ok only from a workflow
   # that triggers here.

@@ -15,8 +15,10 @@
 #     packages with the same core whose scripts run in place here and the
 #     pull-request `cli` job packaged with;
 #   - with `toolchain` equal to rust-toolchain.toml's channel;
-#   - granting exactly what its attach job needs, and gated on the same two
-#     jobs crates.io publishing is;
+#   - granting exactly what its attach job needs, and gated on the same
+#     gates crates.io publishing is: the branch gate, which is ci.yml's
+#     whole pipeline when the release calls it (`gate`), or the two jobs
+#     this file used to keep copies of;
 #
 # and holds the repository to having no copy left: no scripts/package-cli.sh,
 # no test of one, no attest step or package-cli job of its own, nothing that
@@ -79,10 +81,14 @@ call_complaints() {
     done
 
     needs="$(printf '%s\n' "$job" | sed -n 's/^    needs:[[:space:]]*//p')"
-    for gate in crates-test validate-windows; do
-        [[ "$needs" =~ (^|[^a-z-])$gate([^a-z-]|$) ]] \
-            || echo "the calling job does not need $gate, so an unvalidated binary could ship"
-    done
+    # `gate` is ci.yml called on the tag's commit, and its ci-ok waits for
+    # every job, the Linux suite and the Windows chkdsk run included.
+    if [[ ! "$needs" =~ (^|[^a-z-])gate([^a-z-]|$) ]]; then
+        for gate in crates-test validate-windows; do
+            [[ "$needs" =~ (^|[^a-z-])$gate([^a-z-]|$) ]] \
+                || echo "the calling job does not need $gate, so an unvalidated binary could ship"
+        done
+    fi
 }
 
 # Every copy of core's packaging still in tree $1, one per line.
@@ -148,6 +154,8 @@ expect "$(good_call 0f7714910080f5f2a080ed6032cccf19bc338064 v0.2.23 stable)" "r
 expect "$(good_call | grep -v 'attestations: write')" "attestations: write" "a call without the attestation grant"
 expect "$(good_call | grep -v 'attestations: write'; printf '    # %070000d\n' 0)" "attestations: write" "a large call without the attestation grant"
 expect "$(good_call | sed 's/needs: \[crates-test, validate-windows\]/needs: [crates-test]/')" "validate-windows" "a call not gated on chkdsk"
+expect "$(good_call | sed 's/needs: \[crates-test, validate-windows\]/needs: [gate]/')" "" "a call gated on the branch gate"
+expect "$(good_call | sed 's/needs: \[crates-test, validate-windows\]/needs: []/')" "crates-test" "a call gated on nothing"
 expect "$(good_call | grep -v 'uses:')" "no job calls" "no call at all"
 
 mkdir -p "$sandbox/tree/scripts" "$sandbox/tree/.github/workflows" "$sandbox/tree/tests/scripts"
