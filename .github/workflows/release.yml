@@ -566,6 +566,7 @@ jobs:
     environment: release
     permissions:
       id-token: write
+      attestations: write
       contents: read
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -657,6 +658,16 @@ jobs:
         # No --locked: publish rewrites the rust-fs-core path dep into its
         # registry version (0.3.x from crates.io), which --locked forbids.
         run: cargo publish
+
+      # The attestation is over the `.crate` this publish built, so a download
+      # is checked with `gh attestation verify <crate> --repo
+      # antimatter-studios/rust-fs-ntfs`, which names this workflow as its
+      # signer. A version already on crates.io packaged nothing here, so the
+      # step is skipped with the publish above.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: steps.published.outputs.already != 'true'
+        with:
+          subject-path: target/package/*.crate
 
   # ---------------------------------------------------------------------------
   # The command-line tools as a downloadable tarball, so they can be
