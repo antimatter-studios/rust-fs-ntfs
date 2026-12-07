@@ -99,7 +99,14 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p tmp/logs
-          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
+          status=0
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt || status=$?
+          # The same two lines go on the run's summary page, so the peak is
+          # read there without opening the job.
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo '### Memory the job held'; echo; echo '```'; cat tmp/logs/job-memory.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
   interrupted-bootstrap-gate:
     needs: changes
     runs-on: antimatter-vps-gate
@@ -149,7 +156,14 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p tmp/logs
-          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
+          status=0
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt || status=$?
+          # The same two lines go on the run's summary page, so the peak is
+          # read there without opening the job.
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo '### Memory the job held'; echo; echo '```'; cat tmp/logs/job-memory.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
   python-abi-gate:
     needs: changes
     runs-on: antimatter-vps-gate
@@ -212,7 +226,14 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p tmp/logs
-          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
+          status=0
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt || status=$?
+          # The same two lines go on the run's summary page, so the peak is
+          # read there without opening the job.
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo '### Memory the job held'; echo; echo '```'; cat tmp/logs/job-memory.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
   python-volume-info-windows-gate:
     needs: [changes, windows-native-read-fixtures]
     runs-on: antimatter-vps-gate
@@ -349,7 +370,14 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p tmp/logs
-          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
+          status=0
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt || status=$?
+          # The same two lines go on the run's summary page, so the peak is
+          # read there without opening the job.
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo '### Memory the job held'; echo; echo '```'; cat tmp/logs/job-memory.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
   test-linux-x64-gate:
     needs: [changes]
     runs-on: antimatter-vps-gate
@@ -765,7 +793,14 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p tmp/logs
-          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
+          status=0
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt || status=$?
+          # The same two lines go on the run's summary page, so the peak is
+          # read there without opening the job.
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo '### Memory the job held'; echo; echo '```'; cat tmp/logs/job-memory.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
   test-linux-arm64-gate:
     needs: [changes]
     if: needs.changes.outputs.code == 'true'
@@ -971,7 +1006,14 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p tmp/logs
-          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
+          status=0
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt || status=$?
+          # The same two lines go on the run's summary page, so the peak is
+          # read there without opening the job.
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo '### Memory the job held'; echo; echo '```'; cat tmp/logs/job-memory.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
   darwin-cross-gate:
     needs: changes
     runs-on: antimatter-vps-gate
@@ -1091,7 +1133,14 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p tmp/logs
-          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
+          status=0
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt || status=$?
+          # The same two lines go on the run's summary page, so the peak is
+          # read there without opening the job.
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo '### Memory the job held'; echo; echo '```'; cat tmp/logs/job-memory.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
   windows-native-read-fixtures-gate:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -2215,7 +2264,14 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p tmp/logs
-          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
+          status=0
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt || status=$?
+          # The same two lines go on the run's summary page, so the peak is
+          # read there without opening the job.
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo '### Memory the job held'; echo; echo '```'; cat tmp/logs/job-memory.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
   asan-gate:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -2408,7 +2464,14 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p tmp/logs
-          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
+          status=0
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt || status=$?
+          # The same two lines go on the run's summary page, so the peak is
+          # read there without opening the job.
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo '### Memory the job held'; echo; echo '```'; cat tmp/logs/job-memory.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
   changes-gate:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: antimatter-vps-gate
@@ -2483,7 +2546,14 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p tmp/logs
-          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
+          status=0
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt || status=$?
+          # The same two lines go on the run's summary page, so the peak is
+          # read there without opening the job.
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo '### Memory the job held'; echo; echo '```'; cat tmp/logs/job-memory.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
   validate-mkfs-windows-run-gate:
     needs: [changes]
     if: needs.changes.outputs.mkfs == 'true'
@@ -3305,7 +3375,14 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p tmp/logs
-          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
+          status=0
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt || status=$?
+          # The same two lines go on the run's summary page, so the peak is
+          # read there without opening the job.
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo '### Memory the job held'; echo; echo '```'; cat tmp/logs/job-memory.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
   box-cache-gate:
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: antimatter-vps-gate
@@ -3383,7 +3460,14 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p tmp/logs
-          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
+          status=0
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt || status=$?
+          # The same two lines go on the run's summary page, so the peak is
+          # read there without opening the job.
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo '### Memory the job held'; echo; echo '```'; cat tmp/logs/job-memory.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
   kernel-gate:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -3476,7 +3560,14 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p tmp/logs
-          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
+          status=0
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt || status=$?
+          # The same two lines go on the run's summary page, so the peak is
+          # read there without opening the job.
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo '### Memory the job held'; echo; echo '```'; cat tmp/logs/job-memory.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
   semver-gate:
     needs: changes
     runs-on: antimatter-vps-gate
@@ -3546,7 +3637,14 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p tmp/logs
-          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
+          status=0
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt || status=$?
+          # The same two lines go on the run's summary page, so the peak is
+          # read there without opening the job.
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo '### Memory the job held'; echo; echo '```'; cat tmp/logs/job-memory.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
   validate-mkfs-windows-gate:
     needs: [changes, validate-mkfs-windows-run]
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && always()
