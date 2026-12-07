@@ -62,6 +62,10 @@ jobs:
     runs-on: ${{ needs.cargo-cache-gate.outputs[matrix.os] }}
     timeout-minutes: 30
     steps:
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -89,6 +93,13 @@ jobs:
             target
           key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
 
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p tmp/logs
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
   interrupted-bootstrap-gate:
     needs: changes
     runs-on: antimatter-vps-gate
@@ -107,6 +118,10 @@ jobs:
     # about 75 s there, so 3 minutes ran out in the scrub step on two merge-group runs.
     timeout-minutes: 8
     steps:
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       - uses: actions/checkout@v4
       # The antimatter-vps runner image has python3 and no PyYAML, which the
       # 4Kn lifecycle test imports (tests/scripts/workflow-python-modules.sh).
@@ -128,6 +143,13 @@ jobs:
         shell: pwsh
         run: ./tests/scripts/scrub-bootstrap.ps1
 
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p tmp/logs
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
   python-abi-gate:
     needs: changes
     runs-on: antimatter-vps-gate
@@ -146,6 +168,10 @@ jobs:
     env:
       CARGO_BUILD_JOBS: 2
     steps:
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       - uses: actions/checkout@v4
       - name: Install Linux build tools
         run: bash scripts/apt-ubuntu.sh build-essential
@@ -180,6 +206,13 @@ jobs:
           FS_NTFS_FIXTURE: ${{ github.workspace }}/target/python-abi.img
         run: python3 -m unittest -v tests/python/test_dir_listing.py
 
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p tmp/logs
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
   python-volume-info-windows-gate:
     needs: [changes, windows-native-read-fixtures]
     runs-on: antimatter-vps-gate
@@ -259,6 +292,10 @@ jobs:
     # The focused red is evidence for #629, while the full suite and native
     # Windows validation remain required independently.
     steps:
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -306,6 +343,13 @@ jobs:
             tmp/logs/readonly-test.sha256
           if-no-files-found: error
 
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p tmp/logs
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
   test-linux-x64-gate:
     needs: [changes]
     runs-on: antimatter-vps-gate
@@ -334,6 +378,10 @@ jobs:
     # Only a push to main uses quick Linux checks, after the queue validated the tree.
     needs: [changes, test-linux-x64-gate]
     steps:
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       - uses: actions/checkout@v4
       - name: Install Linux build tools
         run: bash scripts/apt-ubuntu.sh build-essential gh shellcheck python3-yaml
@@ -711,6 +759,13 @@ jobs:
           path: tmp/logs/
           if-no-files-found: ignore
 
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p tmp/logs
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
   test-linux-arm64-gate:
     needs: [changes]
     if: needs.changes.outputs.code == 'true'
@@ -732,6 +787,10 @@ jobs:
     needs: [changes, test-linux-arm64-gate]
     if: needs.changes.outputs.code == 'true'
     steps:
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       - uses: actions/checkout@v4
       - name: Install Linux build tools
         run: bash scripts/apt-ubuntu.sh build-essential gh shellcheck python3-yaml
@@ -906,6 +965,13 @@ jobs:
           path: tmp/logs/
           if-no-files-found: ignore
 
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p tmp/logs
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
   darwin-cross-gate:
     needs: changes
     runs-on: antimatter-vps-gate
@@ -955,6 +1021,10 @@ jobs:
     runs-on: ${{ needs.op-sequence-chkdsk-gate.outputs.runner }}
     timeout-minutes: 20
     steps:
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       - uses: actions/checkout@v4
       - name: Download the retained operation samples
         uses: actions/download-artifact@v4
@@ -1015,6 +1085,13 @@ jobs:
             tmp/op-sequence-model/*/geometry.txt
           if-no-files-found: error
 
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p tmp/logs
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
   windows-native-read-fixtures-gate:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -1924,6 +2001,10 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_BUILD_JOBS: 2
     steps:
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       - uses: actions/checkout@v4
       - name: Install Linux build tools
         run: bash scripts/apt-ubuntu.sh build-essential
@@ -2128,6 +2209,13 @@ jobs:
           path: tmp/logs/
           if-no-files-found: ignore
 
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p tmp/logs
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
   asan-gate:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -2207,6 +2295,10 @@ jobs:
       # Move this deliberately; the job says when it cannot install.
       ASAN_TOOLCHAIN: nightly-2026-09-01
     steps:
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       - uses: actions/checkout@v4
       - name: Install Linux build tools
         run: bash scripts/apt-ubuntu.sh build-essential
@@ -2310,6 +2402,13 @@ jobs:
           path: tmp/logs/
           if-no-files-found: ignore
 
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p tmp/logs
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
   changes-gate:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: antimatter-vps-gate
@@ -2367,6 +2466,10 @@ jobs:
       mkfs: ${{ steps.code.outputs.code }}
       code: ${{ steps.code.outputs.code }}
     steps:
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       - uses: actions/checkout@v4
       - id: code
         env:
@@ -2374,6 +2477,13 @@ jobs:
           REF: ${{ github.ref }}
         run: bash scripts/ci-plan.sh
 
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p tmp/logs
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
   validate-mkfs-windows-run-gate:
     needs: [changes]
     if: needs.changes.outputs.mkfs == 'true'
@@ -3101,6 +3211,10 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_BUILD_JOBS: 2
     steps:
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       - uses: actions/checkout@v4
       - name: Install Linux build tools
         run: bash scripts/apt-ubuntu.sh build-essential
@@ -3185,6 +3299,13 @@ jobs:
           path: tmp/logs/*.log
           if-no-files-found: error
 
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p tmp/logs
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
   box-cache-gate:
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: antimatter-vps-gate
@@ -3202,6 +3323,10 @@ jobs:
     runs-on: ${{ needs.box-cache-gate.outputs.runner }}
     timeout-minutes: 15
     steps:
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       - uses: actions/checkout@v4
       - name: C toolchain for the gated runner
         # Only a self-hosted Linux runner lacks it; the hosted image has it.
@@ -3252,6 +3377,13 @@ jobs:
           test -n "$box_version"
           vagrant box add "$box" --box-version "$box_version" --provider libvirt --architecture amd64
 
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p tmp/logs
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
   kernel-gate:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -3282,6 +3414,10 @@ jobs:
       FLTH_SHARED_CPUS: "2"
       CARGO_BUILD_JOBS: "2"
     steps:
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       - uses: actions/checkout@v4
       - name: C toolchain for the gated runner
         if: runner.environment == 'self-hosted'
@@ -3334,6 +3470,13 @@ jobs:
           path: tmp/logs/*.log
           if-no-files-found: error
 
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p tmp/logs
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
   semver-gate:
     needs: changes
     runs-on: antimatter-vps-gate
@@ -3363,6 +3506,10 @@ jobs:
       # the answer -- which items broke -- so it is printed in full.
       OUTPUT_BUDGET_FAIL_TAIL: "200"
     steps:
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       - uses: actions/checkout@v4
       - name: Install Linux build tools
         run: bash scripts/apt-ubuntu.sh build-essential
@@ -3393,6 +3540,13 @@ jobs:
       - name: chore check:semver
         run: chore check:semver
 
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p tmp/logs
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt
   validate-mkfs-windows-gate:
     needs: [changes, validate-mkfs-windows-run]
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && always()
