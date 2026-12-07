@@ -62,11 +62,11 @@ jobs:
     runs-on: ${{ needs.cargo-cache-gate.outputs[matrix.os] }}
     timeout-minutes: 30
     steps:
+      - uses: actions/checkout@v4
       # Every job has 4 GiB, guest included (#855): sampled from here on.
       - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
@@ -118,11 +118,11 @@ jobs:
     # about 75 s there, so 3 minutes ran out in the scrub step on two merge-group runs.
     timeout-minutes: 8
     steps:
+      - uses: actions/checkout@v4
       # Every job has 4 GiB, guest included (#855): sampled from here on.
       - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@v4
       # The antimatter-vps runner image has python3 and no PyYAML, which the
       # 4Kn lifecycle test imports (tests/scripts/workflow-python-modules.sh).
       - name: Install PowerShell and PyYAML
@@ -168,11 +168,11 @@ jobs:
     env:
       CARGO_BUILD_JOBS: 2
     steps:
+      - uses: actions/checkout@v4
       # Every job has 4 GiB, guest included (#855): sampled from here on.
       - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@v4
       - name: Install Linux build tools
         run: bash scripts/apt-ubuntu.sh build-essential
       - name: The aggregate gate requires every Python oracle job
@@ -292,13 +292,13 @@ jobs:
     # The focused red is evidence for #629, while the full suite and native
     # Windows validation remain required independently.
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       # Every job has 4 GiB, guest included (#855): sampled from here on.
       - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Install Linux build tools
         run: bash scripts/apt-ubuntu.sh build-essential
       - name: Record and verify the exact source head
@@ -378,11 +378,11 @@ jobs:
     # Only a push to main uses quick Linux checks, after the queue validated the tree.
     needs: [changes, test-linux-x64-gate]
     steps:
+      - uses: actions/checkout@v4
       # Every job has 4 GiB, guest included (#855): sampled from here on.
       - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@v4
       - name: Install Linux build tools
         run: bash scripts/apt-ubuntu.sh build-essential gh shellcheck python3-yaml
       # Tools come from scripts/install-user-tools.sh, the script developers
@@ -787,11 +787,11 @@ jobs:
     needs: [changes, test-linux-arm64-gate]
     if: needs.changes.outputs.code == 'true'
     steps:
+      - uses: actions/checkout@v4
       # Every job has 4 GiB, guest included (#855): sampled from here on.
       - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@v4
       - name: Install Linux build tools
         run: bash scripts/apt-ubuntu.sh build-essential gh shellcheck python3-yaml
       # Tools come from scripts/install-user-tools.sh, the script developers
@@ -1021,11 +1021,11 @@ jobs:
     runs-on: ${{ needs.op-sequence-chkdsk-gate.outputs.runner }}
     timeout-minutes: 20
     steps:
+      - uses: actions/checkout@v4
       # Every job has 4 GiB, guest included (#855): sampled from here on.
       - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@v4
       - name: Download the retained operation samples
         uses: actions/download-artifact@v4
         with:
@@ -2001,11 +2001,11 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_BUILD_JOBS: 2
     steps:
+      - uses: actions/checkout@v4
       # Every job has 4 GiB, guest included (#855): sampled from here on.
       - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@v4
       - name: Install Linux build tools
         run: bash scripts/apt-ubuntu.sh build-essential
       - name: check out sibling repos
@@ -2295,11 +2295,11 @@ jobs:
       # Move this deliberately; the job says when it cannot install.
       ASAN_TOOLCHAIN: nightly-2026-09-01
     steps:
+      - uses: actions/checkout@v4
       # Every job has 4 GiB, guest included (#855): sampled from here on.
       - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@v4
       - name: Install Linux build tools
         run: bash scripts/apt-ubuntu.sh build-essential
       - name: check out sibling repos
@@ -2466,11 +2466,11 @@ jobs:
       mkfs: ${{ steps.code.outputs.code }}
       code: ${{ steps.code.outputs.code }}
     steps:
+      - uses: actions/checkout@v4
       # Every job has 4 GiB, guest included (#855): sampled from here on.
       - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@v4
       - id: code
         env:
           EVENT: ${{ github.event_name }}
@@ -3211,11 +3211,11 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_BUILD_JOBS: 2
     steps:
+      - uses: actions/checkout@v4
       # Every job has 4 GiB, guest included (#855): sampled from here on.
       - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@v4
       - name: Install Linux build tools
         run: bash scripts/apt-ubuntu.sh build-essential
       - name: Install chore and check out sibling repos
@@ -3323,11 +3323,11 @@ jobs:
     runs-on: ${{ needs.box-cache-gate.outputs.runner }}
     timeout-minutes: 15
     steps:
+      - uses: actions/checkout@v4
       # Every job has 4 GiB, guest included (#855): sampled from here on.
       - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@v4
       - name: C toolchain for the gated runner
         # Only a self-hosted Linux runner lacks it; the hosted image has it.
         run: |
@@ -3414,11 +3414,11 @@ jobs:
       FLTH_SHARED_CPUS: "2"
       CARGO_BUILD_JOBS: "2"
     steps:
+      - uses: actions/checkout@v4
       # Every job has 4 GiB, guest included (#855): sampled from here on.
       - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@v4
       - name: C toolchain for the gated runner
         if: runner.environment == 'self-hosted'
         run: bash scripts/apt-ubuntu.sh build-essential
@@ -3506,11 +3506,11 @@ jobs:
       # the answer -- which items broke -- so it is printed in full.
       OUTPUT_BUDGET_FAIL_TAIL: "200"
     steps:
+      - uses: actions/checkout@v4
       # Every job has 4 GiB, guest included (#855): sampled from here on.
       - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@v4
       - name: Install Linux build tools
         run: bash scripts/apt-ubuntu.sh build-essential
       - name: Install chore and check out sibling repos
