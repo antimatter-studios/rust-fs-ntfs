@@ -5,6 +5,11 @@ on:
     branches: [main]
     tags: ['v*']
   pull_request:
+    # converted_to_draft is listed with the other four: without it, turning a
+    # ready pull request back into a draft started no run, so the pipeline it
+    # already had ran on to the end. The run this event starts is skipped job
+    # by job by the draft guard, and the concurrency block below cancels the
+    # one that was going.
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   # The merge queue's run: main plus the queued pull requests, the run that
   # decides whether they land. The queue reads ci-ok only from a workflow
