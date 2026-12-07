@@ -995,8 +995,21 @@ fn gating_keys_of(job: &Yaml) -> Vec<String> {
         == Some("needs.changes.outputs.code == 'true'")
         && needs_changes
         && !keys.iter().any(|k| k == "continue-on-error");
+    // The draft guard: true on every event except a draft pull request's
+    // own push, which is not a change being judged. It decides whether
+    // to allocate a runner, not whether the result is read, so a job that
+    // carries it and nothing else still gates.
+    let draft_guard = "github.event_name != 'pull_request' || !github.event.pull_request.draft";
+    let draft_guarded = match field(job, "if").and_then(Yaml::as_str) {
+        Some(condition) => {
+            condition == draft_guard
+                || (condition.starts_with(&format!("({draft_guard}) && ("))
+                    && condition.ends_with(')'))
+        }
+        None => false,
+    };
     keys.into_iter()
-        .filter(|k| !(path_gated && k == "if"))
+        .filter(|k| !((path_gated || draft_guarded) && k == "if"))
         .collect()
 }
 
