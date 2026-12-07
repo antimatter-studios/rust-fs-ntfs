@@ -93,8 +93,14 @@ copy_complaints() {
     done
     grep -qE '^  package-cli:[[:space:]]*$' "$root/.github/workflows/release.yml" \
         && echo "release.yml still has a package-cli job of its own"
-    grep -qE '^[[:space:]]*-?[[:space:]]*uses:[[:space:]]*actions/attest-build-provenance' "$root/.github/workflows/release.yml" \
-        && echo "release.yml still attests the tarballs itself"
+    # A local attestation may name the crate this repository publishes; the
+    # command-line tarballs are core's, so any other subject here is the copy
+    # this asks about.
+    while IFS= read -r line; do
+        sed -n "${line},$((line + 6))p" "$root/.github/workflows/release.yml" \
+            | grep -qE '^[[:space:]]*subject-path:[[:space:]]*target/package/\*\.crate[[:space:]]*$' \
+            || echo "release.yml attests something other than the .crate it publishes; the tarballs are core's"
+    done < <(grep -nE '^[[:space:]]*-?[[:space:]]*uses:[[:space:]]*actions/attest-build-provenance' "$root/.github/workflows/release.yml" | cut -d: -f1)
     hits="$(grep -nE 'scripts/package-cli\.sh' "$root"/.github/workflows/*.yml "$root/chores.yml" "$root"/scripts/*.sh 2>/dev/null \
         | grep -vE ':[0-9]+:[[:space:]]*#' | grep -v 'rust-fs-core/scripts/package-cli\.sh' || true)"
     [ -n "$hits" ] && echo "these run a local copy instead of ../rust-fs-core/scripts/package-cli.sh: ${hits//$root\//}"
@@ -162,9 +168,23 @@ jobs:
 EOF
 : > "$sandbox/tree/scripts/package-cli.sh"
 got="$(copy_complaints "$sandbox/tree")"
-for want in 'scripts/package-cli.sh is a copy' 'package-cli job of its own' 'attests the tarballs itself' 'run a local copy'; do
+for want in 'scripts/package-cli.sh is a copy' 'package-cli job of its own' 'attests something other than the .crate it publishes' 'run a local copy'; do
     case "$got" in *"$want"*) ok ;; *) bad "a tree with a packaging copy: wanted '$want', got '$got'" ;; esac
 done
+
+cat > "$sandbox/tree/.github/workflows/release.yml" <<'EOF2'
+jobs:
+  publish:
+    steps:
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: target/package/*.crate
+EOF2
+got="$(copy_complaints "$sandbox/tree")"
+case "$got" in
+    *attest*) bad "a tree attesting only the .crate it publishes: got '$got'" ;;
+    *) ok ;;
+esac
 
 if [ "$fail" -gt 0 ]; then
     echo "release-cli-from-core: $pass passed, $fail failed"
