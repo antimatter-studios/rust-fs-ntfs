@@ -564,6 +564,10 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ${{ needs.crates-publish-gate.outputs.runner }}
     environment: release
+    # The only job with any write grant, because it is the only one that
+    # needs one: an OIDC token for crates.io trusted publishing and for
+    # signing the attestation, and the attestation store. Nothing else
+    # holds either, and the workflow as a whole grants no write.
     permissions:
       id-token: write
       attestations: write
@@ -572,9 +576,10 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
+      # jq reads the checksum crates.io serves for this version, below.
       - name: C toolchain for the gated runner
         if: runner.environment == 'self-hosted'
-        run: bash scripts/apt-ubuntu.sh build-essential
+        run: bash scripts/apt-ubuntu.sh build-essential jq
       - name: check out sibling repos
         # Replaces `submodules: recursive`. The pins live in chores.yml,
         # so CI and a developer's machine read the same declaration
@@ -641,6 +646,21 @@ jobs:
             "https://crates.io/api/v1/crates/$name/$version")"
           echo "crates.io answered $code for $name $version"
           if [ "$code" = 200 ]; then echo "already=true" >> "$GITHUB_OUTPUT"; else echo "already=false" >> "$GITHUB_OUTPUT"; fi
+
+      # PROVENANCE. A version on crates.io says nothing about where it was
+      # built, so the crate is packaged here, checked after the publish
+      # against the checksum crates.io serves, and only then attested. It is
+      # not attached here: this repository's release is made elsewhere, and
+      # the attestation is enough for `gh attestation verify` on the
+      # crates.io download itself. Packaged on every run, published or not,
+      # so a re-run of a tag whose publish succeeded but whose attestation
+      # did not can still finish the job. The same packaging
+      # `cargo publish` does, and cargo's archive is reproducible: the file
+      # `cargo publish` uploads is this one.
+      - name: package the crate
+        shell: bash
+        run: cargo package --no-verify
+
       - uses: rust-lang/crates-io-auth-action@bbd81622f20ce9e2dd9622e3218b975523e45bbe # v1.0.4
         if: steps.published.outputs.already != 'true'
         id: auth
@@ -658,6 +678,31 @@ jobs:
         # No --locked: publish rewrites the rust-fs-core path dep into its
         # registry version (0.3.x from crates.io), which --locked forbids.
         run: cargo publish
+
+      # Nothing is attested on trust: the file is compared with the
+      # checksum crates.io records for this version, so the attestation
+      # speaks for the crates.io download, not merely for a file that was
+      # on this runner. The index can trail the upload by a few seconds.
+      - name: the packaged crate is the one crates.io serves
+        if: steps.published.outputs.already != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="$(grep -m1 '^name = ' Cargo.toml | sed 's/name = //; s/"//g')"
+          version="$(grep -m1 '^version = ' Cargo.toml | sed 's/version = //; s/"//g')"
+          crate="target/package/$name-$version.crate"
+          local_sum="$(sha256sum "$crate" | cut -d' ' -f1)"
+          remote_sum=""
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            remote_sum="$(curl -sf "https://crates.io/api/v1/crates/$name/$version" \
+              -H 'User-Agent: release-workflow' | jq -r '.version.checksum')" && break
+            sleep 6
+          done
+          if [ "$local_sum" != "$remote_sum" ]; then
+            echo "::error::$crate is sha256 $local_sum but crates.io records ${remote_sum:-nothing} for $name $version; the file here is not the published one, so it is not attested"
+            exit 1
+          fi
+          echo "$crate is the crates.io download: sha256 $local_sum"
 
       # The attestation is over the `.crate` this publish built, so a download
       # is checked with `gh attestation verify <crate> --repo
