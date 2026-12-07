@@ -164,6 +164,7 @@ mod readlink_windows_oracle;
 mod record_sequence_reuse;
 mod refusals_name_their_operation;
 mod refused_stream_rewrite_keeps_stream;
+mod release_attestation;
 mod remount_consistency;
 mod rename_keeps_index_order;
 mod rename_other_length_in_indexed_directory;
