@@ -5,7 +5,7 @@ on:
     branches: [main]
     tags: ['v*']
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   # The merge queue's run: main plus the queued pull requests, the run that
   # decides whether they land. The queue reads ci-ok only from a workflow
   # that triggers here.

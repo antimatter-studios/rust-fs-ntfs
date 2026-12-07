@@ -12,7 +12,7 @@ name: Slate checker oracle (advisory)
 # measured run of reliability; until then it reports, it does not gate.
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   # Daily, so #694's reliability window fills in days rather than weeks;
   # scheduled runs are always on main (#883).
   schedule:
