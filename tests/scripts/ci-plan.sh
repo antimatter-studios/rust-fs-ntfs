@@ -98,7 +98,16 @@ if grep -Eq 'needs:|vagrant up|chore (test|linux:up|vm:up)' <<<"$box_cache_witho
 else
     ok
 fi
-grep -q "CI_GATE_NON_GATING='asan asan-gate box-cache box-cache-gate validate-mkfs-windows validate-mkfs-windows-gate ci-ok-gate'" "$ROOT/chores.yml" && ok || bad "main-only box cache is not declared non-gating"
+# WHICH JOBS MAY BE SKIPPED IS DECLARED IN THE WORKFLOW, not on the chore
+# task. ci-gate reads ci.yml's top-level env as CI inherits it, and a value on
+# the task's command line is a process override that takes precedence -- so a
+# declaration living only there passes locally and fails every pull request.
+grep -Fq 'CI_GATE_NON_GATING: "asan-gate validate-mkfs-windows-gate validate-mkfs-windows ci-ok-gate"' "$CI" && ok || bad "ci.yml does not declare which jobs may be skipped"
+if grep -q 'CI_GATE_NON_GATING=' "$ROOT/chores.yml"; then
+    bad "chores.yml overrides the workflow's non-gating declaration"
+else
+    ok
+fi
 ci_ok="$(sed -n '/^  ci-ok:/,$p' "$CI")"
 if grep -q 'needs:.*box-cache' <<<"$ci_ok"; then
     bad "box cache must not lengthen the merge queue path"

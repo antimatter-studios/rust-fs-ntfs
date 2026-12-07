@@ -40,6 +40,43 @@ concurrency:
 permissions:
   contents: read
 
+# JOBS WHOSE SKIP IS INTENDED, DECLARED (#409). rust-fs-core's ci-gate.sh
+# refuses a job that sits in ci-ok's `needs:` carrying `if:` or
+# `continue-on-error:` unless the repository says the condition is deliberate,
+# and refuses a job that is neither in `needs:` nor declared. Either way the
+# merge would not mean what ci-ok says it means. The checker reads this from
+# the workflow's top-level env, exactly as CI inherits it, so the declaration
+# travels with the jobs it describes.
+#
+# It is NOT restated on chores.yml's check:ci-gate command line: a process
+# value takes precedence over this one, so a declaration supplied only by a
+# developer's shell passes locally while every pull request's CI fails -- which
+# is exactly how this file came to be missing one.
+#
+#   asan-gate        the runner pick for `asan`. ASan is ADVISORY by #409 -- a
+#                    pinned nightly can break independently of stable -- so its
+#                    gate must not gate either: it is deliberately absent from
+#                    ci-ok's needs, and it skips exactly when `asan` does, on a
+#                    documentation-only change.
+#   validate-mkfs-windows-gate
+#   validate-mkfs-windows
+#                    both carry the draft guard and `always()`, and both ARE in
+#                    ci-ok's needs. The verdict job has to run after a skipped
+#                    Windows run to turn that skip into a verdict rather than a
+#                    missing check. Declaring them says the condition is
+#                    intended, not that a skip is accepted: scripts/ci-verdict.sh
+#                    still judges every result, and a skip it did not ask for is
+#                    red.
+#   ci-ok-gate       the runner pick for ci-ok, carrying ci-ok's own condition
+#                    and in ci-ok's needs because ci-ok takes its runner from it.
+#
+# `asan` needs no entry: job-level `continue-on-error:` is what makes it
+# advisory, and that already says so where the checker reads it. `box-cache`
+# and `box-cache-gate` are main-only and outside the merge path, so neither is
+# in ci-ok's needs and the checker does not ask for them to be named.
+env:
+  CI_GATE_NON_GATING: "asan-gate validate-mkfs-windows-gate validate-mkfs-windows ci-ok-gate"
+
 jobs:
   cargo-cache-gate:
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (github.event_name == 'push' && github.ref == 'refs/heads/main')
