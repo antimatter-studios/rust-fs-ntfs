@@ -2102,6 +2102,9 @@ jobs:
         run: scripts/job-memory.sh start
       - name: Install Linux build tools
         run: bash scripts/apt-ubuntu.sh build-essential
+      - name: Install chore
+        uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@main
+        if: runner.os != 'Windows'
       - name: check out sibling repos
         # Replaces `submodules: recursive`. The pins live in chores.yml,
         # so CI and a developer's machine read the same declaration
@@ -2123,18 +2126,7 @@ jobs:
         run: |
           set -euo pipefail
           pin() { sed -n "s/^  $1: *//p" chores.yml | tr -d '\r'; }
-
-          case "$(uname -s)-$(uname -m)" in
-            Linux-x86_64)   asset="chore-0.11.0-linux-x86_64.tar.gz" ;;
-            Linux-aarch64)  asset="chore-0.11.0-linux-arm64.tar.gz" ;;
-            Darwin-arm64)   asset="chore-0.11.0-darwin-arm64.tar.gz" ;;
-            Darwin-x86_64)  asset="chore-0.11.0-darwin-x86_64.tar.gz" ;;
-            *)              asset="" ;;   # Windows: no chore build
-          esac
-
-          if [ -n "$asset" ]; then
-            curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 "https://github.com/antimatter-studios/chore/releases/download/v0.11.0/$asset" \
-              | sudo tar xz -C /usr/local/bin chore
+          if command -v chore >/dev/null 2>&1; then
             chore siblings
           else
             core_ref="$(pin FS_CORE_REF)"
@@ -2403,6 +2395,9 @@ jobs:
         run: scripts/job-memory.sh start
       - name: Install Linux build tools
         run: bash scripts/apt-ubuntu.sh build-essential
+      - name: Install chore
+        uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@main
+        if: runner.os != 'Windows'
       - name: check out sibling repos
         # Replaces `submodules: recursive`. The pins live in chores.yml,
         # so CI and a developer's machine read the same declaration
@@ -2424,18 +2419,7 @@ jobs:
         run: |
           set -euo pipefail
           pin() { sed -n "s/^  $1: *//p" chores.yml | tr -d '\r'; }
-
-          case "$(uname -s)-$(uname -m)" in
-            Linux-x86_64)   asset="chore-0.11.0-linux-x86_64.tar.gz" ;;
-            Linux-aarch64)  asset="chore-0.11.0-linux-arm64.tar.gz" ;;
-            Darwin-arm64)   asset="chore-0.11.0-darwin-arm64.tar.gz" ;;
-            Darwin-x86_64)  asset="chore-0.11.0-darwin-x86_64.tar.gz" ;;
-            *)              asset="" ;;   # Windows: no chore build
-          esac
-
-          if [ -n "$asset" ]; then
-            curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 "https://github.com/antimatter-studios/chore/releases/download/v0.11.0/$asset" \
-              | sudo tar xz -C /usr/local/bin chore
+          if command -v chore >/dev/null 2>&1; then
             chore siblings
           else
             core_ref="$(pin FS_CORE_REF)"
@@ -2630,6 +2614,9 @@ jobs:
       MATRIX_KEEP_DIAG: test-diagnostics/matrix-groups
     steps:
       - uses: actions/checkout@v4
+      - name: Install chore
+        uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@main
+        if: runner.os != 'Windows'
       - name: check out sibling repos
         # Replaces `submodules: recursive`. The pins live in chores.yml,
         # so CI and a developer's machine read the same declaration
@@ -2651,18 +2638,7 @@ jobs:
         run: |
           set -euo pipefail
           pin() { sed -n "s/^  $1: *//p" chores.yml | tr -d '\r'; }
-
-          case "$(uname -s)-$(uname -m)" in
-            Linux-x86_64)   asset="chore-0.11.0-linux-x86_64.tar.gz" ;;
-            Linux-aarch64)  asset="chore-0.11.0-linux-arm64.tar.gz" ;;
-            Darwin-arm64)   asset="chore-0.11.0-darwin-arm64.tar.gz" ;;
-            Darwin-x86_64)  asset="chore-0.11.0-darwin-x86_64.tar.gz" ;;
-            *)              asset="" ;;   # Windows: no chore build
-          esac
-
-          if [ -n "$asset" ]; then
-            curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 "https://github.com/antimatter-studios/chore/releases/download/v0.11.0/$asset" \
-              | sudo tar xz -C /usr/local/bin chore
+          if command -v chore >/dev/null 2>&1; then
             chore siblings
           else
             core_ref="$(pin FS_CORE_REF)"
@@ -3342,13 +3318,11 @@ jobs:
         run: scripts/job-memory.sh start
       - name: Install Linux build tools
         run: bash scripts/apt-ubuntu.sh build-essential
-      - name: Install chore and check out sibling repos
-        shell: bash
-        run: |
-          set -euo pipefail
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 "https://github.com/antimatter-studios/chore/releases/download/v0.11.0/chore-0.11.0-linux-x86_64.tar.gz" \
-            | sudo tar xz -C /usr/local/bin chore
-          chore siblings
+      - name: Install chore
+        uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@main
+        if: runner.os != 'Windows'
+      - name: chore siblings
+        run: chore siblings
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
         with:
@@ -3465,13 +3439,11 @@ jobs:
           if [ "$RUNNER_OS" = Linux ] && [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
             bash scripts/apt-ubuntu.sh build-essential
           fi
-      - name: Install chore and check out sibling repos
-        shell: bash
-        run: |
-          set -euo pipefail
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 "https://github.com/antimatter-studios/chore/releases/download/v0.11.0/chore-0.11.0-linux-x86_64.tar.gz" \
-            | sudo tar xz -C /usr/local/bin chore
-          chore siblings
+      - name: Install chore
+        uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@main
+        if: runner.os != 'Windows'
+      - name: chore siblings
+        run: chore siblings
       - name: Pinned box cache key
         id: vm-host
         run: echo "box-cache-key=$(bash ../fs-linux-test-harness/scripts/ci-setup-linux.sh --box-cache-key)" >> "$GITHUB_OUTPUT"
@@ -3560,13 +3532,11 @@ jobs:
       - name: C toolchain for the gated runner
         if: runner.environment == 'self-hosted'
         run: bash scripts/apt-ubuntu.sh build-essential
-      - name: Install chore and check out sibling repos
-        shell: bash
-        run: |
-          set -euo pipefail
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 "https://github.com/antimatter-studios/chore/releases/download/v0.11.0/chore-0.11.0-linux-x86_64.tar.gz" \
-            | sudo tar xz -C /usr/local/bin chore
-          chore siblings
+      - name: Install chore
+        uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@main
+        if: runner.os != 'Windows'
+      - name: chore siblings
+        run: chore siblings
       - name: Upstream virtiofsd 1.14.0
         # Ubuntu 24.04 packages virtiofsd 1.10.0, which never answers a
         # non-UTF-8 xattr name (fs-linux-test-harness #274), and the harness's
@@ -3658,13 +3628,11 @@ jobs:
         run: scripts/job-memory.sh start
       - name: Install Linux build tools
         run: bash scripts/apt-ubuntu.sh build-essential
-      - name: Install chore and check out sibling repos
-        shell: bash
-        run: |
-          set -euo pipefail
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 "https://github.com/antimatter-studios/chore/releases/download/v0.11.0/chore-0.11.0-linux-x86_64.tar.gz" \
-            | sudo tar xz -C /usr/local/bin chore
-          chore siblings
+      - name: Install chore
+        uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@main
+        if: runner.os != 'Windows'
+      - name: chore siblings
+        run: chore siblings
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
         with:
