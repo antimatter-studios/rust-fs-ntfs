@@ -128,7 +128,9 @@ fn a_directory_past_one_index_level_is_emptied_and_removed() {
         "/d is still found"
     );
     // What the driver asks for over these writes.
-    io.finish(4_970);
+    // Five fewer than the old order asked: the router is published before
+    // the replaced blocks are freed (#1541).
+    io.finish(4_965);
     let (ntfs, mut reader) = common::open(&img);
     assert!(
         !common::list_names(&ntfs, &mut reader, "/")
