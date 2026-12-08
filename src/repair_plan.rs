@@ -772,6 +772,11 @@ fn create_staged_copy(
 
 /// Copy the plan's `source_size` bytes of `from` into `file`, flush them and
 /// close it. `target` is the path the copy is for, which an error names.
+///
+/// `file` is new, so a block of zeroes is left as a hole: it reads as the
+/// same zeroes, and an image is mostly such blocks. A block one of the plan's
+/// writes touches is written whatever it holds, so the plan is applied to
+/// blocks the target already has.
 #[cfg(feature = "plan-file")]
 fn copy_source<T: BlockIo + ?Sized>(
     plan: &SavedPlan,
@@ -782,6 +787,9 @@ fn copy_source<T: BlockIo + ?Sized>(
     use std::io::{Seek, SeekFrom, Write};
     let copy_err =
         |e: String| CopyRepairError::Io(format!("copy into '{}': {e}", target.display()));
+    let io_err = |e: std::io::Error| copy_err(e.to_string());
+    let planned = planned_blocks(plan);
+    file.set_len(plan.source_size).map_err(io_err)?;
     let mut chunk = vec![0u8; COPY_CHUNK];
     let mut at = 0;
     // A 133 MiB partition is a few MiB of data in a hole. Writing every
@@ -792,12 +800,23 @@ fn copy_source<T: BlockIo + ?Sized>(
     while at < plan.source_size {
         let n = (plan.source_size - at).min(COPY_CHUNK as u64) as usize;
         from.read_exact_at(at, &mut chunk[..n]).map_err(copy_err)?;
-        if chunk[..n].iter().all(|&b| b == 0) {
-            file.seek(SeekFrom::Current(n as i64))
-                .map_err(|e| copy_err(e.to_string()))?;
-        } else {
-            file.write_all(&chunk[..n])
-                .map_err(|e| copy_err(e.to_string()))?;
+        // Blocks to write that follow each other go in one write.
+        let mut run = 0..0;
+        for start in (0..n).step_by(COPY_BLOCK) {
+            let end = (start + COPY_BLOCK).min(n);
+            let block = (at + start as u64) / COPY_BLOCK as u64;
+            if chunk[start..end].iter().any(|&byte| byte != 0) || planned.contains(&block) {
+                if run.end != start {
+                    run.start = start;
+                }
+                run.end = end;
+            }
+            if run.end > run.start && (run.end != end || end == n) {
+                file.seek(SeekFrom::Start(at + run.start as u64))
+                    .and_then(|_| file.write_all(&chunk[run.clone()]))
+                    .map_err(io_err)?;
+                run = 0..0;
+            }
         }
         at += n as u64;
     }
@@ -841,6 +860,24 @@ fn sync_directory(_: &std::path::Path) -> std::io::Result<()> {
 /// How much of the source a copy-repair reads at a time.
 #[cfg(feature = "plan-file")]
 const COPY_CHUNK: usize = 1 << 20;
+
+/// How much of a copy is zeroes before it is left as a hole. [`COPY_CHUNK`]
+/// is a multiple of it.
+#[cfg(feature = "plan-file")]
+const COPY_BLOCK: usize = 4096;
+
+/// The [`COPY_BLOCK`] blocks `plan`'s writes touch, by number.
+#[cfg(feature = "plan-file")]
+fn planned_blocks(plan: &SavedPlan) -> std::collections::HashSet<u64> {
+    let mut blocks = std::collections::HashSet::new();
+    for write in plan.units.iter().flat_map(|unit| &unit.writes) {
+        if let Some(last) = write.offset.checked_add(write.after.len() as u64) {
+            let first = write.offset / COPY_BLOCK as u64;
+            blocks.extend(first..last.min(plan.source_size).div_ceil(COPY_BLOCK as u64));
+        }
+    }
+    blocks
+}
 
 /// Apply `plan`'s units to `target` in order, each unit's writes in order
 /// and then a [`BlockIo::sync`]: a sync at every unit boundary and none
