@@ -248,7 +248,11 @@ impl ScratchVolume {
         units
     }
 
-    fn read_into(&self, offset: u64, output: &mut [u8]) -> io::Result<()> {
+    /// `output.len()` bytes from `offset`, refusing a range past the end.
+    /// A device callback serves a read with this: it has no length cap, so a
+    /// caller's own large request is one call, and the error is the
+    /// callback's to report rather than a panic.
+    pub fn read_into(&self, offset: u64, output: &mut [u8]) -> io::Result<()> {
         if offset
             .checked_add(output.len() as u64)
             .is_none_or(|end| end > self.length)
@@ -265,7 +269,9 @@ impl ScratchVolume {
         read_at(&self.file, offset, output)
     }
 
-    fn write_from(&self, offset: u64, input: &[u8]) -> io::Result<()> {
+    /// Writes `input` at `offset`, refusing a range past the end. The device
+    /// callbacks' counterpart of [`Self::read_into`].
+    pub fn write_from(&self, offset: u64, input: &[u8]) -> io::Result<()> {
         if offset
             .checked_add(input.len() as u64)
             .is_none_or(|end| end > self.length)

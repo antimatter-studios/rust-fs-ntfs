@@ -8,6 +8,7 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::{c_int, c_void, CString};
 
+use crate::test_image::ScratchVolume;
 use crate::{
     fs_ntfs_create_file_h, fs_ntfs_last_errno, fs_ntfs_last_error, fs_ntfs_mkfs,
     fs_ntfs_mount_with_callbacks, fs_ntfs_umount, FsNtfsBlockdevCfg,
@@ -16,7 +17,9 @@ use crate::{
 const SIZE: usize = 32 << 20;
 
 struct Dev {
-    bytes: RefCell<Vec<u8>>,
+    /// A sparse file, not a Vec: a 32 MiB volume in memory is what the
+    /// whole-image guard refuses.
+    bytes: RefCell<ScratchVolume>,
     /// While set, every read and write callback returns this code.
     fail: Cell<c_int>,
     fails_seen: Cell<u32>,
@@ -28,12 +31,12 @@ unsafe extern "C" fn read_cb(ctx: *mut c_void, buf: *mut c_void, off: u64, len: 
         dev.fails_seen.set(dev.fails_seen.get() + 1);
         return dev.fail.get();
     }
-    let (off, len) = (off as usize, len as usize);
-    let bytes = dev.bytes.borrow();
-    let Some(src) = bytes.get(off..off + len) else {
+    let len = len as usize;
+    let mut dst = vec![0u8; len];
+    if dev.bytes.borrow().read_into(off, &mut dst).is_err() {
         return 1;
-    };
-    unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), buf as *mut u8, len) };
+    }
+    unsafe { std::ptr::copy_nonoverlapping(dst.as_ptr(), buf as *mut u8, len) };
     0
 }
 
@@ -43,19 +46,18 @@ unsafe extern "C" fn write_cb(ctx: *mut c_void, buf: *const c_void, off: u64, le
         dev.fails_seen.set(dev.fails_seen.get() + 1);
         return dev.fail.get();
     }
-    let (off, len) = (off as usize, len as usize);
-    let mut bytes = dev.bytes.borrow_mut();
-    let Some(dst) = bytes.get_mut(off..off + len) else {
+    let len = len as usize;
+    let src = unsafe { std::slice::from_raw_parts(buf as *const u8, len) };
+    if dev.bytes.borrow().write_from(off, src).is_err() {
         return 1;
-    };
-    unsafe { std::ptr::copy_nonoverlapping(buf as *const u8, dst.as_mut_ptr(), len) };
+    }
     0
 }
 
 #[test]
 fn a_failing_device_callback_is_eio_and_the_next_success_clears_it() {
     let dev = Box::new(Dev {
-        bytes: RefCell::new(vec![0; SIZE]),
+        bytes: RefCell::new(ScratchVolume::new("capi-callback-faults", SIZE as u64)),
         fail: Cell::new(0),
         fails_seen: Cell::new(0),
     });

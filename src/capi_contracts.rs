@@ -24,6 +24,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 use std::time::Duration;
 
+use crate::test_image::ScratchVolume;
+
 use crate::{
     fs_ntfs_create_file_h, fs_ntfs_dir_close, fs_ntfs_dir_next, fs_ntfs_dir_open,
     fs_ntfs_last_errno, fs_ntfs_mkfs, fs_ntfs_mount_with_callbacks, fs_ntfs_read_file,
@@ -36,9 +38,11 @@ const SIZE: usize = 32 << 20;
 const MAX_IO: u64 = 1 << 20;
 const CLUSTER: u64 = 4096;
 
-#[derive(Default)]
 struct Dev {
-    bytes: Mutex<Vec<u8>>,
+    /// The volume lives in a sparse file (crate::test_image::ScratchVolume),
+    /// never a Vec: the C ABI test formats a real 32 MiB volume, and holding
+    /// that in memory is what the whole-image guard refuses.
+    bytes: Mutex<ScratchVolume>,
     max_len: AtomicU64,
     threads: Mutex<Vec<ThreadId>>,
     /// While set, the next read callback reports `entered` and waits on
@@ -51,10 +55,15 @@ struct Dev {
 }
 
 impl Dev {
-    fn new(bytes: Vec<u8>) -> Arc<Dev> {
+    fn new(volume: ScratchVolume) -> Arc<Dev> {
         Arc::new(Dev {
-            bytes: Mutex::new(bytes),
-            ..Dev::default()
+            bytes: Mutex::new(volume),
+            max_len: AtomicU64::new(0),
+            threads: Mutex::new(Vec::new()),
+            block: AtomicBool::new(false),
+            entered: Mutex::new(None),
+            release: Mutex::new(None),
+            panic: AtomicBool::new(false),
         })
     }
 
@@ -90,31 +99,30 @@ unsafe extern "C" fn read_cb(ctx: *mut c_void, buf: *mut c_void, off: u64, len: 
         }
     }
     dev.note(len);
-    let (off, len) = (off as usize, len as usize);
-    let bytes = dev.bytes.lock().unwrap();
-    let Some(src) = bytes.get(off..off + len) else {
+    let len = len as usize;
+    let mut dst = vec![0u8; len];
+    if dev.bytes.lock().unwrap().read_into(off, &mut dst).is_err() {
         return 1;
-    };
-    unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), buf as *mut u8, len) };
+    }
+    unsafe { std::ptr::copy_nonoverlapping(dst.as_ptr(), buf as *mut u8, len) };
     0
 }
 
 unsafe extern "C" fn write_cb(ctx: *mut c_void, buf: *const c_void, off: u64, len: u64) -> c_int {
     let dev = unsafe { &*(ctx as *const Dev) };
     dev.note(len);
-    let (off, len) = (off as usize, len as usize);
-    let mut bytes = dev.bytes.lock().unwrap();
-    let Some(dst) = bytes.get_mut(off..off + len) else {
+    let len = len as usize;
+    let src = unsafe { std::slice::from_raw_parts(buf as *const u8, len) };
+    if dev.bytes.lock().unwrap().write_from(off, src).is_err() {
         return 1;
-    };
-    unsafe { std::ptr::copy_nonoverlapping(buf as *const u8, dst.as_mut_ptr(), len) };
+    }
     0
 }
 
 /// A formatted, mounted device. The handle is a raw pointer; the tests that
 /// move it to another thread pass it as `usize`.
 fn mounted() -> (Arc<Dev>, *mut FsNtfsHandle) {
-    let dev = Dev::new(vec![0; SIZE]);
+    let dev = Dev::new(ScratchVolume::new("capi-contracts", SIZE as u64));
     let cfg = dev.cfg();
     assert_eq!(fs_ntfs_mkfs(&cfg), 0, "mkfs errno {}", fs_ntfs_last_errno());
     let fs = fs_ntfs_mount_with_callbacks(&cfg);
@@ -187,7 +195,9 @@ fn a_write_that_returned_is_on_the_device_without_a_flush_or_unmount() {
     assert_eq!(write(fs, "/durable", &data), data.len() as i64);
 
     // A crash here: copy the device as it is, the first mount still open.
-    let copy = Dev::new(dev.bytes.lock().unwrap().clone());
+    let copy_volume =
+        ScratchVolume::copy_of("capi-contracts-copy", dev.bytes.lock().unwrap().path());
+    let copy = Dev::new(copy_volume);
     let other = fs_ntfs_mount_with_callbacks(&copy.cfg());
     assert!(
         !other.is_null(),

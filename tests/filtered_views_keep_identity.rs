@@ -11,8 +11,6 @@
 
 #![allow(unused_unsafe)]
 
-mod common;
-
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::facade::Filesystem;
 use fs_ntfs::mkfs::format_filesystem;
@@ -40,7 +38,7 @@ struct DirentMirror {
 /// A volume with a plain file, a hidden file, a system file and a
 /// hidden+system directory.
 fn volume(tag: &str) -> String {
-    let img = common::temp_image_path(tag);
+    let img = crate::common::temp_image_path(tag);
     let f = std::fs::File::create(&img).expect("create image");
     f.set_len(VOL_SIZE).expect("set_len");
     drop(f);
@@ -152,7 +150,7 @@ fn hidden_and_system_user_entries_are_listed_under_their_record() {
 /// identity: the record number before and after is the same.
 #[test]
 fn marking_hidden_keeps_the_record_number() {
-    let img = common::temp_image_path("views_mark_identity");
+    let img = crate::common::temp_image_path("views_mark_identity");
     let f = std::fs::File::create(&img).expect("create");
     f.set_len(VOL_SIZE).expect("set_len");
     drop(f);
@@ -178,14 +176,14 @@ fn marking_hidden_keeps_the_record_number() {
 #[test]
 fn listing_writes_nothing_and_hides_without_deleting() {
     let img = volume("views_no_write");
-    let before = common::image_digest(&img).expect("digest image");
+    let before = crate::common::image_digest(&img).expect("digest image");
     let _ = facade_root(&img);
     let _ = c_abi_root(&img);
     let fs = Filesystem::mount(&img).expect("mount");
     let _ = fs.read_dir("/hs_dir").expect("read_dir");
     let _ = fs.read_dir("/$Extend").expect("read_dir $Extend");
     assert!(
-        common::image_digest(&img).expect("redigest image") == before,
+        crate::common::image_digest(&img).expect("redigest image") == before,
         "a listing changed the image"
     );
     for m in ["$MFT", "$Volume", "$Bitmap", "$UpCase", "$Extend"] {

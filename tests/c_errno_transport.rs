@@ -15,8 +15,6 @@
 //! consumer needs cl.exe and is not part of this test.
 #![cfg(unix)]
 
-mod common;
-
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -26,7 +24,7 @@ use fs_ntfs::mkfs::format_filesystem;
 const VOL_SIZE: u64 = 16 * 1024 * 1024;
 
 fn fresh_volume(tag: &str) -> String {
-    let dst = common::temp_image_path(format!("c_errno_{tag}"));
+    let dst = crate::common::temp_image_path(format!("c_errno_{tag}"));
     let f = std::fs::File::create(&dst).expect("create image");
     f.set_len(VOL_SIZE).expect("set_len");
     drop(f);
@@ -84,7 +82,7 @@ fn build_probe() -> PathBuf {
 #[test]
 fn every_documented_errno_reaches_a_c_consumer_with_its_message() {
     let img = fresh_volume("probe");
-    let junk = common::temp_image_path("c_errno_junk");
+    let junk = crate::common::temp_image_path("c_errno_junk");
     std::fs::write(&junk, vec![0u8; 1024 * 1024]).unwrap();
 
     let probe = build_probe();
