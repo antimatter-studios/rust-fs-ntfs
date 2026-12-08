@@ -15,6 +15,10 @@ on:
   # Tweak the Rust crate, push, click "Run workflow", get real chkdsk
   # output back in ~5 minutes. The test job runs on every push too.
   workflow_dispatch:
+  # Callable so release.yml runs THIS gate rather than a copy of it: on a
+  # tag the tree has already passed here on main, and one definition
+  # cannot drift from itself.
+  workflow_call:
 
 # A new head cancels this workflow's obsolete runs of the same pull request.
 # Every other run has a group of its own, so main pushes, merge groups,

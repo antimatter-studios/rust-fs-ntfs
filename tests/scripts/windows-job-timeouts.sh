@@ -79,8 +79,9 @@ native_fixture_budget_covers_work() {
 }
 
 # A control: the parser must see Windows jobs at all, or the check below
-# passes by finding nothing. ci.yml has two and release.yml two.
-for wf in ci.yml release.yml; do
+# passes by finding nothing. ci.yml has two; release.yml runs none of its
+# own any more -- its gate call runs ci.yml's -- so it is not checked here.
+for wf in ci.yml; do
     n="$(jobs_of "$ROOT/.github/workflows/$wf" | awk '$2 == 1' | wc -l)"
     if [ "$n" -ge 2 ]; then ok; else bad "$wf: found $n Windows job(s), expected at least 2 -- the parser no longer reads this workflow"; fi
 done
