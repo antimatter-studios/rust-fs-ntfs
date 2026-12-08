@@ -1936,7 +1936,8 @@ impl<D: BlockRead> FileAPI for NtfsVolume<D> {
         if !stat.is_dir {
             return Err(ApiError::NotADirectory(format!("record {}", directory.record)).into());
         }
-        let entries = self.read_io(|io| read::read_dir_entries(io, directory.record))?;
+        let entries =
+            self.read_io(|io| read::read_dir_entries_for_salvage(io, directory.record))?;
         let mut out = Vec::with_capacity(entries.len());
         for entry in entries {
             if entry.name == "." || entry.name == ".." || entry.record_number < FIRST_USER_RECORD {

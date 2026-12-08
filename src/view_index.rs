@@ -706,7 +706,9 @@ pub(crate) fn remove_io<T: BlockIo + ?Sized>(
         return Ok(true);
     }
     let ia = crate::idx_block::load_index_io(io, rec, index)?;
-    for vcn in ia.allocated_block_vcns() {
+    // The blocks the tree reaches: a block a cut left allocated and replaced holds
+    // a stale copy of the key, and a key removed from it would stay in the index.
+    for vcn in ia.tree_block_vcns(io)? {
         let block = crate::idx_block::read_indx_block_io(io, &ia, vcn)?;
         let mut node = crate::index_io::parse_indx_node_of(&block, NodeKeys::View)?;
         let Some(at) = node.entries.iter().position(|e| node_key(e) == key) else {
