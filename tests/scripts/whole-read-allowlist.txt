@@ -22,10 +22,10 @@ tests/op_sequence_generator.rs:162:vec![b'';4*1024*1024+1] # One byte over the r
 tests/read_run_bounds.rs:62:vec![OFF_VOLUME_FILL;(DEVICE_SIZE-VOL_SIZE)asusize] # The 8 MiB marker written once past the volume's end of an on-disk image; the volume stays on disk.
 tests/refused_stream_rewrite_keeps_stream.rs:107:vec![1u8;2*VOL_SIZEasusize] # The stream payload a volume cannot hold, refused before any write; it is data, not a volume.
 tests/sparse_write.rs:275:vec![0u8;64*cs] # The file's 64-cluster contents, written to an on-disk volume; it is data, not a volume.
-src/bitmap.rs:746:structMemDev # A toy device of at most 32 KiB modelling one $Bitmap and its neighbouring clusters.
+src/bitmap.rs:748:structMemDev # A toy device of at most 32 KiB modelling one $Bitmap and its neighbouring clusters.
 src/fs_core_bridge.rs:80:structInMemoryFsCore # A toy device of at most 4 KiB for the fs-core bridge's short-read test; it holds no volume.
-src/fsck.rs:2276:structMemDev # The IoReader tests' device of 3 to 64 bytes; every formatted volume there is a ScratchVolume.
-src/idx_block.rs:786:structMemDev # A toy device of at most 55 KiB holding one INDX block.
-src/mft_bitmap.rs:848:structMemDev # A 2 KiB toy device holding one non-resident $MFT:$Bitmap.
-src/mft_io.rs:1244:structMemDev # A 4 KiB toy device holding one synthetic boot sector.
+src/fsck.rs:2529:structMemDev # The IoReader tests' device of 3 to 64 bytes; every formatted volume there is a ScratchVolume.
+src/idx_block.rs:905:structMemDev # A toy device of at most 55 KiB holding one INDX block.
+src/mft_bitmap.rs:855:structMemDev # A 2 KiB toy device holding one non-resident $MFT:$Bitmap.
+src/mft_io.rs:1245:structMemDev # A 4 KiB toy device holding one synthetic boot sector.
 tests/repair_plan_file.rs:33:structMemDev # A 79-byte toy device, too short to hold a boot sector's serial number.

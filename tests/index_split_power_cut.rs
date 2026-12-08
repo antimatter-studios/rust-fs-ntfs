@@ -5,19 +5,20 @@
 //! then publishes the routing (the parent). A cut between the last two leaves the
 //! parent still routing to a leaf that has lost the upper half of its names.
 //!
-//! The device is an in-memory image that stops taking writes at a chosen write
-//! (every later write is lost, as after a power cut). Every create that can split
-//! is cut at every one of its writes; the volume is then read back with the
+//! The device is a scratch image on disk that stops taking writes at a chosen
+//! write (every later write is lost, as after a power cut). Every create that can
+//! split is cut at every one of its writes; the volume is then read back with the
 //! upstream `ntfs` crate, walking the directory's index from its root, and every
 //! name made before the interrupted create must be listed.
 
+use crate::common::ScratchVolume;
 use fs_ntfs::block_io::BlockIo;
 use fs_ntfs::mkfs::format_filesystem;
 use fs_ntfs::write;
 use ntfs::indexes::NtfsFileNameIndex;
 use ntfs::structured_values::NtfsFileNamespace;
 use ntfs::Ntfs;
-use std::io::Cursor;
+use std::io::BufReader;
 
 const SIZE: u64 = 8 * 1024 * 1024;
 const CLUSTER: u32 = 4096;
@@ -29,16 +30,16 @@ const CREATES: usize = 40;
 
 #[derive(Clone)]
 struct CutMem {
-    bytes: Vec<u8>,
+    disk: ScratchVolume,
     writes: usize,
     /// The write (1-based) from which nothing lands, and which fails.
     cut_from: usize,
 }
 
 impl CutMem {
-    fn whole(bytes: Vec<u8>) -> Self {
+    fn whole() -> Self {
         Self {
-            bytes,
+            disk: ScratchVolume::new("index-split-power-cut", SIZE),
             writes: 0,
             cut_from: usize::MAX,
         }
@@ -47,28 +48,17 @@ impl CutMem {
 
 impl BlockIo for CutMem {
     fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
-        let o = offset as usize;
-        buf.copy_from_slice(
-            self.bytes
-                .get(o..o + buf.len())
-                .ok_or("read past the end")?,
-        );
-        Ok(())
+        self.disk.read_exact_at(offset, buf)
     }
     fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), String> {
         self.writes += 1;
         if self.writes >= self.cut_from {
             return Err(format!("power cut at write #{}", self.writes));
         }
-        let o = offset as usize;
-        self.bytes
-            .get_mut(o..o + buf.len())
-            .ok_or("write past the end")?
-            .copy_from_slice(buf);
-        Ok(())
+        self.disk.write_all_at(offset, buf)
     }
     fn size(&self) -> u64 {
-        self.bytes.len() as u64
+        self.disk.len()
     }
     fn sync(&mut self) -> Result<(), String> {
         if self.writes >= self.cut_from {
@@ -83,8 +73,8 @@ fn name(i: usize) -> String {
 }
 
 /// Every name the directory's index lists when walked from its root.
-fn listed(bytes: &[u8], dir: &str) -> Vec<String> {
-    let mut reader = Cursor::new(bytes);
+fn listed(volume: &ScratchVolume, dir: &str) -> Vec<String> {
+    let mut reader = BufReader::new(std::fs::File::open(volume.path()).expect("open the volume"));
     let mut ntfs = Ntfs::new(&mut reader).expect("ntfs");
     ntfs.read_upcase_table(&mut reader).expect("upcase");
     let root = ntfs.root_directory(&mut reader).expect("root");
@@ -112,7 +102,7 @@ fn fresh() -> CutMem {
 }
 
 fn fresh_with_dir() -> (CutMem, u64) {
-    let mut io = CutMem::whole(vec![0u8; SIZE as usize]);
+    let mut io = CutMem::whole();
     format_filesystem(&mut io, SIZE, CLUSTER, RECORD, Some("CUT"), Some(0xC07)).expect("format");
     let dir = write::mkdir_io(&mut io, "/", "d").expect("mkdir");
     (io, dir)
@@ -139,7 +129,7 @@ fn a_power_cut_in_a_leaf_split_never_hides_a_committed_name() {
             crashed.cut_from = cut;
             let _ = write::create_file_io(&mut crashed, "/d", &n);
             cuts += 1;
-            let seen = listed(&crashed.bytes, "d");
+            let seen = listed(&crashed.disk, "d");
             for earlier in &committed {
                 if !seen.contains(earlier) {
                     losses.push(format!(
@@ -236,7 +226,7 @@ fn cut_states_are_clean(creates: usize) -> usize {
             states += 1;
 
             // Listings: the upstream parser's and ours.
-            let up = listed(&crashed.bytes, "d");
+            let up = listed(&crashed.disk, "d");
             let ours = our_listing(&mut crashed, dir);
             if !duplicates(&up).is_empty() {
                 note(format!("{tag}: upstream lists {:?} twice", duplicates(&up)));
@@ -261,7 +251,7 @@ fn cut_states_are_clean(creates: usize) -> usize {
                     note(format!("{tag}: unlink {} failed: {e}", &gone[..5]));
                     break;
                 }
-                let now = listed(&after_remove.bytes, "d");
+                let now = listed(&after_remove.disk, "d");
                 if now.contains(gone) {
                     note(format!(
                         "{tag}: {} is still listed after its removal",
@@ -273,7 +263,7 @@ fn cut_states_are_clean(creates: usize) -> usize {
                     note(format!("{tag}: removing {} lost another name", &gone[..5]));
                 }
             }
-            if !duplicates(&listed(&after_remove.bytes, "d")).is_empty() {
+            if !duplicates(&listed(&after_remove.disk, "d")).is_empty() {
                 note(format!("{tag}: a name is listed twice after the removals"));
             }
 
@@ -291,7 +281,7 @@ fn cut_states_are_clean(creates: usize) -> usize {
                 all.push(extra);
             }
             if grow_ok {
-                let now = listed(&grown.bytes, "d");
+                let now = listed(&grown.disk, "d");
                 if let Some(lost) = all.iter().find(|c| !now.contains(c)) {
                     note(format!(
                         "{tag}: after more creates {} is missing",
@@ -313,7 +303,7 @@ fn cut_states_are_clean(creates: usize) -> usize {
                 match write::rename_io(&mut renamed, &format!("/d/{last}"), &to) {
                     Err(e) => note(format!("{tag}: rename failed: {e}")),
                     Ok(()) => {
-                        let now = listed(&renamed.bytes, "d");
+                        let now = listed(&renamed.disk, "d");
                         if now.contains(last) || !now.contains(&to) {
                             note(format!(
                                 "{tag}: after the rename the old name is {} and the new one {}",
@@ -338,7 +328,7 @@ fn cut_states_are_clean(creates: usize) -> usize {
             match fs_ntfs::fsck::fsck_io(&mut checked, None) {
                 Err(e) => note(format!("{tag}: fsck refused: {e}")),
                 Ok(_) => {
-                    let now = listed(&checked.bytes, "d");
+                    let now = listed(&checked.disk, "d");
                     if !duplicates(&now).is_empty() {
                         note(format!(
                             "{tag}: after fsck {:?} is still listed twice",
@@ -367,18 +357,20 @@ fn cut_states_are_clean(creates: usize) -> usize {
 /// flush is kept or lost on its own, and the kept ones land in any order.
 #[derive(Clone)]
 struct VolatileMem {
-    live: Vec<u8>,
-    durable: Vec<u8>,
-    pending: Vec<(usize, Vec<u8>)>,
+    /// What a read sees: the durable volume with every pending write applied.
+    live: ScratchVolume,
+    /// What the disk holds once `sync` returns.
+    durable: ScratchVolume,
+    pending: Vec<(u64, Vec<u8>)>,
     writes: usize,
     accept: usize,
 }
 
 impl VolatileMem {
-    fn flushed(bytes: Vec<u8>) -> Self {
+    fn flushed(volume: ScratchVolume) -> Self {
         Self {
-            durable: bytes.clone(),
-            live: bytes,
+            durable: volume.clone(),
+            live: volume,
             pending: Vec::new(),
             writes: 0,
             accept: usize::MAX,
@@ -387,12 +379,12 @@ impl VolatileMem {
 
     fn flush(&mut self) {
         for (at, data) in self.pending.drain(..) {
-            self.durable[at..at + data.len()].copy_from_slice(&data);
+            self.durable.write(at, &data);
         }
     }
 
     /// What the disk holds after the power goes, for `seed`.
-    fn after_power_cut(&self, seed: u64) -> Vec<u8> {
+    fn after_power_cut(&self, seed: u64) -> ScratchVolume {
         let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut next = move || {
             state ^= state << 13;
@@ -400,7 +392,7 @@ impl VolatileMem {
             state ^= state << 17;
             state
         };
-        let mut kept: Vec<&(usize, Vec<u8>)> = self
+        let mut kept: Vec<&(u64, Vec<u8>)> = self
             .pending
             .iter()
             .filter(|_| (next() >> 33) & 1 == 0)
@@ -408,9 +400,9 @@ impl VolatileMem {
         for i in (1..kept.len()).rev() {
             kept.swap(i, ((next() >> 20) % (i as u64 + 1)) as usize);
         }
-        let mut image = self.durable.clone();
+        let image = self.durable.clone();
         for (at, data) in kept {
-            image[*at..*at + data.len()].copy_from_slice(data);
+            image.write(*at, data);
         }
         image
     }
@@ -418,25 +410,19 @@ impl VolatileMem {
 
 impl BlockIo for VolatileMem {
     fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
-        let o = offset as usize;
-        buf.copy_from_slice(self.live.get(o..o + buf.len()).ok_or("read past the end")?);
-        Ok(())
+        self.live.read_exact_at(offset, buf)
     }
     fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), String> {
         self.writes += 1;
         if self.writes > self.accept {
             return Err(format!("power cut after write #{}", self.accept));
         }
-        let o = offset as usize;
-        self.live
-            .get_mut(o..o + buf.len())
-            .ok_or("write past the end")?
-            .copy_from_slice(buf);
-        self.pending.push((o, buf.to_vec()));
+        self.live.write_all_at(offset, buf)?;
+        self.pending.push((offset, buf.to_vec()));
         Ok(())
     }
     fn size(&self) -> u64 {
-        self.live.len() as u64
+        self.live.len()
     }
     fn sync(&mut self) -> Result<(), String> {
         if self.writes >= self.accept {
@@ -451,7 +437,7 @@ const SEEDS: u64 = 6;
 
 fn volatile_sweep(creates: usize) -> usize {
     let (plain, dir) = fresh_with_dir();
-    let mut base = VolatileMem::flushed(plain.bytes);
+    let mut base = VolatileMem::flushed(plain.disk);
     let mut committed: Vec<String> = Vec::new();
     let mut losses: Vec<String> = Vec::new();
     let mut crashes = 0usize;
@@ -651,7 +637,7 @@ fn fresh_with_index_in_extension() -> (CutMem, u64) {
     }
     move_index_attributes_to_the_extension(&mut io, dir);
     // The shape holds: a reader finds both names through the moved attributes.
-    assert_eq!(listed(&io.bytes, "d").len(), 2, "the volume still reads");
+    assert_eq!(listed(&io.disk, "d").len(), 2, "the volume still reads");
     (io, dir)
 }
 
@@ -688,7 +674,7 @@ fn extension_sweep(creates: usize) -> usize {
                     }
                 }
             }
-            let seen = listed(&crashed.bytes, "d");
+            let seen = listed(&crashed.disk, "d");
             if let Some(lost) = committed.iter().find(|c| !seen.contains(c)) {
                 problems.push(format!("{tag}: the upstream parser lost {}", &lost[..5]));
             }
@@ -702,7 +688,7 @@ fn extension_sweep(creates: usize) -> usize {
                 }
                 all.push(name(j));
             }
-            let after = listed(&later.bytes, "d");
+            let after = listed(&later.disk, "d");
             if let Some(lost) = all.iter().find(|c| !after.contains(c)) {
                 problems.push(format!("{tag}: after later creates {} is gone", &lost[..5]));
             }
@@ -907,7 +893,7 @@ fn a_split_that_needs_two_blocks_is_refused_before_anything_is_written_when_one_
     write::create_file_io(&mut probe, "/d", &name(8)).expect("the split create");
     assert!(probe.writes >= 7, "create #8 is the one that splits");
     leave_one_free_cluster(&mut base);
-    let before = base.bytes.clone();
+    let before = base.disk.clone();
     let result = write::create_file_io(&mut base, "/d", &name(8));
     let err = result.expect_err("a split with one free cluster cannot be made");
     assert!(
@@ -916,7 +902,7 @@ fn a_split_that_needs_two_blocks_is_refused_before_anything_is_written_when_one_
         "refused for want of space: {err}"
     );
     assert!(
-        base.bytes == before,
+        base.disk.same_as(&before),
         "a create refused for want of space changed the volume"
     );
 }

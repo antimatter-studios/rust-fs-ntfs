@@ -10,20 +10,23 @@
 //! holds: `hiberfil.sys`, in a root folder block or in a log record added at
 //! the log's end. Nothing here was run on Windows.
 
-mod common;
-
+use crate::common;
+use crate::common::ScratchVolume;
 use fs_ntfs::block_io::BlockIo;
 use fs_ntfs::fsck;
-use std::collections::BTreeMap;
-use std::io::Read;
+use std::collections::BTreeSet;
 use std::process::{Command, Stdio};
 
 const BLOCK: usize = 4096;
 
 /// A disk in memory that lists its writes.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Disk {
-    blocks: BTreeMap<u64, Vec<u8>>,
+    /// The volume on disk; a clone copies it, as cloning the block map did.
+    image: ScratchVolume,
+    /// The blocks either written or non-zero in the capture, so a comparison
+    /// walks what either side holds.
+    written: BTreeSet<u64>,
     size: u64,
     writes: Vec<(u64, Vec<u8>)>,
     /// How many writes had been made at each sync.
@@ -41,55 +44,72 @@ impl Disk {
             .stdout(Stdio::piped())
             .spawn()
             .expect("run gzip");
-        let mut image = gzip.stdout.take().expect("gzip's output");
-        let mut disk = Disk::default();
-        loop {
-            let mut block = vec![0u8; BLOCK];
-            let mut have = 0;
-            while have < BLOCK {
-                match image.read(&mut block[have..]).expect("read image") {
-                    0 => break,
-                    n => have += n,
-                }
-            }
-            if have == 0 {
-                break;
-            }
-            if block.iter().any(|&b| b != 0) {
-                disk.blocks.insert(disk.size, block);
-            }
-            disk.size += have as u64;
-        }
+        let image = ScratchVolume::from_reader(
+            "replay-hibernation-order",
+            gzip.stdout.take().expect("gzip's output"),
+        );
         assert!(gzip.wait().expect("gzip").success(), "decompress {name}");
-        disk
+        let size = image.len();
+        let written = (0..size)
+            .step_by(BLOCK)
+            .filter(|&at| {
+                let len = (size - at).min(BLOCK as u64) as usize;
+                image.read(at, len).iter().any(|&b| b != 0)
+            })
+            .collect();
+        Self {
+            image,
+            written,
+            size,
+            writes: Vec::new(),
+            syncs: Vec::new(),
+            cut_at: None,
+            byte_reads: 0,
+        }
+    }
+    /// Records every block `buf` touches at `offset`.
+    fn track(&mut self, offset: u64, buf: &[u8]) {
+        if buf.is_empty() {
+            return;
+        }
+        let block = BLOCK as u64;
+        let mut at = offset - offset % block;
+        let end = offset + buf.len() as u64;
+        while at < end {
+            self.written.insert(at);
+            at += block;
+        }
     }
     fn put(&mut self, offset: u64, buf: &[u8]) {
-        for (i, &byte) in buf.iter().enumerate() {
-            let at = offset + i as u64;
-            let within = (at % BLOCK as u64) as usize;
-            self.blocks
-                .entry(at - within as u64)
-                .or_insert_with(|| vec![0; BLOCK])[within] = byte;
+        self.image.write(offset, buf);
+        self.track(offset, buf);
+    }
+    /// The block at `at`, zeros past the volume's end.
+    fn block(&self, at: u64) -> Vec<u8> {
+        let mut out = vec![0; BLOCK];
+        if at < self.size {
+            let len = (self.size - at).min(BLOCK as u64) as usize;
+            out[..len].copy_from_slice(&self.image.read(at, len));
         }
+        out
     }
 }
 
 impl BlockIo for Disk {
     fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
         self.byte_reads += usize::from(buf.len() == 1);
-        for (i, byte) in buf.iter_mut().enumerate() {
-            let at = offset + i as u64;
-            let within = (at % BLOCK as u64) as usize;
-            *byte = self
-                .blocks
-                .get(&(at - within as u64))
-                .map_or(0, |b| b[within]);
+        let within = (offset + buf.len() as u64).min(self.size);
+        let len = within.saturating_sub(offset) as usize;
+        if len > 0 {
+            buf[..len].copy_from_slice(&self.image.read(offset, len));
         }
+        buf[len..].fill(0);
         Ok(())
     }
     fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), String> {
         if self.cut_at == Some(offset) {
-            self.put(offset, &buf[..buf.len() / 2]);
+            let half = &buf[..buf.len() / 2];
+            self.put(offset, half);
             return Err("the power went".into());
         }
         self.put(offset, buf);
@@ -176,14 +196,12 @@ fn without_sequence_numbers(block: &[u8]) -> Vec<u8> {
 
 /// The blocks that differ outside the log.
 fn differ_outside(a: &Disk, b: &Disk, log: (u64, u64)) -> Vec<u64> {
-    let zero = vec![0u8; BLOCK];
-    let mut all: Vec<u64> = a.blocks.keys().chain(b.blocks.keys()).copied().collect();
+    let mut all: Vec<u64> = a.written.iter().chain(&b.written).copied().collect();
     all.sort_unstable();
     all.dedup();
     all.retain(|at| {
         !(log.0..log.1).contains(at)
-            && without_sequence_numbers(a.blocks.get(at).unwrap_or(&zero))
-                != without_sequence_numbers(b.blocks.get(at).unwrap_or(&zero))
+            && without_sequence_numbers(&a.block(*at)) != without_sequence_numbers(&b.block(*at))
     });
     all
 }
@@ -399,7 +417,10 @@ fn refused(case: &str, disk: &Disk, why: &[&str]) {
             assert!(e.contains(part), "{case}: {how}: {part:?} is not in: {e}");
         }
         assert!(tried.writes.is_empty(), "{case}: {how} refused and wrote");
-        assert!(tried.blocks == disk.blocks, "{case}: {how} changed a byte");
+        assert!(
+            tried.image.same_as(&disk.image),
+            "{case}: {how} changed a byte"
+        );
     }
 }
 
@@ -676,7 +697,7 @@ fn a_mount_that_does_not_replay_still_refuses() {
         let disk = capture.metadata_landed(lost);
         let mut tried = disk.clone();
         fsck::prepare_rw_mount_io(&mut tried).expect_err("a log holding work");
-        assert!(tried.writes.is_empty() && tried.blocks == disk.blocks);
+        assert!(tried.writes.is_empty() && tried.image.same_as(&disk.image));
     }
 }
 
@@ -913,9 +934,9 @@ fn to_file(disk: &Disk) -> (String, [u8; 32]) {
     let img = common::temp_image_path("replay_hibernation_order");
     let mut file = std::fs::File::create(&img).unwrap();
     file.set_len(disk.size).unwrap();
-    for (at, block) in &disk.blocks {
-        file.seek(SeekFrom::Start(*at)).unwrap();
-        file.write_all(block).unwrap();
+    for &at in &disk.written {
+        file.seek(SeekFrom::Start(at)).unwrap();
+        file.write_all(&disk.block(at)).unwrap();
     }
     drop(file);
     let digest = common::image_digest(&img).unwrap();
