@@ -19,9 +19,7 @@ const PROVIDER: &str = "test-disks/build-windows-salvage-stream-fixtures.ps1";
 const ROOT: u64 = 5;
 const BITMAP_RECORD: u64 = 6;
 
-mod common;
-
-type Image = common::PatchedImage;
+type Image = crate::common::PatchedImage;
 
 struct Fixture {
     bytes: Image,

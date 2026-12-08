@@ -8,88 +8,20 @@
 //! whose 84 named streams Windows itself spread over extension records and
 //! hashed, grades the same paths in `tests/layers_windows.rs`.
 
+use crate::common::ScratchVolume;
 use fs_core::layers::{
     Candidate, CandidateKind, CandidateState, Extent, FileAPI, Integrity, OpenVolume, Parent,
     PrimitiveAPI, SalvageAdapter, WalkEnd,
 };
-use fs_core::{BlockDevice, BlockRead};
 use fs_ntfs::block_io::BlockIo;
 use fs_ntfs::layers::{NtfsAdapter, NtfsCandidate, NtfsStream, NtfsVolume};
 use fs_ntfs::mft_io::parse_boot_sector;
 use fs_ntfs::primitives::NtfsPrimitiveAPI;
 use fs_ntfs::write;
-use std::sync::{Arc, Mutex};
 
 const SIZE: usize = 16 * 1024 * 1024;
 const RECORD: u64 = 1024;
 const CLUSTER: u64 = 4096;
-
-#[derive(Clone)]
-struct Memory(Arc<Mutex<Vec<u8>>>);
-
-impl BlockRead for Memory {
-    fn read_at(&self, offset: u64, output: &mut [u8]) -> fs_core::Result<()> {
-        let data = self.0.lock().unwrap();
-        let end = offset as usize + output.len();
-        if end > data.len() {
-            return Err(fs_core::Error::OutOfBounds {
-                offset,
-                len: output.len() as u64,
-                size: data.len() as u64,
-            });
-        }
-        output.copy_from_slice(&data[offset as usize..end]);
-        Ok(())
-    }
-    fn size_bytes(&self) -> u64 {
-        self.0.lock().unwrap().len() as u64
-    }
-}
-
-impl BlockDevice for Memory {
-    fn write_at(&self, offset: u64, input: &[u8]) -> fs_core::Result<()> {
-        let mut data = self.0.lock().unwrap();
-        data[offset as usize..offset as usize + input.len()].copy_from_slice(input);
-        Ok(())
-    }
-    fn is_writable(&self) -> bool {
-        true
-    }
-}
-
-impl BlockIo for Memory {
-    fn read_exact_at(&mut self, offset: u64, output: &mut [u8]) -> Result<(), String> {
-        BlockRead::read_at(self, offset, output).map_err(|e| e.to_string())
-    }
-    fn write_all_at(&mut self, offset: u64, input: &[u8]) -> Result<(), String> {
-        BlockDevice::write_at(self, offset, input).map_err(|e| e.to_string())
-    }
-    fn size(&self) -> u64 {
-        self.size_bytes()
-    }
-}
-
-/// A volume's bytes, read by value for [`OpenVolume::open`].
-#[derive(Clone)]
-struct Image(Arc<Vec<u8>>);
-
-impl BlockRead for Image {
-    fn read_at(&self, offset: u64, output: &mut [u8]) -> fs_core::Result<()> {
-        let end = offset
-            .checked_add(output.len() as u64)
-            .filter(|&end| end <= self.0.len() as u64)
-            .ok_or(fs_core::Error::OutOfBounds {
-                offset,
-                len: output.len() as u64,
-                size: self.0.len() as u64,
-            })?;
-        output.copy_from_slice(&self.0[offset as usize..end as usize]);
-        Ok(())
-    }
-    fn size_bytes(&self) -> u64 {
-        self.0.len() as u64
-    }
-}
 
 fn pattern(seed: u8, length: usize) -> Vec<u8> {
     (0..length)
@@ -106,7 +38,7 @@ struct Written {
 }
 
 struct Volume {
-    image: Vec<u8>,
+    image: ScratchVolume,
     kept: u64,
     listed: u64,
     written: Vec<Written>,
@@ -117,7 +49,7 @@ struct Volume {
 /// record filled and its `$ATTRIBUTE_LIST` moved streams to extension
 /// records.
 fn volume() -> Volume {
-    let mut memory = Memory(Arc::new(Mutex::new(vec![0; SIZE])));
+    let mut memory = ScratchVolume::new("layers-salvage", SIZE as u64);
     fs_ntfs::mkfs::format_filesystem(
         &mut memory,
         SIZE as u64,
@@ -169,7 +101,7 @@ fn volume() -> Volume {
         });
     }
     BlockIo::sync(io).unwrap();
-    let image = memory.0.lock().unwrap().clone();
+    let image = memory;
     Volume {
         image,
         kept,
@@ -178,21 +110,22 @@ fn volume() -> Volume {
     }
 }
 
-fn record_offset(image: &[u8], number: u64) -> u64 {
-    let boot = parse_boot_sector(&image[..512]).unwrap();
+fn record_offset(image: &ScratchVolume, number: u64) -> u64 {
+    let boot = parse_boot_sector(&image.read(0, 512)).unwrap();
     boot.mft_lcn * boot.cluster_size + number * boot.file_record_size
 }
 
 /// Breaks the update sequence check of the record at `offset`.
-fn tear(image: &mut [u8], offset: u64) {
-    image[offset as usize + 510] ^= 0xff;
+fn tear(image: &ScratchVolume, offset: u64) {
+    image.update(offset + 510, |byte| byte ^ 0xff);
 }
 
-fn salvage(image: &[u8]) -> NtfsVolume<Image> {
-    NtfsVolume::open_for_salvage(Image(Arc::new(image.to_vec()))).unwrap()
+fn salvage(image: &ScratchVolume) -> NtfsVolume<ScratchVolume> {
+    let copy = ScratchVolume::copy_of("layers-salvage-copy", image.path());
+    NtfsVolume::open_for_salvage(copy).unwrap()
 }
 
-fn candidates(volume: &NtfsVolume<Image>) -> Vec<Candidate<NtfsCandidate>> {
+fn candidates(volume: &NtfsVolume<ScratchVolume>) -> Vec<Candidate<NtfsCandidate>> {
     volume.salvage().unwrap().all_candidates().unwrap()
 }
 
@@ -214,7 +147,7 @@ fn find<'c>(
 }
 
 /// The candidate's bytes, rebuilt from its walk's plan.
-fn rebuilt(volume: &NtfsVolume<Image>, candidate: &Candidate<NtfsCandidate>) -> Vec<u8> {
+fn rebuilt(volume: &NtfsVolume<ScratchVolume>, candidate: &Candidate<NtfsCandidate>) -> Vec<u8> {
     let salvage = volume.salvage().unwrap();
     let walk = salvage.walk_extents(candidate).unwrap();
     assert_eq!(walk.end, WalkEnd::Complete, "{:?}", candidate.detail);
@@ -230,7 +163,7 @@ fn within(location: Extent, record: u64) -> bool {
 }
 
 /// A free, zeroed cluster outside `$MFT`, from the end of the volume.
-fn free_cluster(image: &[u8]) -> u64 {
+fn free_cluster(image: &ScratchVolume) -> u64 {
     let volume = salvage(image);
     let boot = *volume.volume().boot();
     let map = volume
@@ -249,7 +182,8 @@ fn free_cluster(image: &[u8]) -> u64 {
         .collect();
     let mut at = (SIZE as u64 / CLUSTER - 4) * CLUSTER;
     loop {
-        let zero = image[at as usize..(at + CLUSTER) as usize]
+        let zero = image
+            .read(at, CLUSTER as usize)
             .iter()
             .all(|byte| *byte == 0);
         let in_mft = mft
@@ -311,7 +245,7 @@ fn a_named_stream_held_in_an_extension_record_is_found_there() {
         !elsewhere.is_empty(),
         "every named stream of /f stayed in its base record"
     );
-    let adapter = NtfsAdapter::from_source(&Image(Arc::new(image.clone())));
+    let adapter = NtfsAdapter::from_source(&image);
     for candidate in elsewhere {
         let extension = candidate
             .detail
@@ -332,11 +266,7 @@ fn a_named_stream_held_in_an_extension_record_is_found_there() {
         // A scan of the attribute alone finds the stream again.
         let mut again = Vec::new();
         adapter
-            .find_candidates(
-                &Image(Arc::new(image.clone())),
-                candidate.location,
-                &mut again,
-            )
+            .find_candidates(&image, candidate.location, &mut again)
             .unwrap();
         assert_eq!(again.first(), Some(candidate));
     }
@@ -381,8 +311,8 @@ fn a_torn_extension_record_breaks_the_streams_it_holds() {
         .collect();
     assert!(!moved.is_empty());
     let extension = moved[0].location.offset / RECORD * RECORD;
-    let mut torn = image.clone();
-    tear(&mut torn, extension);
+    let torn = ScratchVolume::copy_of("layers-salvage-torn", image.path());
+    tear(&torn, extension);
     let volume = salvage(&torn);
     let salvage = volume.salvage().unwrap();
     for candidate in &moved {
@@ -417,17 +347,17 @@ fn a_torn_extension_record_breaks_the_streams_it_holds() {
 #[test]
 fn a_record_outside_the_live_mft_is_carved() {
     let Volume {
-        mut image,
+        image,
         kept,
         written,
         ..
     } = volume();
     let live = record_offset(&image, kept) as usize;
     let orphan = free_cluster(&image) as usize;
-    let record = image[live..live + RECORD as usize].to_vec();
-    image[orphan..orphan + RECORD as usize].copy_from_slice(&record);
+    let record = image.read(live as u64, RECORD as usize);
+    image.write(orphan as u64, &record);
     // The live MFT no longer holds the file: only the orphaned copy does.
-    image[live..live + RECORD as usize].fill(0);
+    image.write(live as u64, &vec![0u8; RECORD as usize]);
     let volume = salvage(&image);
     let found = candidates(&volume);
     assert!(
@@ -462,12 +392,10 @@ fn a_record_outside_the_live_mft_is_carved() {
 
 #[test]
 fn records_are_carved_when_neither_mft_nor_its_mirror_maps_them() {
-    let Volume {
-        mut image, written, ..
-    } = volume();
-    let boot = parse_boot_sector(&image[..512]).unwrap();
-    tear(&mut image, boot.mft_lcn * boot.cluster_size);
-    tear(&mut image, boot.mft_mirror_lcn * boot.cluster_size);
+    let Volume { image, written, .. } = volume();
+    let boot = parse_boot_sector(&image.read(0, 512)).unwrap();
+    tear(&image, boot.mft_lcn * boot.cluster_size);
+    tear(&image, boot.mft_mirror_lcn * boot.cluster_size);
     let volume = salvage(&image);
     let found = candidates(&volume);
     assert!(
@@ -488,17 +416,15 @@ fn records_are_carved_when_neither_mft_nor_its_mirror_maps_them() {
 
 #[test]
 fn a_carved_candidate_whose_record_changed_walks_broken() {
-    let Volume {
-        mut image, kept, ..
-    } = volume();
+    let Volume { image, kept, .. } = volume();
     let live = record_offset(&image, kept) as usize;
     let orphan = free_cluster(&image) as usize;
-    let record = image[live..live + RECORD as usize].to_vec();
-    image[orphan..orphan + RECORD as usize].copy_from_slice(&record);
+    let record = image.read(live as u64, RECORD as usize);
+    image.write(orphan as u64, &record);
     let found = candidates(&salvage(&image));
     let carved = find(&found, kept, "", true).clone();
     // The copy is overwritten by a record of another sequence number.
-    image[orphan + 0x10] ^= 0x01;
+    image.update(orphan as u64 + 0x10, |byte| byte ^ 0x01);
     let reused = salvage(&image);
     let walk = reused.salvage().unwrap().walk_extents(&carved).unwrap();
     assert_ne!(walk.end, WalkEnd::Complete);
@@ -512,7 +438,7 @@ fn the_file_layer_lists_and_reads_every_stream() {
         listed,
         written,
     } = volume();
-    let volume = NtfsVolume::open(Image(Arc::new(image))).unwrap();
+    let volume = NtfsVolume::open(image).unwrap();
     for (path, record) in [("/docs/kept.bin", kept), ("/f", listed)] {
         let node = volume.lookup(path).unwrap();
         assert_eq!(node.record, record);
