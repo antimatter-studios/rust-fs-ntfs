@@ -6,33 +6,14 @@
 use crate::block_io::BlockIo;
 use crate::mkfs::format_filesystem;
 
-/// An in-memory volume.
-pub(crate) struct Volume {
-    pub(crate) buf: Vec<u8>,
-}
-
-impl BlockIo for Volume {
-    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
-        let off = offset as usize;
-        buf.copy_from_slice(&self.buf[off..off + buf.len()]);
-        Ok(())
-    }
-    fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), String> {
-        let off = offset as usize;
-        self.buf[off..off + buf.len()].copy_from_slice(buf);
-        Ok(())
-    }
-    fn size(&self) -> u64 {
-        self.buf.len() as u64
-    }
-}
+/// The volume on disk: `crate::test_image::ScratchVolume` keeps a 64 MiB
+/// image sparse, so a test formats and reads a region at a time.
+pub(crate) use crate::test_image::ScratchVolume as Volume;
 
 /// A fresh 64 MiB volume.
 pub(crate) fn fresh() -> Volume {
     const SIZE: u64 = 64 << 20;
-    let mut dev = Volume {
-        buf: vec![0; SIZE as usize],
-    };
+    let mut dev = Volume::new("extend-decoy", SIZE);
     format_filesystem(&mut dev, SIZE, 4096, 4096, None, Some(1)).unwrap();
     dev
 }

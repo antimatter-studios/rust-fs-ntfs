@@ -6,8 +6,6 @@
 //! not a whole number of those sectors. It grades the scan's choices, not the
 //! operating system's report of the size, which needs a real device.
 
-mod common;
-
 use fs_ntfs::rescue::{
     resume, scan_to_new_archive, FileSource, ReadFailure, RescueSource, ScanOptions,
 };
@@ -129,7 +127,7 @@ fn digest(path: &str) -> (u64, u32) {
 }
 
 fn scan_new(device: &mut Device, options: ScanOptions) -> (String, Result<(), String>) {
-    let archive = common::temp_image_path("rescue_device_sector");
+    let archive = crate::common::temp_image_path("rescue_device_sector");
     let result = scan_to_new_archive(device, Path::new(&archive), options).map(|_| ());
     (archive, result)
 }
@@ -209,7 +207,7 @@ fn a_resume_on_a_device_of_another_sector_size_is_refused_untouched() {
 
 #[test]
 fn a_regular_file_reports_no_logical_sector_size() {
-    let path = common::temp_image_path("rescue_device_sector_file");
+    let path = crate::common::temp_image_path("rescue_device_sector_file");
     std::fs::write(&path, [0u8; 512]).expect("write the file");
     let source = FileSource::open(Path::new(&path)).expect("open");
     assert_eq!(source.logical_sector_size(), None);

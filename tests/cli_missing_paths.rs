@@ -9,7 +9,7 @@
 //! name already there) is exit 4 without the kind, and no refusal changes
 //! the image.
 
-mod common;
+#![cfg(feature = "cli")]
 
 use std::fs::File;
 use std::path::Path;
@@ -35,7 +35,7 @@ fn said(out: &Output) -> String {
 
 /// A volume with `/d/` and `/d/f` (one byte, no EA, no named stream).
 fn volume(name: &str) -> String {
-    let img = common::temp_image_path(name);
+    let img = crate::common::temp_image_path(name);
     File::create(&img).unwrap().set_len(64 << 20).unwrap();
     let mut dev = fs_ntfs::block_io::PathIo::open_rw(Path::new(&img)).unwrap();
     fs_ntfs::mkfs::format_filesystem(&mut dev, 64 << 20, 4096, 4096, None, Some(1)).unwrap();
@@ -119,7 +119,7 @@ fn a_missing_stream_or_ea_on_a_present_file_is_not_not_found() {
 #[test]
 fn namespace_verbs_refuse_a_missing_path_with_exit_4_and_not_found() {
     let img = volume("missing_namespace");
-    let before = common::image_digest(&img).unwrap();
+    let before = crate::common::image_digest(&img).unwrap();
     for args in [
         vec!["rm", "/missing"],
         vec!["rmdir", "/missing"],
@@ -129,7 +129,7 @@ fn namespace_verbs_refuse_a_missing_path_with_exit_4_and_not_found() {
         assert_not_found(&img, &args, 4);
     }
     assert!(
-        common::image_digest(&img).unwrap() == before,
+        crate::common::image_digest(&img).unwrap() == before,
         "a refusal changed the image"
     );
     std::fs::remove_file(&img).unwrap();

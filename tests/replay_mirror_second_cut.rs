@@ -12,20 +12,31 @@
 //! with nothing cut, and each mirrored record the log names must equal its
 //! mirror, as it does after a replay that was not interrupted.
 
-mod common;
-
+use crate::common::ScratchVolume;
 use fs_ntfs::block_io::BlockIo;
 use fs_ntfs::fsck;
 use fs_ntfs::mft_io;
 use std::process::{Command, Stdio};
 
-#[derive(Clone)]
 struct CutMem {
-    bytes: Vec<u8>,
+    /// The volume on disk; `common::ScratchVolume` copies and reads it a
+    /// region at a time, so a 127 MiB capture is never in memory.
+    disk: ScratchVolume,
     writes: usize,
     stop_after: Option<usize>,
     /// Bytes whose reads fail, and whether their writes fail too.
     broken: Option<(std::ops::Range<u64>, bool)>,
+}
+
+impl Clone for CutMem {
+    fn clone(&self) -> Self {
+        CutMem {
+            disk: ScratchVolume::copy_of("replay-mirror-cut", self.disk.path()),
+            writes: self.writes,
+            stop_after: self.stop_after,
+            broken: self.broken.clone(),
+        }
+    }
 }
 
 impl CutMem {
@@ -41,13 +52,9 @@ impl BlockIo for CutMem {
         if self.broken_at(offset, buf.len(), false) {
             return Err("a bad sector".into());
         }
-        let o = offset as usize;
-        buf.copy_from_slice(
-            self.bytes
-                .get(o..o + buf.len())
-                .ok_or("read past the end")?,
-        );
-        Ok(())
+        self.disk
+            .read_into(offset, buf)
+            .map_err(|error| error.to_string())
     }
     fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), String> {
         if self.stop_after.is_some_and(|n| self.writes >= n) {
@@ -57,26 +64,28 @@ impl BlockIo for CutMem {
             return Err("a bad sector".into());
         }
         self.writes += 1;
-        let o = offset as usize;
-        self.bytes
-            .get_mut(o..o + buf.len())
-            .ok_or("write past the end")?
-            .copy_from_slice(buf);
-        Ok(())
+        self.disk
+            .write_from(offset, buf)
+            .map_err(|error| error.to_string())
     }
     fn size(&self) -> u64 {
-        self.bytes.len() as u64
+        self.disk.len()
     }
 }
 
-fn image(name: &str) -> Vec<u8> {
-    let out = Command::new("gzip")
+fn image(name: &str) -> ScratchVolume {
+    let mut child = Command::new("gzip")
         .args(["-dc", &format!("test-disks/{name}.img.gz")])
         .stdout(Stdio::piped())
-        .output()
+        .spawn()
         .expect("run gzip");
-    assert!(out.status.success(), "decompress {name}");
-    out.stdout
+    let stdout = child.stdout.take().expect("gzip stdout");
+    let disk = ScratchVolume::from_reader(name, stdout);
+    assert!(
+        child.wait().expect("gzip status").success(),
+        "decompress {name}"
+    );
+    disk
 }
 
 /// The primary copy of record `n` and its copy in `$MFTMirr`, as stored.
@@ -133,7 +142,7 @@ fn sweep(only: Option<u64>) -> usize {
             continue;
         };
         let base = CutMem {
-            bytes: image(name),
+            disk: image(name),
             writes: 0,
             stop_after: None,
             broken: None,
@@ -196,7 +205,7 @@ fn a_replay_finishes_when_the_mirror_cannot_be_read_or_written() {
     let (mut unreadable, mut unusable) = (0usize, 0usize);
     for name in captures() {
         let base = CutMem {
-            bytes: image(&name),
+            disk: image(&name),
             writes: 0,
             stop_after: None,
             broken: None,

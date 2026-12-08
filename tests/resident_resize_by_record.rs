@@ -5,8 +5,6 @@
 //! Content, sizes and the directory entry are read back with the upstream
 //! `ntfs` parser.
 
-mod common;
-
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::mkfs::format_filesystem;
@@ -31,7 +29,7 @@ fn original() -> Vec<u8> {
 /// A fresh volume holding one file with a resident `$DATA` of
 /// [`original`], and that file's record number.
 fn volume(tag: &str) -> (String, u64) {
-    let img = common::temp_image_path(format!("resident_resize_{tag}"));
+    let img = crate::common::temp_image_path(format!("resident_resize_{tag}"));
     std::fs::File::create(&img)
         .expect("create")
         .set_len(VOL_SIZE)
@@ -69,13 +67,13 @@ fn free_clusters(img: &str) -> u64 {
 }
 
 fn contents(img: &str) -> Vec<u8> {
-    let (ntfs, mut reader) = common::open(img);
-    common::read_file_all(&ntfs, &mut reader, FILE)
+    let (ntfs, mut reader) = crate::common::open(img);
+    crate::common::read_file_all(&ntfs, &mut reader, FILE)
 }
 
 /// The data size the root directory's entry for the file carries.
 fn entry_size(img: &str) -> u64 {
-    let (ntfs, mut reader) = common::open(img);
+    let (ntfs, mut reader) = crate::common::open(img);
     let root = ntfs.root_directory(&mut reader).expect("root");
     let index = root.directory_index(&mut reader).expect("root index");
     let mut finder = index.finder();
@@ -152,11 +150,11 @@ fn a_resident_value_outgrowing_its_record_is_promoted_and_later_freed_whole() {
 #[test]
 fn a_size_larger_than_the_volume_is_refused_with_nothing_written() {
     let (img, record) = volume("too_large");
-    let before = common::snapshot_image(&img).expect("snapshot");
+    let before = crate::common::snapshot_image(&img).expect("snapshot");
     let error = write::truncate_by_record_number(Path::new(&img), record, u64::MAX)
         .expect_err("no volume holds this");
     assert!(error.to_string().contains("no space"), "{error}");
-    common::assert_image_unchanged(&img, &before, "a refused resize");
+    crate::common::assert_image_unchanged(&img, &before, "a refused resize");
 }
 
 #[test]
@@ -168,9 +166,9 @@ fn a_transformed_resident_value_is_refused_with_nothing_written() {
         Ok(())
     })
     .expect("flag the attribute");
-    let before = common::snapshot_image(&img).expect("snapshot");
+    let before = crate::common::snapshot_image(&img).expect("snapshot");
     let error = write::truncate_by_record_number(Path::new(&img), record, 10)
         .expect_err("compressed data is not resized");
     assert!(error.to_string().contains("compressed"), "{error}");
-    common::assert_image_unchanged(&img, &before, "a refused resize");
+    crate::common::assert_image_unchanged(&img, &before, "a refused resize");
 }

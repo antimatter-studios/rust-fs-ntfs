@@ -6,52 +6,20 @@
 //! usually, which a folder with an `$ATTRIBUTE_LIST` was then saved without.
 
 use fs_ntfs::attr_io::{self, AttrType};
-use fs_ntfs::block_io::BlockIo;
+
 use fs_ntfs::mkfs::format_filesystem;
 use fs_ntfs::{fsck, mft_io, read, write};
 
 const CLUSTER: u32 = 4096;
 const LAST: u32 = 0xFFFF_FFFF;
 
-struct MemDev {
-    buf: Vec<u8>,
-}
+use crate::common::ScratchVolume;
 
-impl MemDev {
-    fn range(&self, offset: u64, len: usize) -> Result<std::ops::Range<usize>, String> {
-        let start = usize::try_from(offset).map_err(|e| e.to_string())?;
-        let end = start.checked_add(len).ok_or("range overflows")?;
-        if end > self.buf.len() {
-            return Err(format!("{start}..{end} is past the end of the device"));
-        }
-        Ok(start..end)
-    }
-}
+type MemDev = ScratchVolume;
 
-impl BlockIo for MemDev {
-    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
-        let range = self.range(offset, buf.len())?;
-        buf.copy_from_slice(&self.buf[range]);
-        Ok(())
-    }
-
-    fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), String> {
-        let range = self.range(offset, buf.len())?;
-        self.buf[range].copy_from_slice(buf);
-        Ok(())
-    }
-
-    fn size(&self) -> u64 {
-        self.buf.len() as u64
-    }
-}
-
-/// A new volume with `record_size`-byte records and an empty folder in its root.
 fn volume(mib: u64, record_size: u32, folder: &str) -> MemDev {
     let size = mib * 1024 * 1024;
-    let mut io = MemDev {
-        buf: vec![0; usize::try_from(size).expect("size")],
-    };
+    let mut io = MemDev::new(folder, size);
     format_filesystem(&mut io, size, CLUSTER, record_size, None, Some(1)).expect("format");
     write::mkdir_io(&mut io, "/", folder).expect("mkdir");
     io

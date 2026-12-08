@@ -4,8 +4,6 @@
 
 #![cfg(feature = "plan-file")]
 
-mod common;
-
 use fs_ntfs::block_io::BlockIo;
 use fs_ntfs::repair_journal::{
     applied_record, apply_in_place, header_record, intent_record, resume_in_place, InPlaceError,

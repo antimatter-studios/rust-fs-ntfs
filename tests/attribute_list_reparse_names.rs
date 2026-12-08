@@ -10,8 +10,6 @@
 //! crate, a parser that is not this one, and the tag, which it does not
 //! decode, straight from the entry's bytes.
 
-mod common;
-
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::mkfs::format_filesystem;
@@ -52,7 +50,7 @@ fn records_outside_the_base(io: &mut PathIo, rec: u64, ty: AttrType) -> Vec<u64>
 /// A volume holding `/f` with [`LINKS`] more names in the root, some of
 /// them in extension records. Returns the image and `/f`'s record.
 fn volume(tag: &str) -> (String, u64) {
-    let img = common::temp_image_path(format!("alrpn_{tag}"));
+    let img = crate::common::temp_image_path(format!("alrpn_{tag}"));
     let f = File::create(&img).expect("create image");
     f.set_len(VOL_SIZE).expect("set_len");
     drop(f);
@@ -102,8 +100,8 @@ fn entry_reparse(img: &str, name: &str) -> (bool, u32) {
 /// What the `ntfs` crate reads in the root's entry for `name`: whether it
 /// has the reparse bit, and its data size.
 fn with_key(img: &str, name: &str) -> (bool, u64) {
-    let (ntfs, mut reader) = common::open(img);
-    let root = common::navigate(&ntfs, &mut reader, "/");
+    let (ntfs, mut reader) = crate::common::open(img);
+    let root = crate::common::navigate(&ntfs, &mut reader, "/");
     let index = root.directory_index(&mut reader).expect("directory index");
     let mut finder = index.finder();
     let entry = NtfsFileNameIndex::find(&mut finder, &ntfs, &mut reader, name)

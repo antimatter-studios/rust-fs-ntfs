@@ -2605,9 +2605,7 @@ mod tests {
     #[test]
     fn a_named_record_at_the_wrong_place_refuses_the_replay_before_anything_is_written() {
         const SIZE: u64 = 8 * 1024 * 1024;
-        let mut dev = MemDev {
-            buf: vec![0u8; SIZE as usize],
-        };
+        let mut dev = ScratchVolume::new("fsck-named-record", SIZE);
         format_filesystem(
             &mut dev as &mut dyn BlockIo,
             SIZE,
