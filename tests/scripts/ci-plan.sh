@@ -80,7 +80,12 @@ done
 # reads as a failure. Seen on a runner as `printf: write error: Broken pipe`
 # above a `FAIL` for an assertion that had matched.
 box_cache="$(sed -n '/^  box-cache:/,/^  kernel-gate:/p' "$CI")"
-grep -q "^    if: github.event_name == 'push' && github.ref == 'refs/heads/main'$" <<<"$box_cache" && ok || bad "box cache must run only on a push to main"
+# Every job carries the draft guard in front of its condition: a push to a
+# draft allocates nothing. Strip it before reading what the job is gated on.
+draft_guard="github.event_name != 'pull_request' || !github.event.pull_request.draft"
+box_cache_if="$(sed -n 's/^    if: //p' <<<"$box_cache" | head -1)"
+box_cache_if="$(sed -e "s/^($draft_guard) && (//" -e 's/)$//' <<<"$box_cache_if")"
+[ "$box_cache_if" = "github.event_name == 'push' && github.ref == 'refs/heads/main'" ] && ok || bad "box cache must run only on a push to main"
 grep -q '^          chore siblings$' <<<"$box_cache" && ok || bad "box cache does not use the pinned siblings"
 grep -q 'ci-setup-linux.sh --box-cache-key' <<<"$box_cache" && ok || bad "box cache key does not come from the pinned harness"
 grep -q 'key: \${{ steps.vm-host.outputs.box-cache-key }}' <<<"$box_cache" && ok || bad "box cache key differs from the kernel job"
