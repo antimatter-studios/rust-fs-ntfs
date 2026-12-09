@@ -79,10 +79,10 @@ call_complaints() {
     done
 
     needs="$(printf '%s\n' "$job" | sed -n 's/^    needs:[[:space:]]*//p')"
-    # ONE NAME NOW: `gate`, release.yml's call to ci.yml, which runs the
+    # ONE NAME NOW: `ci`, release.yml's call to ci.yml, which runs the
     # full suite and the Windows chkdsk validation as ci.yml's own jobs.
-    [[ "$needs" =~ (^|[^a-z-])gate([^a-z-]|$) ]] \
-        || echo "the calling job does not need gate, so an unvalidated binary could ship"
+    [[ "$needs" =~ (^|[^a-z-])ci([^a-z-]|$) ]] \
+        || echo "the calling job does not need ci, so an unvalidated binary could ship"
 }
 
 # Every copy of core's packaging still in tree $1, one per line.
@@ -122,10 +122,10 @@ printf '[toolchain]\nchannel = "1.95.0"\n' > "$sandbox/rust-toolchain.toml"
 good_call() {
     cat <<EOF
 jobs:
-  gate:
+  ci:
     uses: ./.github/workflows/ci.yml
   cli:
-    needs: gate
+    needs: ci
     permissions:
       contents: write
       id-token: write
@@ -153,7 +153,7 @@ expect "$(good_call 0f7714910080f5f2a080ed6032cccf19bc338064 v0.2.18)" "FS_CORE_
 expect "$(good_call 0f7714910080f5f2a080ed6032cccf19bc338064 v0.2.23 stable)" "rust-toolchain.toml" "a floating toolchain"
 expect "$(good_call | grep -v 'attestations: write')" "attestations: write" "a call without the attestation grant"
 expect "$(good_call | grep -v 'attestations: write'; printf '    # %070000d\n' 0)" "attestations: write" "a large call without the attestation grant"
-expect "$(good_call | sed 's/needs: gate/needs: []/')" "does not need gate" "a call not gated on the branch gate"
+expect "$(good_call | sed 's/needs: ci/needs: []/')" "does not need ci" "a call not gated on the branch ci job"
 expect "$(good_call | grep -v 'uses:')" "no job calls" "no call at all"
 
 mkdir -p "$sandbox/tree/scripts" "$sandbox/tree/.github/workflows" "$sandbox/tree/tests/scripts"
