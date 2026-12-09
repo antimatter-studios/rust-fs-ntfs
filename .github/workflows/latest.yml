@@ -64,6 +64,7 @@ jobs:
           git push --force origin refs/tags/latest ||
               { git push origin :refs/tags/latest && git push origin refs/tags/latest; }
           echo "latest now points at $newest ($want), was ${have:-nothing}"
-      - name: Report what the job held
-        if: ${{ !cancelled() }}
-        run: bash scripts/report-peak-memory.sh
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: scripts/job-memory.sh report 4096

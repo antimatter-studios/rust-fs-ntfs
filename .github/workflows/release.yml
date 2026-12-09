@@ -62,9 +62,8 @@ jobs:
     runs-on: ${{ needs.verify-tag-gate.outputs.runner }}
     steps:
       - uses: actions/checkout@v4
-      # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
-      # step, and the report at the end stops it.
       - name: Sample the memory the job holds
+        shell: bash
         run: scripts/job-memory.sh start
       - name: C toolchain for the gated runner
         if: runner.environment == 'self-hosted'
@@ -80,6 +79,10 @@ jobs:
             exit 1
           fi
           echo "tag and Cargo.toml agree on $crate_ver"
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: scripts/job-memory.sh report 4096
 
   # THE BRANCH GATE, UNMODIFIED. What stood here was a copy of it: the
   # Windows-authored fixture build and its artifact, the full Rust suite, and
@@ -87,12 +90,6 @@ jobs:
   # free to drift from ci.yml's. On a tag the tree has already passed ci.yml
   # on main, so the re-test is the one definition, and it runs every one of
   # those jobs including the Windows legs.
-      # WHAT THE JOB HELD, memory and disk, even when a step failed: the
-      # reading worth having is the one from the run that went wrong.
-      - name: Report what the job held
-        if: ${{ !cancelled() }}
-        run: bash scripts/report-peak-memory.sh
-
   ci:
     name: branch CI
     needs: verify-tag
@@ -134,9 +131,8 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
-      # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
-      # step, and the report at the end stops it.
       - name: Sample the memory the job holds
+        shell: bash
         run: scripts/job-memory.sh start
       # jq reads the checksum crates.io serves for this version, below.
       - name: C toolchain for the gated runner
@@ -275,6 +271,10 @@ jobs:
         if: steps.published.outputs.already != 'true'
         with:
           subject-path: target/package/*.crate
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: scripts/job-memory.sh report 4096
 
   # ---------------------------------------------------------------------------
   # The command-line tools as a downloadable tarball, so they can be
@@ -303,11 +303,6 @@ jobs:
   #     --signer-workflow antimatter-studios/rust-fs-core/.github/workflows/release-cli.yml
   # where releases up to 0.7.0 were signed by this repository's release.yml.
   # ---------------------------------------------------------------------------
-      # WHAT THE JOB HELD, memory and disk, even when a step failed: the
-      # reading worth having is the one from the run that went wrong.
-      - name: Report what the job held
-        if: ${{ !cancelled() }}
-        run: bash scripts/report-peak-memory.sh
   cli:
     name: the command-line tools
     needs: ci

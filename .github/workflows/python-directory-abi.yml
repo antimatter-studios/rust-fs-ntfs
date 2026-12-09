@@ -37,9 +37,8 @@ jobs:
       CARGO_BUILD_JOBS: 2
     steps:
       - uses: actions/checkout@v4
-      # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
-      # step, and the report at the end stops it.
       - name: Sample the memory the job holds
+        shell: bash
         run: scripts/job-memory.sh start
       - name: Install the reference reader and C toolchain
         run: |
@@ -67,8 +66,7 @@ jobs:
           FS_NTFS_DIR_PROBE: ${{ github.workspace }}/target/abi_dir_listing
           FS_NTFS_FIXTURE: ${{ github.workspace }}/target/python-abi.img
         run: python3 -m unittest -v tests/python/test_dir_listing.py
-      # WHAT THE JOB HELD, memory and disk, even when a step failed: the
-      # reading worth having is the one from the run that went wrong.
-      - name: Report what the job held
-        if: ${{ !cancelled() }}
-        run: bash scripts/report-peak-memory.sh
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: scripts/job-memory.sh report 4096

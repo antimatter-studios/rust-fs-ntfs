@@ -35,9 +35,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
-      # step, and the report at the end stops it.
       - name: Sample the memory the job holds
+        shell: bash
         run: scripts/job-memory.sh start
       - name: Fixture-free decoding and coverage contracts (76 checks)
         shell: pwsh
@@ -77,8 +76,7 @@ jobs:
             tmp/format-geometry/*.json
             tmp/format-geometry/*.txt
           if-no-files-found: error
-      # WHAT THE JOB HELD, memory and disk, even when a step failed: the
-      # reading worth having is the one from the run that went wrong.
-      - name: Report what the job held
-        if: ${{ !cancelled() }}
-        run: bash scripts/report-peak-memory.sh
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: scripts/job-memory.sh report 4096

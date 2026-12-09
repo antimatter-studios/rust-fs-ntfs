@@ -48,9 +48,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
-      # step, and the report at the end stops it.
       - name: Sample the memory the job holds
+        shell: bash
         run: scripts/job-memory.sh start
       - name: C toolchain for the gated runner
         if: runner.environment == 'self-hosted'
@@ -105,11 +104,10 @@ jobs:
             tmp/logs/slate-writer-capture.log
           if-no-files-found: error
           retention-days: 7
-      # WHAT THE JOB HELD, memory and disk, even when a step failed: the
-      # reading worth having is the one from the run that went wrong.
-      - name: Report what the job held
-        if: ${{ !cancelled() }}
-        run: bash scripts/report-peak-memory.sh
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: scripts/job-memory.sh report 4096
 
   windows-cases-gate:
     needs: writer-cases
@@ -138,9 +136,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
-      # step, and the report at the end stops it.
       - name: Sample the memory the job holds
+        shell: bash
         run: scripts/job-memory.sh start
       - name: Sample initial guest disk write counters
         shell: pwsh
@@ -292,11 +289,10 @@ jobs:
         if: always()
         shell: pwsh
         run: ./test-disks/slate-guest-writes.ps1 -Phase evidence-upload
-      # WHAT THE JOB HELD, memory and disk, even when a step failed: the
-      # reading worth having is the one from the run that went wrong.
-      - name: Report what the job held
-        if: ${{ !cancelled() }}
-        run: bash scripts/report-peak-memory.sh
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: scripts/job-memory.sh report 4096
 
   slate-check-gate:
     needs: [writer-cases, windows-cases]
@@ -323,9 +319,8 @@ jobs:
       CARGO_BUILD_JOBS: 2
     steps:
       - uses: actions/checkout@v4
-      # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
-      # step, and the report at the end stops it.
       - name: Sample the memory the job holds
+        shell: bash
         run: scripts/job-memory.sh start
       - name: Install Linux build tools
         run: bash scripts/apt-ubuntu.sh build-essential
@@ -417,11 +412,10 @@ jobs:
             tmp/slate-oracle/images/slate-write-lab-source.img
           if-no-files-found: error
           retention-days: 14
-      # WHAT THE JOB HELD, memory and disk, even when a step failed: the
-      # reading worth having is the one from the run that went wrong.
-      - name: Report what the job held
-        if: ${{ !cancelled() }}
-        run: bash scripts/report-peak-memory.sh
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: scripts/job-memory.sh report 4096
 
   slate-writes-windows-gate:
     needs: slate-check
@@ -452,9 +446,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
-      # step, and the report at the end stops it.
       - name: Sample the memory the job holds
+        shell: bash
         run: scripts/job-memory.sh start
       # The artifact holds only writes/'s contents: slate-writes.tsv and images/.
       # The action can exit zero before it has written every file
@@ -536,8 +529,7 @@ jobs:
             tmp/slate-write-grades/windows-read-diag/
           if-no-files-found: error
           retention-days: 14
-      # WHAT THE JOB HELD, memory and disk, even when a step failed: the
-      # reading worth having is the one from the run that went wrong.
-      - name: Report what the job held
-        if: ${{ !cancelled() }}
-        run: bash scripts/report-peak-memory.sh
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: scripts/job-memory.sh report 4096
