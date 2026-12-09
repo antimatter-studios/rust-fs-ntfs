@@ -21,6 +21,13 @@ jobs:
     permissions:
       contents: write
     steps:
+      # WHAT THIS JOB HELD, memory and disk: the sampler outlives every
+      # step, and the report at the end stops it.
+      - name: Sample the memory the job holds
+        run: scripts/job-memory.sh start
+      - name: Report what the job held
+        if: ${{ !cancelled() }}
+        run: bash scripts/report-peak-memory.sh
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
