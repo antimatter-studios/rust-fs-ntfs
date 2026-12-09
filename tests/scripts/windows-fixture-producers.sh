@@ -105,8 +105,10 @@ for workflow, producers in EXPECTED.items():
 # A tag runs the branch gate on main, which is ci.yml itself: release.yml
 # keeps no copy of the producer, and its gate must point at that one.
 release = yaml.safe_load(pathlib.Path('.github/workflows/release.yml').read_text())['jobs']
-if release.get('gate', {}).get('uses') != './.github/workflows/ci.yml':
-    problems.append('release.yml: gate does not run ci.yml, so a tag checks no fixture producer')
+# The release's whole-CI job is named ci (it was gate): it runs ci.yml, so a tag
+# checks the fixture producer through that one file.
+if release.get('ci', {}).get('uses') != './.github/workflows/ci.yml':
+    problems.append('release.yml: the ci job does not run ci.yml, so a tag checks no fixture producer')
 print('\n'.join(problems))
 raise SystemExit(bool(problems))
 PY
