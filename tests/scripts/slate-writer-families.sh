@@ -62,7 +62,7 @@ pr_unfiltered() {
          on && /^[^ ]/ { on = 0 }
          on && /^  pull_request:[[:space:]]*$/ { pr = 1; seen = 1; next }
          pr && /^[[:space:]]*(#|$)/ { next }
-         pr && $0 == "    types: [opened, synchronize, reopened, ready_for_review]" { next }
+         pr && $0 == "    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]" { next }
          pr && /^   / { bad = 1 }
          pr { pr = 0 }
          END { exit (seen && !bad) ? 0 : 1 }' "$WORKFLOW"
