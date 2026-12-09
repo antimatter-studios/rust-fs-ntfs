@@ -97,9 +97,9 @@ if not any(all(re.search(p, text[n]) for p, n in zip(pair, pick))
 trigger = re.search(r"^on:\n((?:[ \t].*\n)*)", workflow, re.M)
 pull_request = trigger and re.search(
     r"^  pull_request:[ \t]*\n"
-    # The draft switch's exact types (GitHub's three plus ready_for_review)
-    # filter no ready pull request; any other key or list does.
-    r"(?:    types: \[opened, synchronize, reopened, ready_for_review\]\n)?(?![ \t]{4})",
+    # The draft switch's exact types (GitHub's three, ready_for_review and
+    # converted_to_draft) filter no pull request; any other key or list does.
+    r"(?:    types: \[opened, synchronize, reopened, ready_for_review, converted_to_draft\]\n)?(?![ \t]{4})",
     trigger.group(1), re.M)
 if not pull_request:
     problems.append("the workflow's pull_request trigger is missing or filtered; every pull request must run it")

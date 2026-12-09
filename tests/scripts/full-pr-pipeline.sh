@@ -42,7 +42,20 @@ def require(condition, message):
 # to GitHub's default three, and the guard is false only on a draft, so neither
 # filters which ready pull requests are validated.
 READY_PR = "github.event_name != 'pull_request' || !github.event.pull_request.draft"
-READY_TYPES = {"types": ["opened", "synchronize", "reopened", "ready_for_review"]}
+# CONVERTED_TO_DRAFT IS ONE OF THEM. `pull_request.types` must list every
+# action the pipeline answers, or none at all: a filtered trigger silently
+# misses the event, and turning a ready pull request back into a draft is the
+# one whose run #1564 exists to start (ci.yml's draft guard then skips its
+# jobs).
+READY_TYPES = {
+    "types": [
+        "opened",
+        "synchronize",
+        "reopened",
+        "ready_for_review",
+        "converted_to_draft",
+    ]
+}
 
 
 def without_draft_guard(condition):

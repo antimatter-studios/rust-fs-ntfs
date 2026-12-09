@@ -1,7 +1,7 @@
 name: Hard-link read-only index Windows observation
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   workflow_dispatch:
 # A new head cancels this workflow's obsolete runs of the same pull request.
 # Every other run has a group of its own, so main pushes, merge groups,

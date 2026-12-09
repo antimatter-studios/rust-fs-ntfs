@@ -3163,7 +3163,19 @@ fn pull_request_workflows_skip_runner_allocation_for_drafts() {
         if !types.is_empty() && types.iter().all(|t| t == "closed") {
             continue;
         }
-        for event in ["opened", "synchronize", "reopened", "ready_for_review"] {
+        // converted_to_draft is the fifth: without it, converting a ready
+        // pull request back to a draft started no run, so the pipeline it
+        // already had ran to the end and the draft then showed that run's
+        // result. The run it starts is skipped job by job by the guard
+        // below, and the concurrency block's cancel-in-progress replaces
+        // the pipeline that was going.
+        for event in [
+            "opened",
+            "synchronize",
+            "reopened",
+            "ready_for_review",
+            "converted_to_draft",
+        ] {
             if !types.iter().any(|t| t == event) {
                 failures.push(format!(
                     "{}: missing pull_request.types entry {event}",
