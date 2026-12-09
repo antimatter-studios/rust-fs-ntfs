@@ -1,6 +1,6 @@
 //! Tests for `write::grow_nonresident` (W2.5 grow).
 
-mod common;
+use crate::common;
 
 use fs_ntfs::{bitmap, write};
 use ntfs::{Ntfs, NtfsAttributeType, NtfsReadSeek};
@@ -11,7 +11,7 @@ const LARGE_IMG: &str = "test-disks/ntfs-large-file.img";
 
 fn working_copy(tag: &str) -> String {
     let dst = common::temp_image_path(format!("grow_{tag}"));
-    std::fs::copy(LARGE_IMG, &dst).expect("copy");
+    common::copy_sparse(LARGE_IMG, &dst).expect("copy");
     dst
 }
 

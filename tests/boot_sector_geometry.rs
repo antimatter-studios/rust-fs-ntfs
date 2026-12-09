@@ -17,7 +17,7 @@
 //! `cluster_size` at 65536, so its `sectors_per_cluster` never leaves
 //! the literal range. These are volumes Windows formatted.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::mft_io::read_boot_params;
 use std::path::Path;

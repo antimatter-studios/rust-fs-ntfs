@@ -9,7 +9,7 @@
 //! restores a `$Volume` with the dirty bit this driver had just changed
 //! (#145).
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::mkfs::format_filesystem;

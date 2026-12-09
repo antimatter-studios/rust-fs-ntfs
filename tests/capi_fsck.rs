@@ -9,7 +9,7 @@
 // semantic annotation — the functions deref raw pointers internally.
 #![allow(unused_unsafe)]
 
-mod common;
+use crate::common;
 
 use std::ffi::{CStr, CString};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -32,7 +32,7 @@ const BASIC_IMG: &str = "test-disks/ntfs-basic.img";
 
 fn dirty_copy(tag: &str, dirty_flag: bool, corrupt_log: bool) -> String {
     let dst = common::temp_image_path(format!("capi_fsck_{tag}"));
-    std::fs::copy(BASIC_IMG, &dst).expect("copy fixture");
+    common::copy_sparse(BASIC_IMG, &dst).expect("copy fixture");
 
     if dirty_flag {
         let off = upstream_volume_flags_offset(&dst);

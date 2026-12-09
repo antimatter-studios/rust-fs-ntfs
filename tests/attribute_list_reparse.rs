@@ -11,7 +11,7 @@
 //! documents; `check_io` reports the volume clean, and the list is checked
 //! to name the attribute where it is, and no longer once it is removed.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};

@@ -55,11 +55,14 @@ grep -q 'bash scripts/slate-oracle.sh families tests/slate-writer-families.tsv t
     ok || fail "the slate-check job does not run slate-oracle.sh families on compare's verdicts"
 # #1302: every pull request runs the whole workflow, so a change to the table
 # or this guard runs it only while the pull_request trigger carries no filter.
+# The draft switch's exact types (GitHub's three plus ready_for_review) filter
+# no ready pull request, so that one line is allowed.
 pr_unfiltered() {
     awk '/^on:/ { on = 1; next }
          on && /^[^ ]/ { on = 0 }
          on && /^  pull_request:[[:space:]]*$/ { pr = 1; seen = 1; next }
          pr && /^[[:space:]]*(#|$)/ { next }
+         pr && $0 == "    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]" { next }
          pr && /^   / { bad = 1 }
          pr { pr = 0 }
          END { exit (seen && !bad) ? 0 : 1 }' "$WORKFLOW"

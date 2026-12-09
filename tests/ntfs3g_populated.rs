@@ -29,7 +29,7 @@
 //!
 //! A missing image or manifest fails, naming the builder: nothing skips.
 
-mod common;
+use crate::common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -269,7 +269,7 @@ fn refused_for_the_list(cluster: u32, what: &str, result: Result<(), fs_ntfs::fa
 fn written_on(cluster: u32) {
     let m = manifest(cluster);
     let img = PathBuf::from(common::temp_image_path(format!("ntfs3g_written_{cluster}")));
-    std::fs::copy(fixture(&format!("ntfs-populated-{cluster}.img")), &img).unwrap();
+    common::copy_sparse(fixture(&format!("ntfs-populated-{cluster}.img")), &img).unwrap();
 
     let fs = Filesystem::mount_rw(&img).unwrap_or_else(|e| panic!("mount_rw {cluster}: {e}"));
     // ntfs-3g spread streams.txt's forty streams over extension records
@@ -426,7 +426,7 @@ fn unlinked_on(cluster: u32) {
     let img = PathBuf::from(common::temp_image_path(format!(
         "ntfs3g_unlinked_{cluster}"
     )));
-    std::fs::copy(fixture(&format!("ntfs-populated-{cluster}.img")), &img).unwrap();
+    common::copy_sparse(fixture(&format!("ntfs-populated-{cluster}.img")), &img).unwrap();
 
     let mut io = PathIo::open_ro(&img).unwrap();
     let base = fs_ntfs::read::resolve_path(&mut io, "/streams.txt").unwrap();

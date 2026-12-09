@@ -1,7 +1,7 @@
 //! Basic end-to-end: mount ntfs-basic.img, list root, stat + read files.
 //! Matches fixture content produced by the VM builder's `build_basic` task.
 
-mod common;
+use crate::common;
 
 use ntfs::structured_values::NtfsStandardInformation;
 use ntfs::NtfsAttributeType;

@@ -280,6 +280,268 @@ fn lookup_in_directory<T: BlockIo + ?Sized>(
     }
 }
 
+/// Compare `name`, an ASCII name, with an entry's, in any letter case. No
+/// `$UpCase` is read: NTFS folds no character outside ASCII into it.
+fn cmp_ascii_name(name: &str, entry: &[u16]) -> std::cmp::Ordering {
+    let fold = |unit: u16| match u8::try_from(unit) {
+        Ok(byte) if byte.is_ascii() => u16::from(byte.to_ascii_uppercase()),
+        _ => unit,
+    };
+    let name: Vec<u16> = name.encode_utf16().map(fold).collect();
+    name.iter().copied().cmp(entry.iter().copied().map(fold))
+}
+
+/// Look for `name`, an ASCII name in any letter case, in the root folder, by
+/// the way through its index that leads to it: the way Windows takes, a few
+/// blocks whatever the folder's size.
+///
+/// `Ok(None)` only when every block on the way was read in full and has the
+/// entries before the name before it, and the rest after, so that there is
+/// nowhere else for it to be. Blocks not on the way prove nothing and are not
+/// read. `$UpCase` is not needed (#137).
+///
+/// Where a block on the way cannot be read, `Ok(None)` if `$MFT`, read whole,
+/// has no such file.
+pub(crate) fn find_in_root<T: BlockIo + ?Sized>(
+    io: &mut T,
+    name: &str,
+) -> Result<Option<u64>, Error> {
+    let found = match find_in_root_index(io, name) {
+        Ok(found) => found,
+        Err(e) => match mft_proves_not_in_root(io, name) {
+            Ok(true) => None,
+            Ok(false) => {
+                return Err(
+                    e.context("the root folder is damaged on the way to it, and $MFT has the file")
+                )
+            }
+            Err(mft) => {
+                return Err(e.context(format!(
+                    "the root folder is damaged on the way to it, and $MFT does not show \
+                     there is none ({mft})"
+                )))
+            }
+        },
+    };
+    let Some(reference) = found else {
+        return Ok(None);
+    };
+    let record_number = reference & 0x0000_FFFF_FFFF_FFFF;
+    let (_, record) = read_mft_record_io(io, record_number)?;
+    refuse_if_stale(&record, record_number, (reference >> 48) as u16, name)?;
+    Ok(Some(record_number))
+}
+
+fn find_in_root_index<T: BlockIo + ?Sized>(io: &mut T, name: &str) -> Result<Option<u64>, Error> {
+    let (_, dir_bytes) = read_directory_record_io(io, ROOT_RECORD_NUMBER)?;
+    if record_flags(&dir_bytes) & MFT_FLAG_DIRECTORY == 0 {
+        return Err(Error::io("record 5 is not a folder's"));
+    }
+    let mut node = index_io::walk_index_root_node(&dir_bytes)?;
+    let mut index = None;
+    let mut visited = HashSet::new();
+    loop {
+        // The first entry past the name, whose child holds what is before it.
+        let mut past: Option<Option<u64>> = None;
+        for entry in &node {
+            let order = match &entry.name {
+                None => std::cmp::Ordering::Less,
+                Some((entry_name, reference)) => match cmp_ascii_name(name, entry_name) {
+                    std::cmp::Ordering::Equal => return Ok(Some(*reference)),
+                    order => order,
+                },
+            };
+            match (order, past) {
+                (std::cmp::Ordering::Less, None) => past = Some(entry.child),
+                (std::cmp::Ordering::Greater, Some(_)) => {
+                    return Err(Error::io("the entries of an index node are out of order"))
+                }
+                _ => {}
+            }
+        }
+        let Some(vcn) = past.flatten() else {
+            return Ok(None);
+        };
+        if !visited.insert(vcn) {
+            return Err(Error::io(format!("a cycle at index VCN {vcn}")));
+        }
+        if index.is_none() {
+            index = Some(idx_block::load_for_directory_io(io, ROOT_RECORD_NUMBER)?);
+        }
+        let ia = index.as_ref().expect("loaded above");
+        if !ia.block_in_use(vcn) {
+            return Err(Error::io(format!(
+                "its index names VCN {vcn}, which is not in use"
+            )));
+        }
+        node = index_io::walk_indx_node(&idx_block::read_indx_block_io(io, ia, vcn)?)?;
+    }
+}
+
+/// Whether `$MFT`, read whole, shows that no file is `name`, an ASCII name in
+/// any letter case, in the root folder. An error when it does not read whole:
+/// a record that is damaged, or does not parse to its end, may be the file's.
+pub(crate) fn mft_proves_not_in_root<T: BlockIo + ?Sized>(
+    io: &mut T,
+    name: &str,
+) -> Result<bool, Error> {
+    let records = crate::mft_bitmap::locate_io(io)?.mft_records();
+    let params = crate::mft_io::read_boot_params_io(io)?;
+    let bitmap_len = usize::try_from(records.div_ceil(8))
+        .map_err(|_| Error::io("$MFT's bitmap does not fit in memory"))?;
+    // A bitmap shorter than $MFT has nothing in use past its end.
+    let bitmap = read_attribute_range(io, 0, AttrType::Bitmap, None, 0, bitmap_len)?;
+    let mut record = vec![0u8; params.file_record_size as usize];
+    for number in 0..records {
+        let at = crate::mft_io::mft_record_offset_io(io, &params, number)?;
+        io.read_exact_at(at, &mut record)
+            .map_err(|e| Error::io(format!("read MFT record {number}: {e}")))?;
+        let allocated = bitmap
+            .get((number / 8) as usize)
+            .is_some_and(|byte| byte & (1 << (number % 8)) != 0);
+        if !allocated && record.iter().all(|&b| b == 0) {
+            continue;
+        }
+        let damaged = |what: &str| Error::io(format!("MFT record {number} {what}"));
+        crate::mft_io::apply_fixup_on_read(&mut record, params.bytes_per_sector)
+            .map_err(|e| e.context(format!("MFT record {number} is damaged")))?;
+        if record_flags(&record) & 1 == 0 && !allocated {
+            continue;
+        }
+        let names = strict_names(&record).ok_or_else(|| damaged("does not parse"))?;
+        if names.iter().any(|(parent, units)| {
+            *parent == ROOT_RECORD_NUMBER && cmp_ascii_name(name, units).is_eq()
+        }) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The parent record and name of every `$FILE_NAME` in an MFT record, or
+/// `None` when its attributes do not parse to the end mark.
+fn strict_names(record: &[u8]) -> Option<Vec<(u64, Vec<u16>)>> {
+    let u16_at = |at: usize| Some(u16::from_le_bytes(record.get(at..at + 2)?.try_into().ok()?));
+    let u32_at = |at: usize| Some(u32::from_le_bytes(record.get(at..at + 4)?.try_into().ok()?));
+    if record.get(..4)? != b"FILE" {
+        return None;
+    }
+    let mut names = Vec::new();
+    let mut at = u16_at(0x14)? as usize;
+    loop {
+        let kind = u32_at(at)?;
+        if kind == u32::MAX {
+            return Some(names);
+        }
+        let length = u32_at(at + 4)? as usize;
+        if length < 0x18 || !length.is_multiple_of(8) || at + length > record.len() {
+            return None;
+        }
+        if kind == AttrType::FileName as u32 {
+            if record[at + 8] != 0 {
+                return None;
+            }
+            let (value, size) = (u16_at(at + 0x14)? as usize, u32_at(at + 0x10)? as usize);
+            let value = record[at..at + length].get(value..value.checked_add(size)?)?;
+            let units = value.get(0x42..0x42 + 2 * *value.get(0x40)? as usize)?;
+            let mut parent = [0u8; 8];
+            parent[..6].copy_from_slice(value.get(..6)?);
+            names.push((
+                u64::from_le_bytes(parent),
+                units
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect(),
+            ));
+        }
+        at += length;
+    }
+}
+
+/// The records whose own `$FILE_NAME` says they are `name`, an ASCII name in
+/// any letter case, in the root folder: for a root folder that cannot be
+/// searched. A record that does not read as one is passed over.
+pub(crate) fn records_named_in_root<T: BlockIo + ?Sized>(
+    io: &mut T,
+    name: &str,
+) -> Result<Vec<u64>, Error> {
+    let records = crate::mft_bitmap::locate_io(io)?.record_limit();
+    let mut found = Vec::new();
+    for number in 0..records {
+        let Ok((_, record)) = read_mft_record_io(io, number) else {
+            continue;
+        };
+        if record_flags(&record) & 1 == 0 {
+            continue;
+        }
+        let named = attr_io::iter_attributes(&record)
+            .filter(|a| a.type_code == AttrType::FileName as u32 && a.is_resident)
+            .any(|a| {
+                let Some(start) = attr_io::resident_value_start(&a) else {
+                    return false;
+                };
+                let Some(value) = record.get(start..a.attr_offset + a.attr_length) else {
+                    return false;
+                };
+                let (Some(parent), Some(&units)) = (value.get(..6), value.get(0x40)) else {
+                    return false;
+                };
+                let Some(units) = value.get(0x42..0x42 + 2 * units as usize) else {
+                    return false;
+                };
+                let units: Vec<u16> = units
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                parent == [ROOT_RECORD_NUMBER as u8, 0, 0, 0, 0, 0]
+                    && cmp_ascii_name(name, &units).is_eq()
+            });
+        if named {
+            // An extension record holds a name for its base record.
+            let base = attr_io::read_u64_le(&record, 0x20).unwrap_or(0) & 0x0000_FFFF_FFFF_FFFF;
+            found.push(if base == 0 { number } else { base });
+        }
+    }
+    Ok(found)
+}
+
+/// The first `len` bytes of a file's unnamed `$DATA`, as they are on disk:
+/// fewer when it is shorter. Refused when they are compressed, encrypted or
+/// in a hole, where the bytes read would not be the file's.
+pub(crate) fn plain_start_of_data<T: BlockIo + ?Sized>(
+    io: &mut T,
+    record_number: u64,
+    len: usize,
+) -> Result<Vec<u8>, Error> {
+    let (params, _, record, loc) = locate_attribute(io, record_number, AttrType::Data, None)?
+        .ok_or_else(|| Error::io(format!("record {record_number} has no unnamed $DATA")))?;
+    let flags = attr_io::attribute_flags(&record, &loc)
+        .ok_or_else(|| Error::io("a $DATA attribute too short to hold its flags"))?;
+    let transform = attr_io::describe_transform_flags(flags);
+    if !transform.is_empty() {
+        return Err(Error::io(format!("its data is {transform}")));
+    }
+    if !loc.is_resident {
+        let runs = loc
+            .non_resident_mapping_pairs_offset
+            .and_then(|mpo| {
+                record.get(loc.attr_offset + mpo as usize..loc.attr_offset + loc.attr_length)
+            })
+            .ok_or_else(|| Error::io("its run list is out of bounds"))
+            .and_then(data_runs::decode_runs)?;
+        let clusters = (len as u64).div_ceil(params.cluster_size);
+        for vcn in 0..clusters {
+            let past_end = runs
+                .last()
+                .is_none_or(|run| vcn >= run.starting_vcn + run.length);
+            if !past_end && data_runs::vcn_to_lcn(&runs, vcn).is_none() {
+                return Err(Error::io("its data begins in a hole"));
+            }
+        }
+    }
+    read_attribute_range(io, record_number, AttrType::Data, None, 0, len)
+}
+
 /// Read an attribute's full value bytes natively (no upstream `ntfs` crate).
 ///
 /// Handles resident values, non-resident values (walking the data runs via
@@ -1957,6 +2219,106 @@ pub fn read_dir_entries<T: BlockIo + ?Sized>(
     io: &mut T,
     dir_record: u64,
 ) -> Result<Vec<DirEntry>, Error> {
+    read_dir_entries_with(io, dir_record, false)
+}
+
+/// As [`read_dir_entries`], reading every allocated index block instead of the
+/// ones the tree reaches. A block a power cut left allocated after its names
+/// moved elsewhere is listed too. That is for salvage, where unreachable names
+/// are the point; a driver listing a directory uses [`read_dir_entries`].
+pub fn read_dir_entries_every_block<T: BlockIo + ?Sized>(
+    io: &mut T,
+    dir_record: u64,
+) -> Result<Vec<DirEntry>, Error> {
+    read_dir_entries_with(io, dir_record, true)
+}
+
+/// A directory's names as salvage reads them: those the tree reaches, and those
+/// only a block a power cut left allocated and unreachable still holds (a name
+/// removed since, or one the live copy also has). A name found only in such a
+/// block is kept unless its target record is in use with another sequence number
+/// (the slot has been reused, so the name is another file's past), and a name
+/// the live part already has is not listed twice. Nothing is hidden because the
+/// tree no longer reaches it, which is why this and not [`read_dir_entries`] is
+/// what the salvage readers (the file API, the layers) list.
+pub fn read_dir_entries_for_salvage<T: BlockIo + ?Sized>(
+    io: &mut T,
+    dir_record: u64,
+) -> Result<Vec<DirEntry>, Error> {
+    let live = read_dir_entries_with(io, dir_record, false).ok();
+    let every = read_dir_entries_with_sequences(io, dir_record)?;
+    let mut out: Vec<DirEntry> = live.clone().unwrap_or_default();
+    let mut seen: std::collections::HashSet<(String, u64)> = out
+        .iter()
+        .map(|e| (e.name.clone(), e.record_number))
+        .collect();
+    for (entry, sequence) in every {
+        let key = (entry.name.clone(), entry.record_number);
+        if live.is_some() && seen.contains(&key) {
+            continue;
+        }
+        if sequence != 0 {
+            if let Ok((_, record)) = read_mft_record_io(io, entry.record_number) {
+                let in_use = record_flags(&record) & crate::mft_io::MFT_FLAG_IN_USE != 0;
+                if in_use && crate::mft_io::record_sequence(&record) != sequence {
+                    continue;
+                }
+            }
+        }
+        seen.insert(key);
+        out.push(entry);
+    }
+    Ok(out)
+}
+
+/// Every entry of every allocated block (and the root's), each with the sequence
+/// number its file reference carries.
+fn read_dir_entries_with_sequences<T: BlockIo + ?Sized>(
+    io: &mut T,
+    dir_record: u64,
+) -> Result<Vec<(DirEntry, u16)>, Error> {
+    let (_, dir_bytes) = read_directory_record_io(io, dir_record)?;
+    if record_flags(&dir_bytes) & MFT_FLAG_DIRECTORY == 0 {
+        return Err(Error::not_directory(format!(
+            "read_dir_entries: record {dir_record} is not a directory"
+        )));
+    }
+    let mut raw = Vec::new();
+    index_io::collect_index_root_entries(&dir_bytes, &mut raw)?;
+    let ir_flags = index_io::index_root_flags(&dir_bytes).ok_or_else(|| {
+        Error::io(format!(
+            "directory record {dir_record} has no readable $INDEX_ROOT"
+        ))
+    })?;
+    if ir_flags & IH_FLAG_HAS_SUBNODES != 0 {
+        let ia = idx_block::load_for_directory_io(io, dir_record)?;
+        for vcn in ia.allocated_block_vcns() {
+            let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
+            index_io::collect_indx_block_entries(&block, &mut raw)?;
+        }
+    }
+    const FN_IS_DIRECTORY: u32 = 0x1000_0000;
+    Ok(raw
+        .into_iter()
+        .filter(|e| e.namespace != 2)
+        .map(|e| {
+            (
+                DirEntry {
+                    name: e.name,
+                    record_number: e.file_record_number,
+                    is_dir: e.file_attributes & FN_IS_DIRECTORY != 0,
+                },
+                e.sequence,
+            )
+        })
+        .collect())
+}
+
+fn read_dir_entries_with<T: BlockIo + ?Sized>(
+    io: &mut T,
+    dir_record: u64,
+    every_block: bool,
+) -> Result<Vec<DirEntry>, Error> {
     let (_, dir_bytes) = read_directory_record_io(io, dir_record)?;
     if record_flags(&dir_bytes) & MFT_FLAG_DIRECTORY == 0 {
         return Err(Error::not_directory(format!(
@@ -1991,7 +2353,12 @@ pub fn read_dir_entries<T: BlockIo + ?Sized>(
     })?;
     if ir_flags & IH_FLAG_HAS_SUBNODES != 0 {
         let ia = idx_block::load_for_directory_io(io, dir_record)?;
-        for vcn in ia.allocated_block_vcns() {
+        let vcns = if every_block {
+            ia.allocated_block_vcns()
+        } else {
+            ia.tree_block_vcns(io)?
+        };
+        for vcn in vcns {
             let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
             index_io::collect_indx_block_entries(&block, &mut raw)?;
         }
@@ -2093,31 +2460,12 @@ mod tests {
     use ntfs::structured_values::{NtfsFileNamespace, NtfsStandardInformation};
     use ntfs::{Ntfs, NtfsReadSeek};
 
-    /// In-memory volume so the cross-check has no fixture dependency.
-    struct MemDev {
-        buf: Vec<u8>,
-    }
-    impl BlockIo for MemDev {
-        fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
-            let off = offset as usize;
-            buf.copy_from_slice(&self.buf[off..off + buf.len()]);
-            Ok(())
-        }
-        fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), String> {
-            let off = offset as usize;
-            self.buf[off..off + buf.len()].copy_from_slice(buf);
-            Ok(())
-        }
-        fn size(&self) -> u64 {
-            self.buf.len() as u64
-        }
-    }
+    // A volume on disk, so the cross-check has no fixture dependency.
+    use crate::test_image::ScratchVolume;
 
-    fn fresh_vol() -> MemDev {
+    fn fresh_vol() -> ScratchVolume {
         const SIZE: u64 = 32 * 1024 * 1024;
-        let mut dev = MemDev {
-            buf: vec![0u8; SIZE as usize],
-        };
+        let mut dev = ScratchVolume::new("read", SIZE);
         format_filesystem(
             &mut dev as &mut dyn BlockIo,
             SIZE,
@@ -2131,7 +2479,7 @@ mod tests {
     }
 
     /// The oracle: resolve the same path through the upstream `ntfs` crate.
-    fn upstream_resolve(dev: &mut MemDev, path: &str) -> u64 {
+    fn upstream_resolve(dev: &mut ScratchVolume, path: &str) -> u64 {
         let mut reader = IoReadSeek::new(dev);
         let mut ntfs = Ntfs::new(&mut reader).expect("Ntfs::new");
         ntfs.read_upcase_table(&mut reader).expect("upcase");
@@ -2231,7 +2579,7 @@ mod tests {
     }
 
     /// Oracle: read the unnamed `$DATA` of `path` through the upstream crate.
-    fn upstream_read_data(dev: &mut MemDev, path: &str) -> Vec<u8> {
+    fn upstream_read_data(dev: &mut ScratchVolume, path: &str) -> Vec<u8> {
         let mut reader = IoReadSeek::new(dev);
         let mut ntfs = Ntfs::new(&mut reader).expect("Ntfs::new");
         ntfs.read_upcase_table(&mut reader).expect("upcase");
@@ -2265,7 +2613,7 @@ mod tests {
 
     /// Native read of the unnamed `$DATA` of `path` via resolve_path +
     /// read_attribute_value (the code under test).
-    fn native_read_data(dev: &mut MemDev, path: &str) -> Vec<u8> {
+    fn native_read_data(dev: &mut ScratchVolume, path: &str) -> Vec<u8> {
         let rec = resolve_path(dev, path).expect("resolve");
         read_attribute_value(dev, rec, AttrType::Data, None).expect("read value")
     }
@@ -2361,7 +2709,7 @@ mod tests {
     }
 
     /// Oracle: read a record's SI timestamps/attributes + size via upstream.
-    fn upstream_stat(dev: &mut MemDev, path: &str) -> (u32, [u64; 4], u64, bool) {
+    fn upstream_stat(dev: &mut ScratchVolume, path: &str) -> (u32, [u64; 4], u64, bool) {
         let mut reader = IoReadSeek::new(dev);
         let mut ntfs = Ntfs::new(&mut reader).expect("Ntfs::new");
         ntfs.read_upcase_table(&mut reader).expect("upcase");
@@ -2423,7 +2771,7 @@ mod tests {
 
     /// Oracle: list a directory's entries through the upstream crate, as a
     /// sorted set of (name, record, is_dir).
-    fn upstream_list(dev: &mut MemDev, dir_path: &str) -> Vec<(String, u64, bool)> {
+    fn upstream_list(dev: &mut ScratchVolume, dir_path: &str) -> Vec<(String, u64, bool)> {
         let mut reader = IoReadSeek::new(dev);
         let mut ntfs = Ntfs::new(&mut reader).expect("Ntfs::new");
         ntfs.read_upcase_table(&mut reader).expect("upcase");
@@ -2457,7 +2805,7 @@ mod tests {
         out
     }
 
-    fn native_list(dev: &mut MemDev, dir_path: &str) -> Vec<(String, u64, bool)> {
+    fn native_list(dev: &mut ScratchVolume, dir_path: &str) -> Vec<(String, u64, bool)> {
         let rec = resolve_path(dev, dir_path).expect("resolve dir");
         let mut v: Vec<(String, u64, bool)> = read_dir_entries(dev, rec)
             .expect("read_dir_entries")
@@ -2635,9 +2983,7 @@ mod tests {
         let record = record_with_attribute(&attr);
         let loc = attr_io::find_attribute(&record, AttrType::AttributeList, None)
             .expect("the attribute is in the record");
-        let mut dev = MemDev {
-            buf: vec![0u8; 64 * 4096],
-        };
+        let mut dev = ScratchVolume::new("read-value", 64 * 4096);
 
         let err = read_value_from_record(&mut dev, &params, &record, &loc, Holes::AreAnError)
             .expect_err("a hole in a parsed value must be refused");
@@ -2683,9 +3029,7 @@ mod tests {
         let record = record_with_attribute(&attr);
         let loc = attr_io::find_attribute(&record, AttrType::AttributeList, None)
             .expect("the attribute is in the record");
-        let mut dev = MemDev {
-            buf: vec![0u8; 64 * 4096],
-        };
+        let mut dev = ScratchVolume::new("read-value", 64 * 4096);
 
         let err = read_value_from_record(&mut dev, &params, &record, &loc, Holes::AreAnError)
             .expect_err("a short initialized_size must be refused");
@@ -2769,9 +3113,7 @@ mod tests {
     fn volume_info_label_empty_when_no_volume_name() {
         // A volume with the $VOLUME_NAME omitted reads back an empty label
         // rather than erroring.
-        let mut dev = MemDev {
-            buf: vec![0u8; 32 * 1024 * 1024],
-        };
+        let mut dev = ScratchVolume::new("read", 32 * 1024 * 1024);
         format_filesystem(
             &mut dev as &mut dyn BlockIo,
             32 * 1024 * 1024,
@@ -2792,7 +3134,7 @@ mod tests {
         // is rejected up front — read_volume_info replaced Ntfs::new on the
         // mount path, which used to reject these at +0x03.
         let mut dev = fresh_vol();
-        dev.buf[3..11].copy_from_slice(b"MSDOS5.0");
+        dev.write(3, b"MSDOS5.0");
         let err = read_volume_info(&mut dev).expect_err("should reject non-NTFS OEM");
         assert!(err.contains("not an NTFS volume"), "err={err}");
     }

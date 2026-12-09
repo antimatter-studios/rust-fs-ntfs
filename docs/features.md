@@ -13,6 +13,10 @@ is **Unreleased (#N)** in its `features.d/` fragment until the next one.
 **Tracking** names the open issue, or the write-plan item, for anything not
 finished.
 
+The [parity ledger](parity.md) maps every row of the original parity
+inventory to the rows here that are its evidence, its owner and its crash and
+recovery proof, and holds each claim to that evidence.
+
 States:
 
 - **Supported**: works, and is checked against Windows (`chkdsk`, `ntfs.sys`

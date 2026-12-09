@@ -13,7 +13,7 @@
 //! has changed between Windows releases, so the verdicts are measured
 //! rather than written down here.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::error::Kind;

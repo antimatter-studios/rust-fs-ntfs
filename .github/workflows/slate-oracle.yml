@@ -12,16 +12,26 @@ name: Slate checker oracle (advisory)
 # measured run of reliability; until then it reports, it does not gate.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   # Daily, so #694's reliability window fills in days rather than weeks;
   # scheduled runs are always on main (#883).
   schedule:
     - cron: '17 4 * * *'
   workflow_dispatch:
+# A new head cancels this workflow's obsolete runs of the same pull request.
+# Every other run has a group of its own, so main pushes, merge groups,
+# scheduled and manual runs, and `red:` evidence are never cancelled or
+# replaced (#1360). tests/scripts/ci-concurrency.sh holds this block.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'red:') && !startsWith(github.head_ref, 'red/') && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'red:') && !startsWith(github.head_ref, 'red/') }}
+
 permissions:
   contents: read
 jobs:
 
   writer-cases-gate:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -31,6 +41,7 @@ jobs:
         run: runner-gate pick linux-x64
 
   writer-cases:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: Capture matrix data writes before Windows mounts
     needs: writer-cases-gate
     runs-on: ${{ needs.writer-cases-gate.outputs.runner }}
@@ -39,7 +50,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: C toolchain for the gated runner
         if: runner.environment == 'self-hosted'
-        run: sudo apt-get update && sudo apt-get install -y build-essential
+        run: bash scripts/apt-ubuntu.sh build-essential
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.95.0
@@ -77,8 +88,7 @@ jobs:
             >tmp/logs/slate-writer-capture.log 2>&1
       - name: Prepare a separate uninitialized-log source for Slate's write lab
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ntfs-3g
+          bash scripts/apt-ubuntu.sh ntfs-3g
           bash scripts/slate-lab-source.sh \
             tmp/slate-writer/images/cli-write-at-win-verify-chkdsk.img \
             tmp/slate-writer/lab-source/slate-write-lab-source.img
@@ -95,7 +105,7 @@ jobs:
   windows-cases-gate:
     needs: writer-cases
     runs-on: antimatter-vps-gate
-    timeout-minutes: 1
+    timeout-minutes: 5
     outputs:
       runner: ${{ steps.pick.outputs.runner }}
     steps:
@@ -119,16 +129,64 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - name: Sample initial guest disk write counters
+        shell: pwsh
+        run: ./test-disks/slate-guest-writes.ps1 -Start -Phase checkout
       # The contracts below grade scratch volumes of their own, not the cases, so one
       # shard runs them.
       - name: Windows namespace and stream manifest contracts (floor 14)
         if: matrix.shard == 0
         shell: pwsh
         run: ./tests/scripts/slate-windows-manifest.ps1
-      - uses: actions/download-artifact@v4
+      - name: Verify disposable VHD setup, cleanup and verdicts
+        if: matrix.shard == 0
+        shell: pwsh
+        run: |
+          ./tests/scripts/slate-disposable-vhd.ps1
+          ./tests/scripts/slate-grade-attempt.ps1
+          ./tests/scripts/slate-sparse-restore.ps1
+          ./test-disks/slate-guest-writes.ps1 -Phase script-contracts
+      # The action can exit zero before it has written every file
+      # (actions/download-artifact#454, run 47374281974), so the ZIP download
+      # is retried once when it fails or never reports completion, and the
+      # restored files are checked against the SHA-256s their producer
+      # recorded before anything reads them.
+      - name: Download writer-cases
+        id: writer-archive
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: slate-writer-cases-${{ github.sha }}
-          path: tmp/writer-input
+          path: tmp/writer-archive
+          skip-decompress: true
+      - name: Retry the writer-cases download once
+        id: retry-writer-archive
+        if: steps.writer-archive.outcome != 'success' || steps.writer-archive.outputs.download-path == ''
+        timeout-minutes: 3
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: slate-writer-cases-${{ github.sha }}
+          path: tmp/writer-archive
+          skip-decompress: true
+      - name: Restore writer images sparsely and verify them
+        shell: pwsh
+        env:
+          WRITER_ARCHIVE_DIR: >-
+            ${{ steps.retry-writer-archive.outcome == 'skipped' &&
+                steps.writer-archive.outputs.download-path ||
+                steps.retry-writer-archive.outputs.download-path }}
+        run: |
+          ./test-disks/slate-guest-writes.ps1 -Phase writer-download
+          try {
+            if (-not $env:WRITER_ARCHIVE_DIR) { throw 'The writer-cases download exited before reporting completion (no download-path)' }
+            $archives = @(Get-ChildItem -LiteralPath $env:WRITER_ARCHIVE_DIR -File)
+            if ($archives.Count -ne 1) { throw 'Expected one downloaded writer ZIP' }
+            ./test-disks/restore-slate-writer.ps1 -Archive $archives[0].FullName -OutDir tmp/writer-input
+          } finally {
+            ./test-disks/slate-guest-writes.ps1 -Phase writer-restore
+          }
+          ./test-disks/verify-slate-download.ps1 -Kind writer-cases -Dir tmp/writer-input -DownloadPath "$env:WRITER_ARCHIVE_DIR"
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.95.0
@@ -139,6 +197,15 @@ jobs:
           if (-not $vhd) { throw 'IMG_VHD_REF is missing from chores.yml' }
           git clone --depth 1 --branch $vhd https://github.com/antimatter-studios/rust-img-vhd.git $env:RUNNER_TEMP/rust-img-vhd
           cargo install --locked --path $env:RUNNER_TEMP/rust-img-vhd --features cli --bin rust-img-vhd
+          if ($LASTEXITCODE -ne 0) { throw "rust-img-vhd install exited $LASTEXITCODE" }
+          ./test-disks/slate-guest-writes.ps1 -Phase vhd-tool-install
+      - name: Verify sparse restore and dynamic VHD attachment in Windows PowerShell
+        if: matrix.shard == 0
+        shell: powershell
+        run: |
+          ./tests/scripts/slate-sparse-restore.ps1
+          ./tests/scripts/slate-dynamic-vhd.ps1
+          ./test-disks/slate-guest-writes.ps1 -Phase windows-powershell-contracts
       # The contracts' scratch volume goes through rust-img-vhd, so after it.
       - name: Windows cluster allocation contracts (floor 15)
         if: matrix.shard == 0
@@ -147,16 +214,27 @@ jobs:
       - name: Windows security descriptor contracts (floor 17)
         if: matrix.shard == 0
         shell: pwsh
-        run: ./tests/scripts/slate-windows-acl.ps1
+        run: |
+          ./tests/scripts/slate-windows-acl.ps1
+          ./test-disks/slate-guest-writes.ps1 -Phase windows-fixture-contracts
       - name: Build the test-opt CLI
         shell: bash
         env:
           CARGO_BUILD_JOBS: 2
         run: cargo build --locked --profile test-opt --features cli --bin rust-fs-ntfs
+      - name: Sample guest writes after the NTFS CLI build
+        shell: pwsh
+        run: ./test-disks/slate-guest-writes.ps1 -Phase ntfs-cli-build
+      - name: Prove the Slate fixture watchdog interrupts a blocked phase
+        shell: pwsh
+        run: python tests/python/test_fixture_process.py FixtureProcess.test_blocked_dotnet_phase_and_its_descendant_end_at_the_phase_deadline
       - name: Format the cases and grade each with Windows chkdsk
         shell: pwsh
         run: >-
-          ./test-disks/build-slate-oracle-cases.ps1
+          python scripts/run-fixture-process.py --watch-phases --timeout-seconds 900
+          --log-dir tmp/slate-fixture-process
+          --lifecycle tmp/slate-fixture-process/lifecycle.log
+          -- pwsh -NoProfile -File test-disks/build-slate-oracle-cases.ps1
           -Cli target/test-opt/rust-fs-ntfs.exe
           -OutDir tmp/slate-oracle
           -WriterCases tmp/writer-input/slate-writer/captures.tsv
@@ -164,6 +242,21 @@ jobs:
           -LabSource tmp/writer-input/slate-writer/lab-source/slate-write-lab-source.img
           -Shard ${{ matrix.shard }}
           -Shards 3
+          -MoveWriterInputs -TrackGuestWrites
+      - name: Sample guest writes after grading
+        if: always()
+        shell: pwsh
+        run: ./test-disks/slate-guest-writes.ps1 -Phase grading-end
+      # An artifact of its own: beside tmp/slate-oracle/ it would move the
+      # cases artifact's root up to tmp/.
+      - name: Retain Slate case watchdog diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: slate-case-fixture-watchdog-${{ github.sha }}-${{ matrix.shard }}
+          path: tmp/slate-fixture-process/
+          if-no-files-found: warn
+          retention-days: 7
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -182,6 +275,10 @@ jobs:
             tmp/slate-oracle/windows-read-diag/
           if-no-files-found: error
           retention-days: 7
+      - name: Sample guest writes after artifact upload
+        if: always()
+        shell: pwsh
+        run: ./test-disks/slate-guest-writes.ps1 -Phase evidence-upload
 
   slate-check-gate:
     needs: [writer-cases, windows-cases]
@@ -198,12 +295,18 @@ jobs:
     needs: [writer-cases, windows-cases, slate-check-gate]
     runs-on: ${{ needs.slate-check-gate.outputs.runner }}
     timeout-minutes: 30
+    # Set only once Slate's writer has produced its copies, so the Windows
+    # grading jobs below run when there is something to grade, whether or
+    # not the comparison agreed, and are skipped (not failed on a missing
+    # artifact) when this job was skipped, timed out or broke before then.
+    outputs:
+      writes: ${{ steps.slate-writes.outputs.written }}
     env:
       CARGO_BUILD_JOBS: 2
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux build tools
-        run: sudo apt-get update && sudo apt-get install -y build-essential
+        run: bash scripts/apt-ubuntu.sh build-essential
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.95.0
@@ -267,24 +370,35 @@ jobs:
           writer="$(bash scripts/slate-oracle.sh build "$RUNNER_TEMP/slate-ntfs" ntfs-write-lab)"
           echo "SLATE_WRITER=$writer" >>"$GITHUB_ENV"
       - name: Slate writes copies of the write-at image, never the source
+        id: slate-writes
         if: ${{ !cancelled() && env.SLATE_WRITER != '' }}
         run: |
           bash scripts/slate-lab-source.sh verify tmp/slate-oracle/cases.tsv tmp/slate-oracle/images/slate-write-lab-source.img
           bash scripts/slate-oracle.sh write tests/slate-writes.tsv tmp/slate-oracle/images "$SLATE_WRITER" tmp/slate-oracle/writes 3
+          echo "written=true" >>"$GITHUB_OUTPUT"
+      # Two artifacts: the Windows job below downloads only the written copies,
+      # so it does not unpack two 256 MiB sources it never reads. The sources
+      # are kept beside them as evidence.
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: slate-oracle-writes-${{ github.sha }}
+          path: tmp/slate-oracle/writes/
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: slate-oracle-write-sources-${{ github.sha }}
           path: |
             tmp/slate-oracle/images/cli-write-at-win-verify-chkdsk.img
             tmp/slate-oracle/images/slate-write-lab-source.img
-            tmp/slate-oracle/writes/
           if-no-files-found: error
           retention-days: 14
 
   slate-writes-windows-gate:
     needs: slate-check
-    if: ${{ !cancelled() }}
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (!cancelled()) && needs.slate-check.outputs.writes == 'true'
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -297,20 +411,54 @@ jobs:
   # scratch copy of each, and the read manifest only for a copy it accepts.
   # A copy chkdsk rejects is a Slate writer defect: named in the summary,
   # kept with its chkdsk log, never used to grade our reader, and not a
-  # failure of this job. Runs even when the comparison disagreed.
+  # failure of this job. Runs even when the comparison disagreed, and only
+  # when Slate's writer produced copies: with none (slate-check skipped,
+  # timed out or broke first) it is skipped, and slate-check's own failure
+  # is what fails the run, not a missing-artifact error here.
   slate-writes-windows:
     name: Windows grades each Slate-written copy
     needs: [slate-check, slate-writes-windows-gate]
-    if: ${{ !cancelled() }}
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (!cancelled()) && needs.slate-check.outputs.writes == 'true'
     runs-on: ${{ needs.slate-writes-windows-gate.outputs.runner || 'windows-latest' }}
-    # Three 256 MiB copies, each one read-only chkdsk and one read capture.
+    # Three 256 MiB copies, each one read-only chkdsk and one read capture. The
+    # downloaded copies are moved into the evidence directory, not copied.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      # The artifact holds only writes/'s contents: slate-writes.tsv and images/.
+      # The action can exit zero before it has written every file
+      # (actions/download-artifact#454, run 47374281974), so the download is
+      # checked against the SHA-256s its producer recorded, retried once, and
+      # checked again before anything reads it.
+      - name: Download slate-writes
+        id: slate-writes
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: slate-oracle-writes-${{ github.sha }}
-          path: tmp/slate-writes-input
+          path: tmp/slate-writes-input/writes
+      - name: Check the slate-writes download
+        id: check-slate-writes
+        continue-on-error: true
+        shell: pwsh
+        env:
+          DOWNLOAD_PATH: ${{ steps.slate-writes.outputs.download-path }}
+        run: ./test-disks/verify-slate-download.ps1 -Kind slate-writes -Dir tmp/slate-writes-input -DownloadPath "$env:DOWNLOAD_PATH"
+      - name: Retry the slate-writes download once
+        id: retry-slate-writes
+        if: steps.slate-writes.outcome != 'success' || steps.check-slate-writes.outcome != 'success'
+        timeout-minutes: 3
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: slate-oracle-writes-${{ github.sha }}
+          path: tmp/slate-writes-input/writes
+      - name: Verify the slate-writes download
+        if: steps.retry-slate-writes.outcome != 'skipped'
+        shell: pwsh
+        env:
+          DOWNLOAD_PATH: ${{ steps.retry-slate-writes.outputs.download-path }}
+        run: ./test-disks/verify-slate-download.ps1 -Kind slate-writes -Dir tmp/slate-writes-input -DownloadPath "$env:DOWNLOAD_PATH"
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.95.0
@@ -321,13 +469,28 @@ jobs:
           if (-not $vhd) { throw 'IMG_VHD_REF is missing from chores.yml' }
           git clone --depth 1 --branch $vhd https://github.com/antimatter-studios/rust-img-vhd.git $env:RUNNER_TEMP/rust-img-vhd
           cargo install --locked --path $env:RUNNER_TEMP/rust-img-vhd --features cli --bin rust-img-vhd
+      - name: Prove the Slate grading watchdog interrupts a blocked phase
+        shell: pwsh
+        run: python tests/python/test_fixture_process.py FixtureProcess.test_blocked_dotnet_phase_and_its_descendant_end_at_the_phase_deadline
       - name: Grade each Slate-written copy with read-only Windows chkdsk
         shell: pwsh
         run: >-
-          ./test-disks/build-slate-oracle-cases.ps1
+          python scripts/run-fixture-process.py --watch-phases --timeout-seconds 900
+          --log-dir tmp/slate-write-fixture-process
+          --lifecycle tmp/slate-write-fixture-process/lifecycle.log
+          -- pwsh -NoProfile -File test-disks/build-slate-oracle-cases.ps1
           -OutDir tmp/slate-write-grades
           -SlateWrites tmp/slate-writes-input/writes/slate-writes.tsv
           -SlateWriteImages tmp/slate-writes-input/writes/images
+          -MoveWriterInputs
+      - name: Retain Slate write-grading watchdog diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: slate-write-fixture-watchdog-${{ github.sha }}
+          path: tmp/slate-write-fixture-process/
+          if-no-files-found: warn
+          retention-days: 14
       - uses: actions/upload-artifact@v4
         if: always()
         with:

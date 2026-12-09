@@ -53,6 +53,12 @@ pub mod attr_resize;
 pub mod bad_clusters;
 pub mod bitmap;
 pub mod block_io;
+#[cfg(all(test, any(unix, windows)))]
+mod c_abi_layout;
+#[cfg(test)]
+mod capi_callback_faults;
+#[cfg(test)]
+mod capi_contracts;
 pub mod capi_sd;
 pub mod compression;
 pub mod data_runs;
@@ -3986,6 +3992,10 @@ fn repair_in_place(
             set_einval(&format!(
                 "{func}: {name}: refused for plan '{plan_name}', nothing written: {e}"
             ));
+            return -1;
+        }
+        if let Err(e) = crate::repair_journal::refuse_hibernated(&saved, &mut io) {
+            set_einval(&format!("{func}: {name}: nothing written: {e}"));
             return -1;
         }
         if let Err(e) = std::fs::OpenOptions::new()

@@ -6,8 +6,14 @@ use crate::volume::{NtfsVolumeAPI, RawVolume, Volume};
 use fs_core::BlockRead;
 
 mod allocation;
+mod carve;
 mod extents;
 pub use allocation::{DerivedAllocation, RecordDamage, RunOutsideVolume};
+pub use carve::{
+    BitmapDisagreements, CarveRequest, CarveScan, CarveSource, CarvedIndexBlock, CarvedIndexEntry,
+    CarvedRecord, CrossLink, ExtensionLink, IndexLink, IndexState, NameLink, Reconstruction,
+    ReferenceState, SlotConflict, MAX_CARVE_BYTES, MAX_CARVE_ITEMS,
+};
 pub use extents::{
     MftMap, MissingExtent, ResolvedAttribute, ResolvedRecord, SalvageStream, StreamExtent,
 };
@@ -375,6 +381,32 @@ pub trait NtfsPrimitiveAPI: NtfsVolumeAPI {
         cluster_count: u64,
     ) -> Result<DerivedAllocation, Error> {
         allocation::derive_allocation(self, map, cluster_count)
+    }
+
+    /// Looks for `FILE` records and `INDX` blocks by signature wherever one
+    /// could start in the requested span, for a volume with no `$MFT` map to
+    /// trust. One call is bounded; [`CarveScan::next`] says where to go on.
+    /// Every candidate is returned with its damage, none is chosen.
+    fn carve_file_records(
+        &self,
+        boot: &BootParams,
+        request: CarveRequest,
+    ) -> Result<CarveScan, Error> {
+        carve::carve_file_records(self, boot, request)
+    }
+
+    /// The relationships a carve's candidates describe: competing slots,
+    /// names and index entries with the state of what they refer to,
+    /// cross-linked clusters, runs outside the volume, and where the claims
+    /// differ from `bitmap` (one bit per cluster) when one is given. Never
+    /// complete: it is evidence, not `$MFT`.
+    fn reconstruct_relationships(
+        &self,
+        boot: &BootParams,
+        scan: &CarveScan,
+        bitmap: Option<&[u8]>,
+    ) -> Result<Reconstruction, Error> {
+        carve::reconstruct_relationships(boot, scan, bitmap)
     }
 
     /// Reads file record `number` through `map`, joining the pieces of a

@@ -7,7 +7,7 @@
 //! trees, and last-name removal — each verified by reading back through the
 //! upstream `ntfs` crate (independent of our own parsers).
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::mkfs::format_filesystem;

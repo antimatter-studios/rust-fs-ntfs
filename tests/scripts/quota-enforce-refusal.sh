@@ -62,7 +62,7 @@ namespace StandIn {
 '@
 
 function Get-VhdPathFor { param($ImagePath) "$ImagePath.vhd" }
-function Initialize-VhdFromImg { param($ImagePath, $Diag) @{ Vhd = "$ImagePath.vhd" } }
+function Initialize-VhdFromImg { param($ImagePath, $Diag, [switch]$Disposable) @{ Vhd = "$ImagePath.vhd" } }
 function Mount-VhdAndGetLetter {
     param($Vhd)
     New-PSDrive -Name Q -PSProvider FileSystem -Root $env:STANDIN_VOLUME -Scope Global | Out-Null

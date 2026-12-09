@@ -16,7 +16,9 @@ build hash, then `::`, then libtest's test name:
     Doc-tests fs_ntfs::src/lib.rs - open (line 12)      ok
 
 The target is part of the name because two test files may hold tests of the
-same name. The outcome is libtest's word: `ok`, `FAILED` or `ignored`.
+same name. For the combined integration executable, the first module names
+the original target file so lists can still be compared across the change.
+The outcome is libtest's word: `ok`, `FAILED` or `ignored`.
 
 `list` fails, writing nothing, when the log does not account for itself: a
 target whose `running N tests` disagrees with the outcomes found under it,
@@ -24,7 +26,8 @@ a test that has two outcomes, or a log with no tests at all. A list that
 quietly missed a line would hide exactly the change it exists to show.
 
 `compare` exits 0 only when both lists hold the same names with the same
-outcomes, and prints each difference otherwise.
+outcomes, and prints each difference otherwise. Both lists must contain at
+least one test, unique names, and recognized outcomes.
 """
 import re
 import sys
@@ -60,7 +63,14 @@ def parse(path):
             if m:
                 if target is None:
                     raise SystemExit(f"test-outcomes: {path}: a test outcome before any target: {line}")
-                name = f"{target}::{m.group(1)}"
+                test = m.group(1)
+                if target.replace("\\", "/") == "tests/main.rs":
+                    module, sep, nested_name = test.partition("::")
+                    if not sep:
+                        raise SystemExit(f"test-outcomes: {path}: missing integration module: {test}")
+                    name = f"tests/{module}.rs::{nested_name}"
+                else:
+                    name = f"{target}::{test}"
                 if name in outcomes:
                     raise SystemExit(f"test-outcomes: {path}: two outcomes for {name}")
                 outcomes[name] = m.group(2)
@@ -81,9 +91,15 @@ def read_list(path):
     with open(path, encoding="utf-8") as f:
         for n, line in enumerate(f, 1):
             name, sep, outcome = line.rstrip("\n").rpartition("\t")
-            if not sep or not name:
+            if not sep or not name or "\t" in name:
                 raise SystemExit(f"test-outcomes: {path}:{n}: not `name<TAB>outcome`")
+            if outcome not in ("ok", "FAILED", "ignored"):
+                raise SystemExit(f"test-outcomes: {path}:{n}: invalid outcome {outcome!r}")
+            if name in rows:
+                raise SystemExit(f"test-outcomes: {path}:{n}: duplicate test {name}")
             rows[name] = outcome
+    if not rows:
+        raise SystemExit(f"test-outcomes: {path}: no test outcomes found")
     return rows
 
 

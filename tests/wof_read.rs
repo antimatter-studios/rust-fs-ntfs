@@ -13,7 +13,7 @@
 //! of the same crate disagreed about whether the file was readable, and
 //! the one that said yes was wrong.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::facade::{FileType, Filesystem};

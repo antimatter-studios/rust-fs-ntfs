@@ -6,7 +6,7 @@
 //! dirty state itself, **using upstream `ntfs` crate APIs only**. That
 //! keeps test setup independent of the code under test.
 
-mod common;
+use crate::common;
 
 use std::io::{Read, Seek, SeekFrom, Write};
 
@@ -20,7 +20,7 @@ const BASIC_IMG: &str = "test-disks/ntfs-basic.img";
 /// race with each other, then patch in the requested dirty state.
 fn dirty_copy(tag: &str, dirty_flag: bool, corrupt_logfile: bool) -> String {
     let dst = common::temp_image_path(format!("fsck_test_{tag}"));
-    std::fs::copy(BASIC_IMG, &dst).expect("copy basic fixture");
+    common::copy_sparse(BASIC_IMG, &dst).expect("copy basic fixture");
 
     if dirty_flag {
         let offset = upstream_volume_flags_offset(&dst);

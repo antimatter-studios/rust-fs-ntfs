@@ -96,6 +96,11 @@ impl MftBitmap {
         self.total_bits().min(self.records)
     }
 
+    /// Every record `$MFT` holds, whatever its bitmap describes.
+    pub(crate) fn mft_records(&self) -> u64 {
+        self.records
+    }
+
     /// The bit count `$MFT:$Bitmap` declares, unbounded by the volume.
     fn declared_bits(&self) -> u64 {
         match &self.layout {
@@ -514,6 +519,7 @@ pub fn count_free_io<T: BlockIo + ?Sized>(io: &mut T, bm: &MftBitmap) -> Result<
 /// Mark MFT record `n` as allocated (set bit = 1).
 pub fn allocate(image: &Path, bm: &MftBitmap, n: u64) -> Result<(), Error> {
     let mut io = PathIo::open_rw(image)?;
+    crate::fsck::refuse_hibernated_io(&mut io, "a write to the volume")?;
     allocate_io(&mut io, bm, n)
 }
 
@@ -524,6 +530,7 @@ pub fn allocate_io<T: BlockIo + ?Sized>(io: &mut T, bm: &MftBitmap, n: u64) -> R
 /// Mark MFT record `n` as free (set bit = 0).
 pub fn free(image: &Path, bm: &MftBitmap, n: u64) -> Result<(), Error> {
     let mut io = PathIo::open_rw(image)?;
+    crate::fsck::refuse_hibernated_io(&mut io, "a write to the volume")?;
     free_io(&mut io, bm, n)
 }
 
@@ -841,7 +848,10 @@ mod tests {
 
     use crate::block_io::BlockIo;
     use crate::data_runs::DataRun;
+    use crate::test_image::ScratchVolume;
 
+    // A 2 KiB toy device holding one non-resident `$MFT:$Bitmap`; it holds
+    // no volume image. Formatted volumes use `ScratchVolume`, on disk.
     struct MemDev {
         buf: Vec<u8>,
     }
@@ -883,9 +893,9 @@ mod tests {
     /// be built by hand to be exercised at all. Everything below goes
     /// through the real `locate_io`, so the layout under test is the one
     /// a foreign volume would hand us.
-    fn resident_bitmap_volume(bitmap_bytes: &[u8]) -> MemDev {
+    fn resident_bitmap_volume(bitmap_bytes: &[u8]) -> ScratchVolume {
         const SIZE: u64 = 64 * 1024 * 1024;
-        let mut dev = MemDev::new(SIZE as usize);
+        let mut dev = ScratchVolume::new("mft-bitmap", SIZE);
         crate::mkfs::format_filesystem(&mut dev as &mut dyn BlockIo, SIZE, 4096, 4096, None, None)
             .expect("format_filesystem");
 
@@ -911,7 +921,7 @@ mod tests {
     /// the `MftBitmap` `locate_io` derives from it. Both halves are needed:
     /// the resident layout addresses `$MFT`'s record, so the reads and the
     /// writes below are real I/O against `dev`.
-    fn resident_bm(bytes: &[u8]) -> (MemDev, MftBitmap) {
+    fn resident_bm(bytes: &[u8]) -> (ScratchVolume, MftBitmap) {
         let mut dev = resident_bitmap_volume(bytes);
         let bm_val = locate_io(&mut dev).expect("locate resident $MFT:$Bitmap");
         (dev, bm_val)

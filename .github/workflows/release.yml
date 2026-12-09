@@ -42,64 +42,7 @@ permissions:
 
 jobs:
 
-  windows-native-read-fixtures-gate:
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    runs-on: antimatter-vps-gate
-    timeout-minutes: 1
-    outputs:
-      runner: ${{ steps.pick.outputs.runner }}
-    steps:
-      - id: pick
-        run: runner-gate pick windows-x64
-
-  windows-native-read-fixtures:
-    name: Windows-authored native read fixtures
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    needs: windows-native-read-fixtures-gate
-    runs-on: ${{ needs.windows-native-read-fixtures-gate.outputs.runner }}
-    # Measured at 1.8 to 2.2 minutes. Without a bound, a step that hangs holds
-    # the runner for GitHub's six hours and prints nothing (#388).
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.95.0"
-      - name: Install rust-img-vhd
-        shell: pwsh
-        run: |
-          $vhd = (Select-String -Path chores.yml -Pattern '^\s*IMG_VHD_REF:\s*(\S+)').Matches[0].Groups[1].Value
-          git clone --depth 1 --branch $vhd https://github.com/antimatter-studios/rust-img-vhd.git $env:RUNNER_TEMP/rust-img-vhd
-          cargo install --locked --path $env:RUNNER_TEMP/rust-img-vhd --features cli --bin rust-img-vhd
-      - name: Build Windows-authored fixtures
-        shell: pwsh
-        run: pwsh -File test-disks/build-windows-native-read-fixtures.ps1
-      - name: Measure which names Win32 can create as files
-        shell: pwsh
-        run: pwsh -File test-disks/measure-win32-names.ps1
-      - name: Upload Windows-authored fixtures
-        uses: actions/upload-artifact@v4
-        with:
-          name: ntfs-windows-native-read-fixtures
-          path: |
-            test-disks/ntfs-attrlist.img
-            test-disks/ntfs-salvage-streams.img
-            test-disks/ntfs-salvage-streams.tsv
-            test-disks/ntfs-compressed.img
-            test-disks/ntfs-compressed.sha256.tsv
-            test-disks/ntfs-symlink.img
-            test-disks/ntfs-symlink.targets.tsv
-            test-disks/ntfs-cli-read.img
-            test-disks/win32-name-verdicts.tsv
-            test-disks/ntfs-ea.img
-            test-disks/ntfs-ea.names.tsv
-            test-disks/ntfs-format-64k.img
-          if-no-files-found: error
-          retention-days: 1
-
-  crates-test-gate:
-    needs: [windows-native-read-fixtures]
+  verify-tag-gate:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
@@ -109,441 +52,45 @@ jobs:
       - id: pick
         run: runner-gate pick linux-x64
 
-  # ---------------------------------------------------------------------------
-  # Full Rust test gate (Linux). Generates the read-path fixtures first so the
-  # fixture-driven integration tests run for real — NOT trimmed to --lib.
-  # ---------------------------------------------------------------------------
-  crates-test:
-    name: full test suite (fixtures + integration)
+  # Cheap and release-specific: a tag that disagrees with Cargo.toml would
+  # publish a version nobody asked for, and a version number taken by
+  # mistake cannot be reclaimed.
+  verify-tag:
+    needs: verify-tag-gate
+    name: verify tag matches Cargo.toml
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    runs-on: ${{ needs.crates-test-gate.outputs.runner }}
-    needs: [windows-native-read-fixtures, crates-test-gate]
+    runs-on: ${{ needs.verify-tag-gate.outputs.runner }}
     steps:
       - uses: actions/checkout@v4
       - name: C toolchain for the gated runner
         if: runner.environment == 'self-hosted'
-        run: sudo apt-get update && sudo apt-get install -y build-essential
-      - name: check out sibling repos
-        # Replaces `submodules: recursive`. The pins live in chores.yml,
-        # so CI and a developer's machine read the same declaration
-        # instead of restating it in YAML.
-        #
-        # chore is fetched from its release tarball at a PINNED version.
-        # An unpinned installer would make this workflow's behaviour
-        # depend on whatever chore shipped that morning, which is the
-        # opposite of what pinning the siblings is for.
-        #
-        # WINDOWS RUNNERS FALL BACK TO PLAIN CLONES. chore publishes
-        # darwin and linux builds only, and `uname -s` under Git Bash
-        # reports MINGW64_NT-*, so there is nothing to install. The
-        # fallback re-states the pins, which is exactly the duplication
-        # `chore siblings` exists to remove -- so it reads them OUT OF
-        # chores.yml rather than hardcoding them, and the single
-        # declaration still holds.
+        run: bash scripts/apt-ubuntu.sh build-essential
+      - name: verify tag matches Cargo.toml version
         shell: bash
         run: |
           set -euo pipefail
-          pin() { sed -n "s/^  $1: *//p" chores.yml | tr -d '\r'; }
-
-          case "$(uname -s)-$(uname -m)" in
-            Linux-x86_64)   asset="chore-0.11.0-linux-x86_64.tar.gz" ;;
-            Linux-aarch64)  asset="chore-0.11.0-linux-arm64.tar.gz" ;;
-            Darwin-arm64)   asset="chore-0.11.0-darwin-arm64.tar.gz" ;;
-            Darwin-x86_64)  asset="chore-0.11.0-darwin-x86_64.tar.gz" ;;
-            *)              asset="" ;;   # Windows: no chore build
-          esac
-
-          if [ -n "$asset" ]; then
-            curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 "https://github.com/antimatter-studios/chore/releases/download/v0.11.0/$asset" \
-              | sudo tar xz -C /usr/local/bin chore
-            chore siblings
-          else
-            core_ref="$(pin FS_CORE_REF)"
-            harness_ref="$(pin HARNESS_REF)"
-            echo "chore has no build for $(uname -s); cloning siblings directly"
-            echo "  rust-fs-core              $core_ref"
-            echo "  fs-windows-test-harness $harness_ref"
-            git clone --quiet --depth 1 --branch "$core_ref" \
-              https://github.com/antimatter-studios/rust-fs-core.git ../rust-fs-core
-            git clone --quiet --depth 1 --branch "$harness_ref" \
-              https://github.com/antimatter-studios/fs-windows-test-harness.git ../fs-windows-test-harness
-          fi
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.95.0"
-          components: clippy
-      - name: verify tag matches Cargo.toml version
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
           tag="${GITHUB_REF_NAME#v}"
           crate_ver=$(grep -m1 '^version' Cargo.toml | sed -E 's/version *= *"(.*)"/\1/')
           if [ "$tag" != "$crate_ver" ]; then
             echo "tag $tag does not match Cargo.toml version $crate_ver" >&2
             exit 1
           fi
+          echo "tag and Cargo.toml agree on $crate_ver"
 
-      # Fixture toolchain: ntfs-3g ships both mkntfs (format) and ntfs-3g
-      # (loop-mount), the only tools the fixture builder needs. ntfs-3g is
-      # used ONLY to author the fixtures — the test binary reads the images
-      # raw through the crate's own reader.
-      - name: Install fixture toolchain (mkntfs + ntfs-3g)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ntfs-3g attr
-
-      # Generate the read-path .img fixtures. With these present the fixture-
-      # driven integration tests (tests/ads.rs, tests/unicode.rs, …) run.
-      # The Windows-authored images arrive from the producer job.
-      - name: Generate NTFS read-path fixtures
-        run: bash test-disks/build-ntfs-feature-images.sh
-      - name: Download Windows-authored native read fixtures
-        uses: actions/download-artifact@v4
-        with:
-          name: ntfs-windows-native-read-fixtures
-          path: test-disks
-      # The images arrive dense, and most of each is zeros.
-      - name: Make the downloaded images sparse, their SHA-256 unchanged
-        run: bash scripts/sparse-fixtures.sh test-disks
-
-      # FULL suite — every unit test AND every integration test (the fixtures
-      # above make the read-path tests live). Deliberately NOT trimmed to
-      # --lib: the release gate must exercise the real read paths.
-      # --no-fail-fast: report EVERY failing test in one run. Without it
-      # cargo aborts at the first failing binary and silently skips the
-      # rest, so a tag can fail repeatedly one test at a time.
-      # --locked: if Cargo.lock drifted from Cargo.toml / the rust-fs-core
-      # submodule, fail HERE (the gate runs before publish) with a clear
-      # "lock needs updating" error, rather than letting `cargo publish`
-      # regenerate the lock and abort on a dirty tree after the gates pass.
-      # Quiet tiers, as in ci.yml: a verdict line per run, the whole run in
-      # tmp/logs/, the tail on failure, exit 65 over budget (../rust-fs-core/scripts/tier.sh).
-      #
-      # AN EXECUTED-TEST FLOOR, because this job gates `cargo publish`.
-      # `cargo test` exits 0 on "0 passed; 0 failed", so a suite that
-      # selected nothing -- an unbuilt test binary, a filter that stopped
-      # matching -- is indistinguishable from a full green run by exit
-      # status alone. ci.yml has carried this floor since #278; a tag did
-      # not, which is the one run where publishing follows the tick.
-      # Same number and same source as ci.yml's `integration` job: 1427
-      # executed on 2026-09-17 in run 34985102618, floor 1350.
-      - name: full suite with an executed-test floor
-        run: |
-          bash ../rust-fs-core/scripts/tier.sh --refuse-skips suite -- cargo test --release --locked --features cli,harness --no-fail-fast
-          n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/suite.log | awk '{s+=$4} END{print s+0}')
-          echo "tests executed: $n (floor 1350)"
-          if [ "$n" -lt 1350 ]; then
-              echo "::error::only $n tests executed, floor is 1350 -- 1427 ran on 2026-09-17 in run 34985102618. The suite passed, so something stopped tests from being selected rather than failing them. This job gates cargo publish; read tmp/logs/suite.log, uploaded as test-logs-release."
-              exit 1
-          fi
-      - run: bash ../rust-fs-core/scripts/tier.sh --refuse-skips clippy -- cargo clippy --locked --all-targets --features cli,harness -- -D warnings
-      - name: upload test logs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: test-logs-release
-          path: tmp/logs/
-          if-no-files-found: ignore
-
-  validate-windows-gate:
+  # THE BRANCH GATE, UNMODIFIED. What stood here was a copy of it: the
+  # Windows-authored fixture build and its artifact, the full Rust suite, and
+  # the Windows chkdsk validation -- roughly 500 lines, maintained twice and
+  # free to drift from ci.yml's. On a tag the tree has already passed ci.yml
+  # on main, so the re-test is the one definition, and it runs every one of
+  # those jobs including the Windows legs.
+  gate:
+    name: branch gate
+    needs: verify-tag
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    runs-on: antimatter-vps-gate
-    timeout-minutes: 1
-    outputs:
-      runner: ${{ steps.pick.outputs.runner }}
-    steps:
-      - id: pick
-        run: runner-gate pick windows-x64
-
-  # ---------------------------------------------------------------------------
-  # Windows chkdsk validation — the canonical NTFS functional oracle.
-  # Mirrors ci.yml's `validate-mkfs-windows`. Microsoft's chkdsk is the only
-  # authoritative validator for NTFS, and it only runs on Windows; gating
-  # publish on it is non-negotiable.
-  # ---------------------------------------------------------------------------
-  validate-windows:
-    name: validate rust-ntfs format (Windows chkdsk)
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    needs: validate-windows-gate
-    runs-on: ${{ needs.validate-windows-gate.outputs.runner }}
-    # Measured at 1.6 to 1.8 minutes. Without a bound, a step that hangs holds
-    # the runner for GitHub's six hours and prints nothing (#388).
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - name: check out sibling repos
-        # Replaces `submodules: recursive`. The pins live in chores.yml,
-        # so CI and a developer's machine read the same declaration
-        # instead of restating it in YAML.
-        #
-        # chore is fetched from its release tarball at a PINNED version.
-        # An unpinned installer would make this workflow's behaviour
-        # depend on whatever chore shipped that morning, which is the
-        # opposite of what pinning the siblings is for.
-        #
-        # WINDOWS RUNNERS FALL BACK TO PLAIN CLONES. chore publishes
-        # darwin and linux builds only, and `uname -s` under Git Bash
-        # reports MINGW64_NT-*, so there is nothing to install. The
-        # fallback re-states the pins, which is exactly the duplication
-        # `chore siblings` exists to remove -- so it reads them OUT OF
-        # chores.yml rather than hardcoding them, and the single
-        # declaration still holds.
-        shell: bash
-        run: |
-          set -euo pipefail
-          pin() { sed -n "s/^  $1: *//p" chores.yml | tr -d '\r'; }
-
-          case "$(uname -s)-$(uname -m)" in
-            Linux-x86_64)   asset="chore-0.11.0-linux-x86_64.tar.gz" ;;
-            Linux-aarch64)  asset="chore-0.11.0-linux-arm64.tar.gz" ;;
-            Darwin-arm64)   asset="chore-0.11.0-darwin-arm64.tar.gz" ;;
-            Darwin-x86_64)  asset="chore-0.11.0-darwin-x86_64.tar.gz" ;;
-            *)              asset="" ;;   # Windows: no chore build
-          esac
-
-          if [ -n "$asset" ]; then
-            curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 "https://github.com/antimatter-studios/chore/releases/download/v0.11.0/$asset" \
-              | sudo tar xz -C /usr/local/bin chore
-            chore siblings
-          else
-            core_ref="$(pin FS_CORE_REF)"
-            harness_ref="$(pin HARNESS_REF)"
-            echo "chore has no build for $(uname -s); cloning siblings directly"
-            echo "  rust-fs-core              $core_ref"
-            echo "  fs-windows-test-harness $harness_ref"
-            git clone --quiet --depth 1 --branch "$core_ref" \
-              https://github.com/antimatter-studios/rust-fs-core.git ../rust-fs-core
-            git clone --quiet --depth 1 --branch "$harness_ref" \
-              https://github.com/antimatter-studios/fs-windows-test-harness.git ../fs-windows-test-harness
-          fi
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.95.0"
-      - name: Install rust-img-vhd
-        # Builds the in-house VHD writer (~30 s with no cache). The binary
-        # lands in ~/.cargo/bin, which is on PATH after
-        # dtolnay/rust-toolchain.
-        #
-        # The pin lives in chores.yml. It moved to v0.3.5 after the two
-        # workflows drifted three releases apart (#128); declaring it in
-        # one place is what stops that recurring (#190), and
-        # tests/ci_profile.rs fails a clone that names its own ref (#387).
-        # From v0.6.1 the checkout builds alone, at the dependencies its
-        # lockfile names (#462).
-        shell: pwsh
-        run: |
-          $vhd = (Select-String -Path chores.yml -Pattern '^\s*IMG_VHD_REF:\s*(\S+)').Matches[0].Groups[1].Value
-          git clone --depth 1 --branch $vhd https://github.com/antimatter-studios/rust-img-vhd.git $env:RUNNER_TEMP/rust-img-vhd
-          cargo install --locked --path $env:RUNNER_TEMP/rust-img-vhd --features cli --bin rust-img-vhd
-      - name: Build rust-ntfs (Windows)
-        run: cargo build --release --locked --features harness --bin rust-ntfs
-      - name: Generate raw image and wrap in GPT-partitioned VHD
-        shell: pwsh
-        run: |
-          pwsh -File scripts/fs-windows-test-harness/ci-make-image.ps1
-      - name: Mount VHD and capture pre-chkdsk diagnostics
-        id: mount
-        shell: pwsh
-        # Don't fail the step on individual cmdlet errors — fsutil reports
-        # "disk corrupt" via a non-zero exit, which causes pwsh to throw
-        # under "Stop" mode. We want to gather every diagnostic regardless.
-        continue-on-error: true
-        run: |
-          pwsh -File scripts/fs-windows-test-harness/ci-mount-and-diagnose.ps1
-      - name: Build a reference Microsoft-formatted NTFS volume + diff against ours
-        # The whole point of this step is to PROVE which bytes are
-        # wrong in our mkfs_ntfs output, not guess. We format an
-        # identically-sized volume with Microsoft's own format.exe,
-        # then dump the same byte ranges from both. Any difference
-        # in the boot sector or first few MFT records is by-definition
-        # what mkfs_ntfs got wrong vs. the canonical reference.
-        shell: pwsh
-        continue-on-error: true
-        run: |
-          pwsh -File scripts/fs-windows-test-harness/ci-reference-volume.ps1
-      - name: chkdsk passes
-        id: chkdsk
-        shell: pwsh
-        # Always run, capture each result separately. NTFS Event 55 in
-        # iter3 confirmed the kernel detects corruption on access — we
-        # need chkdsk to actually surface what's wrong. /scan failed on
-        # 64 MiB due to shadow-copy storage; with the volume bumped to
-        # 256 MiB it should run.
-        continue-on-error: true
-        run: |
-          . scripts/fs-windows-test-harness/_verdict.ps1
-          $letter = "${{ steps.mount.outputs.letter }}"
-          New-Item -ItemType Directory -Path diag -Force | Out-Null
-          if (-not $letter) {
-              "no drive letter from mount step — skipping chkdsk" |
-                  Tee-Object diag/chkdsk-skipped.txt
-              "scan_exit=99" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-              exit 0
-          }
-
-          # Pass 1: plain `chkdsk DRIVE:` — read-only, no /scan, no /F.
-          # On a volume already flagged corrupt, this surfaces detailed
-          # MFT/index/attribute errors without needing shadow copy.
-          $proc1 = Start-Process -FilePath chkdsk.exe `
-            -ArgumentList "${letter}:" `
-            -NoNewWindow -PassThru -Wait `
-            -RedirectStandardOutput diag/chkdsk-readonly.txt `
-            -RedirectStandardError diag/chkdsk-readonly-stderr.txt
-          "chkdsk ${letter}: (read-only) exit: $($proc1.ExitCode)" |
-              Tee-Object diag/chkdsk-readonly-exit.txt
-          Show-Verdict "chkdsk ${letter}: (read-only)" diag/chkdsk-readonly.txt $proc1.ExitCode
-
-          # Pass 2: `chkdsk /scan` — needs shadow-copy space which now
-          # fits in our 256 MiB volume. Different code path than
-          # read-only and surfaces additional issues.
-          $proc2 = Start-Process -FilePath chkdsk.exe `
-            -ArgumentList "${letter}:","/scan" `
-            -NoNewWindow -PassThru -Wait `
-            -RedirectStandardOutput diag/chkdsk-scan.txt `
-            -RedirectStandardError diag/chkdsk-scan-stderr.txt
-          "chkdsk ${letter}: /scan exit: $($proc2.ExitCode)" |
-              Tee-Object diag/chkdsk-scan-exit.txt
-          Show-Verdict "chkdsk ${letter}: /scan" diag/chkdsk-scan.txt $proc2.ExitCode
-
-          # The job verdict is the /scan exit code (chkdsk's standard).
-          # Read-only + /scan agreement = good signal; disagreement = bug.
-          $exit = $proc2.ExitCode
-          if ($exit -ne 0) {
-            Write-Host "::error::chkdsk /scan reported issues (exit $exit)"
-            "chkdsk /scan failed (exit $exit) — see diag/chkdsk-*.txt" `
-              | Out-File $env:GITHUB_STEP_SUMMARY -Append
-          }
-          "scan_exit=$exit" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-      - name: Round-trip stress (create + read + delete)
-        # Even if chkdsk /scan was clean, exercise the volume with real
-        # I/O — a malformed $Bitmap or attribute table can pass /scan
-        # but blow up on the first write. If this step fails, our mkfs
-        # produced a "looks valid but isn't usable" volume.
-        #
-        # `continue-on-error` STAYS, AND THE `id` IS WHY IT CAN (#207/#276).
-        # The deferral is deliberate: a throw here must not stop the
-        # post-round-trip scan or the diagnostics upload, because the
-        # state of the volume AFTER the failed I/O is the evidence. What
-        # was missing is the other half of the deferral — the verdict has
-        # to be collected. `id: roundtrip` is what lets the final gate
-        # read `steps.roundtrip.outcome`; without it this step's `throw`
-        # was swallowed and nothing could ever see it.
-        id: roundtrip
-        if: steps.chkdsk.outputs.scan_exit == '0'
-        shell: pwsh
-        continue-on-error: true
-        run: |
-          $letter = "${{ steps.mount.outputs.letter }}"
-          $root = "${letter}:\"
-          $tiny = Join-Path $root "tiny.txt"
-          $medium = Join-Path $root "medium.bin"
-          $big = Join-Path $root "big.bin"
-          # Create a few files of varying sizes — covers resident
-          # ($DATA in MFT record), small non-resident, and one big
-          # enough to allocate multiple clusters. Use raw byte
-          # writes (no Out-File encoding nuances) for determinism.
-          [System.IO.File]::WriteAllText($tiny, "hello")
-          [System.IO.File]::WriteAllBytes($medium, (New-Object byte[] 4096))
-          [System.IO.File]::WriteAllBytes($big, (New-Object byte[] (1MB)))
-          Get-ChildItem $root | Format-List | Out-File diag/post-write-listing.txt
-          # Read back. If $Bitmap allocation lied about which clusters
-          # we got, this returns wrong bytes.
-          $readback = [System.IO.File]::ReadAllText($tiny)
-          if ($readback -ne "hello") { throw "round-trip read mismatch on tiny.txt" }
-          # Delete + verify they're gone.
-          Remove-Item $tiny, $medium, $big
-          $remaining = Get-ChildItem $root -Force | Where-Object { -not $_.PSIsContainer }
-          if ($remaining) { throw "files still present after delete" }
-          "round-trip OK" | Out-File diag/round-trip.txt
-      - name: chkdsk /scan (post round-trip)
-        # THE SCAN THAT ACTUALLY SEES A WRITE-PATH REGRESSION (#207/#276).
-        # The first scan reads a freshly formatted volume nothing has
-        # written to yet; this one reads it after real file I/O, so it is
-        # the one that notices a $Bitmap or attribute table that only
-        # corrupts itself under use. It reports its exit code the same way
-        # the first scan does — `scan_exit` on this step's outputs — so
-        # the final gate can name which scan failed rather than inferring.
-        id: chkdsk_after
-        if: steps.chkdsk.outputs.scan_exit == '0'
-        shell: pwsh
-        continue-on-error: true
-        run: |
-          $letter = "${{ steps.mount.outputs.letter }}"
-          $log = "diag/chkdsk-scan-after-roundtrip.txt"
-          $proc = Start-Process -FilePath chkdsk.exe `
-            -ArgumentList "${letter}:","/scan" `
-            -NoNewWindow -PassThru -Wait `
-            -RedirectStandardOutput $log
-          Get-Content $log
-          $exit = $proc.ExitCode
-          "chkdsk-after-roundtrip exit: $exit" | Out-File diag/chkdsk-exit-after.txt
-          if ($exit -ne 0) {
-            Write-Host "::error::chkdsk /scan after the round-trip reported issues (exit $exit) — the volume was well-formed at creation and is not now"
-            "post-round-trip chkdsk /scan failed (exit $exit) — see diag/chkdsk-scan-after-roundtrip.txt" `
-              | Out-File $env:GITHUB_STEP_SUMMARY -Append
-          }
-          "scan_exit=$exit" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-      - name: Dismount
-        if: always()
-        shell: pwsh
-        run: |
-          Dismount-DiskImage -ImagePath "$pwd\wrapper.vhd" -ErrorAction SilentlyContinue | Out-Null
-      - name: Upload diagnostics
-        # Always upload — successful runs also benefit from having the
-        # baseline metadata captured for cross-commit comparison.
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ntfs-windows-diag-${{ github.run_id }}
-          path: diag/
-          if-no-files-found: warn
-      - name: Fail the job if chkdsk or the round-trip found issues
-        # We deferred failure earlier (continue-on-error) so the
-        # artifact upload always fires. Fail the job here once
-        # everything is captured.
-        #
-        # THE DEFERRAL HAS TO COLLECT EVERY VERDICT, NOT ONE (#207/#276).
-        # This read `steps.chkdsk.outputs.scan_exit` alone — the scan
-        # taken BEFORE any I/O. The round-trip's `throw` and the
-        # post-round-trip scan's exit code were written to diag/ and
-        # discarded, so a volume that is well-formed at creation and then
-        # returns wrong bytes, refuses a delete, or corrupts itself under
-        # file I/O produced a green tick. In release.yml that tick is the
-        # last thing between a tag and crates.io.
-        #
-        # A skipped step's `outcome` is `skipped`, not `success`, so when
-        # the first scan fails and the two later steps do not run, the
-        # clauses below all fire and the first one names the real cause.
-        # That is why the body reports each verdict rather than throwing
-        # a single message.
-        if: >-
-          steps.chkdsk.outputs.scan_exit != '0' ||
-          steps.roundtrip.outcome != 'success' ||
-          steps.chkdsk_after.outcome != 'success' ||
-          steps.chkdsk_after.outputs.scan_exit != '0'
-        shell: pwsh
-        run: |
-          $failures = @()
-          if ($env:scan_exit -ne '0') {
-            $failures += "chkdsk /scan (pre round-trip) exit code was $($env:scan_exit)"
-          }
-          if ($env:roundtrip_outcome -ne 'success') {
-            $failures += "round-trip stress outcome was $($env:roundtrip_outcome) (create + read + delete on the mounted volume)"
-          }
-          if ($env:chkdsk_after_outcome -ne 'success' -or $env:chkdsk_after_exit -ne '0') {
-            $failures += "chkdsk /scan (post round-trip) outcome was $($env:chkdsk_after_outcome), exit code '$($env:chkdsk_after_exit)'"
-          }
-          $failures | ForEach-Object { Write-Host "::error::$_" }
-          throw "Windows validation failed: $($failures -join '; ') — see uploaded diag/ artifact"
-        env:
-          scan_exit: ${{ steps.chkdsk.outputs.scan_exit }}
-          roundtrip_outcome: ${{ steps.roundtrip.outcome }}
-          chkdsk_after_outcome: ${{ steps.chkdsk_after.outcome }}
-          chkdsk_after_exit: ${{ steps.chkdsk_after.outputs.scan_exit }}
+    uses: ./.github/workflows/ci.yml
 
   crates-publish-gate:
-    needs: [crates-test, validate-windows]
+    needs: gate
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
@@ -561,20 +108,26 @@ jobs:
   # ---------------------------------------------------------------------------
   crates-publish:
     name: publish to crates.io
-    needs: [crates-test, validate-windows, crates-publish-gate]
+    needs: [gate, crates-publish-gate]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ${{ needs.crates-publish-gate.outputs.runner }}
     environment: release
+    # The only job with any write grant, because it is the only one that
+    # needs one: an OIDC token for crates.io trusted publishing and for
+    # signing the attestation, and the attestation store. Nothing else
+    # holds either, and the workflow as a whole grants no write.
     permissions:
       id-token: write
+      attestations: write
       contents: read
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
+      # jq reads the checksum crates.io serves for this version, below.
       - name: C toolchain for the gated runner
         if: runner.environment == 'self-hosted'
-        run: sudo apt-get update && sudo apt-get install -y build-essential
+        run: bash scripts/apt-ubuntu.sh build-essential jq
       - name: check out sibling repos
         # Replaces `submodules: recursive`. The pins live in chores.yml,
         # so CI and a developer's machine read the same declaration
@@ -641,6 +194,21 @@ jobs:
             "https://crates.io/api/v1/crates/$name/$version")"
           echo "crates.io answered $code for $name $version"
           if [ "$code" = 200 ]; then echo "already=true" >> "$GITHUB_OUTPUT"; else echo "already=false" >> "$GITHUB_OUTPUT"; fi
+
+      # PROVENANCE. A version on crates.io says nothing about where it was
+      # built, so the crate is packaged here, checked after the publish
+      # against the checksum crates.io serves, and only then attested. It is
+      # not attached here: this repository's release is made elsewhere, and
+      # the attestation is enough for `gh attestation verify` on the
+      # crates.io download itself. Packaged on every run, published or not,
+      # so a re-run of a tag whose publish succeeded but whose attestation
+      # did not can still finish the job. The same packaging
+      # `cargo publish` does, and cargo's archive is reproducible: the file
+      # `cargo publish` uploads is this one.
+      - name: package the crate
+        shell: bash
+        run: cargo package --no-verify
+
       - uses: rust-lang/crates-io-auth-action@bbd81622f20ce9e2dd9622e3218b975523e45bbe # v1.0.4
         if: steps.published.outputs.already != 'true'
         id: auth
@@ -658,6 +226,41 @@ jobs:
         # No --locked: publish rewrites the rust-fs-core path dep into its
         # registry version (0.3.x from crates.io), which --locked forbids.
         run: cargo publish
+
+      # Nothing is attested on trust: the file is compared with the
+      # checksum crates.io records for this version, so the attestation
+      # speaks for the crates.io download, not merely for a file that was
+      # on this runner. The index can trail the upload by a few seconds.
+      - name: the packaged crate is the one crates.io serves
+        if: steps.published.outputs.already != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="$(grep -m1 '^name = ' Cargo.toml | sed 's/name = //; s/"//g')"
+          version="$(grep -m1 '^version = ' Cargo.toml | sed 's/version = //; s/"//g')"
+          crate="target/package/$name-$version.crate"
+          local_sum="$(sha256sum "$crate" | cut -d' ' -f1)"
+          remote_sum=""
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            remote_sum="$(curl -sf "https://crates.io/api/v1/crates/$name/$version" \
+              -H 'User-Agent: release-workflow' | jq -r '.version.checksum')" && break
+            sleep 6
+          done
+          if [ "$local_sum" != "$remote_sum" ]; then
+            echo "::error::$crate is sha256 $local_sum but crates.io records ${remote_sum:-nothing} for $name $version; the file here is not the published one, so it is not attested"
+            exit 1
+          fi
+          echo "$crate is the crates.io download: sha256 $local_sum"
+
+      # The attestation is over the `.crate` this publish built, so a download
+      # is checked with `gh attestation verify <crate> --repo
+      # antimatter-studios/rust-fs-ntfs`, which names this workflow as its
+      # signer. A version already on crates.io packaged nothing here, so the
+      # step is skipped with the publish above.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: steps.published.outputs.already != 'true'
+        with:
+          subject-path: target/package/*.crate
 
   # ---------------------------------------------------------------------------
   # The command-line tools as a downloadable tarball, so they can be
@@ -688,13 +291,13 @@ jobs:
   # ---------------------------------------------------------------------------
   cli:
     name: the command-line tools
-    needs: [crates-test, validate-windows]
+    needs: gate
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
       id-token: write
       attestations: write
-    uses: antimatter-studios/rust-fs-core/.github/workflows/release-cli.yml@6d39ad1f2ba4695ea1cc17b2f5a0d4a02206c106 # v0.5.0
+    uses: antimatter-studios/rust-fs-core/.github/workflows/release-cli.yml@8363514b6564b271cd72a6c845c91e2e62f7e6d4 # v0.5.2
     with:
-      core-ref: v0.5.0
+      core-ref: v0.5.2
       toolchain: 1.95.0

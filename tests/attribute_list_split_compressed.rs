@@ -13,12 +13,13 @@
 //! are built from the format by hand, not by this crate's codec, and
 //! whole and ranged reads must return every one of them.
 
-mod common;
+use crate::common;
+use crate::common::fragment_free_space;
 
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::mkfs::format_filesystem;
-use fs_ntfs::{bitmap, data_runs, mft_io, read, write};
+use fs_ntfs::{data_runs, mft_io, read, write};
 use std::fs::File;
 use std::path::Path;
 
@@ -38,7 +39,7 @@ fn volume_with_a_listed_file(tag: &str) -> (String, u64) {
     let f = File::create(&img).expect("create image");
     f.set_len(VOL_SIZE).expect("set_len");
     drop(f);
-    let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
+    let mut io = common::UnsyncedIo::open_rw(Path::new(&img)).expect("open_rw");
     format_filesystem(&mut io, VOL_SIZE, CLUSTER, RECORD_SIZE, None, Some(1))
         .expect("format_filesystem");
     let rec = write::create_file_io(&mut io, "/", "f").expect("create /f");
@@ -48,7 +49,7 @@ fn volume_with_a_listed_file(tag: &str) -> (String, u64) {
         write::write_named_stream_io(&mut io, "/f", &format!("s{i}"), &[b'a' + i as u8; 120])
             .unwrap_or_else(|e| panic!("write /f:s{i}: {e}"));
     }
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    io.sync_now(33);
     assert!(
         read::read_attribute_value_if_present(&mut io, rec, AttrType::AttributeList, None)
             .expect("read /f's list")
@@ -58,55 +59,8 @@ fn volume_with_a_listed_file(tag: &str) -> (String, u64) {
     (img, rec)
 }
 
-/// The longest run of free clusters on the volume.
-fn longest_free_run(io: &mut PathIo) -> u64 {
-    let bm = bitmap::locate_bitmap_io(io).expect("locate $Bitmap");
-    let (mut lo, mut hi) = (0u64, bm.total_bits);
-    while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        let found = bitmap::find_free_run_io(io, &bm, mid, 0).expect("scan $Bitmap");
-        if found.is_some() {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    lo
-}
-
-/// Cut the volume's free space into one-cluster holes: `2 * HOLES`
-/// one-cluster files, every free run longer than one cluster filled by a
-/// file of its own, then every other one-cluster file unlinked.
 fn fragment_free_space(img: &str) {
-    let mut io = PathIo::open_rw(Path::new(img)).expect("open_rw");
-    let one = vec![0xC5u8; CLUSTER as usize];
-    for i in 0..2 * HOLES {
-        let name = format!("c{i}");
-        write::create_file_io(&mut io, "/", &name).expect("create a one-cluster file");
-        write::write_file_contents_io(&mut io, &format!("/{name}"), &one)
-            .expect("write a one-cluster file");
-    }
-    let mut fill = 0;
-    loop {
-        let longest = longest_free_run(&mut io);
-        if longest < 2 {
-            break;
-        }
-        let name = format!("fill{fill}");
-        write::create_file_io(&mut io, "/", &name).expect("create a filler");
-        write::write_file_contents_io(
-            &mut io,
-            &format!("/{name}"),
-            &vec![0x3Cu8; (longest * CLUSTER as u64) as usize],
-        )
-        .unwrap_or_else(|e| panic!("fill a free run of {longest} clusters: {e}"));
-        fill += 1;
-    }
-    for i in (1..2 * HOLES).step_by(2) {
-        write::unlink_io(&mut io, &format!("/c{i}")).expect("unlink a one-cluster file");
-    }
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
-    let longest = longest_free_run(&mut io);
+    let longest = fragment_free_space::fragment_free_space(img, HOLES, CLUSTER);
     assert!(
         longest < STREAM_CLUSTERS as u64,
         "the free space was not fragmented: a run of {longest} clusters holds the stream"

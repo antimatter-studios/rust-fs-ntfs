@@ -11,7 +11,7 @@
 //! must stay silent on volumes that are right: ours, and every volume
 //! Windows itself left in `test-disks/` after its own recovery.
 
-mod common;
+use crate::common;
 
 use std::path::Path;
 use std::process::Command;
@@ -231,13 +231,8 @@ fn a_run_past_the_last_cluster_is_found() {
 /// Unpack a `test-disks/` image to a scratch path.
 fn unpack(name: &str) -> String {
     let img = common::temp_image_path(format!("cluster_acct_{}", name.replace(['.', '-'], "_")));
-    let out = std::fs::File::create(&img).expect("create");
-    let status = Command::new("gzip")
-        .args(["-dc", &format!("test-disks/{name}.img.gz")])
-        .stdout(out)
-        .status()
-        .expect("run gzip");
-    assert!(status.success(), "decompress test-disks/{name}.img.gz");
+    common::unpack_gzip_sparse(format!("test-disks/{name}.img.gz"), &img)
+        .unwrap_or_else(|error| panic!("decompress test-disks/{name}.img.gz: {error}"));
     img
 }
 

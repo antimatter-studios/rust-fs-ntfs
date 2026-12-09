@@ -772,6 +772,11 @@ fn create_staged_copy(
 
 /// Copy the plan's `source_size` bytes of `from` into `file`, flush them and
 /// close it. `target` is the path the copy is for, which an error names.
+///
+/// `file` is new, so a block of zeroes is left as a hole: it reads as the
+/// same zeroes, and an image is mostly such blocks. A block one of the plan's
+/// writes touches is written whatever it holds, so the plan is applied to
+/// blocks the target already has.
 #[cfg(feature = "plan-file")]
 fn copy_source<T: BlockIo + ?Sized>(
     plan: &SavedPlan,
@@ -779,18 +784,46 @@ fn copy_source<T: BlockIo + ?Sized>(
     mut file: std::fs::File,
     target: &std::path::Path,
 ) -> Result<(), CopyRepairError> {
-    use std::io::Write;
+    use std::io::{Seek, SeekFrom, Write};
     let copy_err =
         |e: String| CopyRepairError::Io(format!("copy into '{}': {e}", target.display()));
+    let io_err = |e: std::io::Error| copy_err(e.to_string());
+    let planned = planned_blocks(plan);
+    file.set_len(plan.source_size).map_err(io_err)?;
     let mut chunk = vec![0u8; COPY_CHUNK];
     let mut at = 0;
+    // A 133 MiB partition is a few MiB of data in a hole. Writing every
+    // chunk made a dense target and paid 133 MiB for each copy; a chunk
+    // that reads as zeros is a hole in the source and is left as one here.
+    // The copy still reads every byte the source has, and the target still
+    // reads as the same image.
     while at < plan.source_size {
         let n = (plan.source_size - at).min(COPY_CHUNK as u64) as usize;
         from.read_exact_at(at, &mut chunk[..n]).map_err(copy_err)?;
-        file.write_all(&chunk[..n])
-            .map_err(|e| copy_err(e.to_string()))?;
+        // Blocks to write that follow each other go in one write.
+        let mut run = 0..0;
+        for start in (0..n).step_by(COPY_BLOCK) {
+            let end = (start + COPY_BLOCK).min(n);
+            let block = (at + start as u64) / COPY_BLOCK as u64;
+            if chunk[start..end].iter().any(|&byte| byte != 0) || planned.contains(&block) {
+                if run.end != start {
+                    run.start = start;
+                }
+                run.end = end;
+            }
+            if run.end > run.start && (run.end != end || end == n) {
+                file.seek(SeekFrom::Start(at + run.start as u64))
+                    .and_then(|_| file.write_all(&chunk[run.clone()]))
+                    .map_err(io_err)?;
+                run = 0..0;
+            }
+        }
         at += n as u64;
     }
+    // A last hole is not written by a seek, so the length is set
+    // explicitly; ``set_len`` does not allocate the blocks.
+    file.set_len(plan.source_size)
+        .map_err(|e| copy_err(e.to_string()))?;
     // The copy is durable before the first unit lands on it.
     file.sync_all().map_err(|e| copy_err(e.to_string()))
 }
@@ -828,6 +861,24 @@ fn sync_directory(_: &std::path::Path) -> std::io::Result<()> {
 #[cfg(feature = "plan-file")]
 const COPY_CHUNK: usize = 1 << 20;
 
+/// How much of a copy is zeroes before it is left as a hole. [`COPY_CHUNK`]
+/// is a multiple of it.
+#[cfg(feature = "plan-file")]
+const COPY_BLOCK: usize = 4096;
+
+/// The [`COPY_BLOCK`] blocks `plan`'s writes touch, by number.
+#[cfg(feature = "plan-file")]
+fn planned_blocks(plan: &SavedPlan) -> std::collections::HashSet<u64> {
+    let mut blocks = std::collections::HashSet::new();
+    for write in plan.units.iter().flat_map(|unit| &unit.writes) {
+        if let Some(last) = write.offset.checked_add(write.after.len() as u64) {
+            let first = write.offset / COPY_BLOCK as u64;
+            blocks.extend(first..last.min(plan.source_size).div_ceil(COPY_BLOCK as u64));
+        }
+    }
+    blocks
+}
+
 /// Apply `plan`'s units to `target` in order, each unit's writes in order
 /// and then a [`BlockIo::sync`]: a sync at every unit boundary and none
 /// inside a unit. A write or sync that fails stops the apply there and
@@ -843,6 +894,12 @@ const COPY_CHUNK: usize = 1 << 20;
 /// A target whose [`BlockIo::can_sync`] is false is refused before any
 /// write or flush, because the unit boundaries require ordered writes
 /// (#518). This also applies to an empty plan.
+///
+/// FOR A NEW COPY ONLY, as [`copy_repair`] makes one. It cannot tell a copy
+/// from the volume itself, and keeps no journal to resume from: repair a
+/// volume in place with `repair_journal::apply_in_place`. A target that
+/// reads as a volume Windows is hibernated on is refused before any write;
+/// one that cannot be searched for that is not, unlike there.
 #[cfg(feature = "plan-file")]
 pub fn apply_plan_units<T: BlockIo + ?Sized>(
     plan: &SavedPlan,
@@ -856,6 +913,9 @@ pub fn apply_plan_units<T: BlockIo + ?Sized>(
         ));
     }
     check_device_identity(plan, target).map_err(CopyRepairError::Target)?;
+    if let Err(e) = crate::fsck::refuse_known_hibernated_io(target, "applying the plan") {
+        return Err(CopyRepairError::Io(e.to_string()));
+    }
     for (u, unit) in plan.units.iter().enumerate() {
         check_unit_on_device(plan, u, target).map_err(CopyRepairError::Target)?;
         for (w, write) in unit.writes.iter().enumerate() {

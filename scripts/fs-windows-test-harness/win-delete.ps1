@@ -47,8 +47,9 @@ New-Item -ItemType Directory -Path $Diag -Force | Out-Null
 
 $Vhd = Get-VhdPathFor -ImagePath $ImagePath
 
+$opFailed = $false
 try {
-    $state = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag
+    $state = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag -Disposable:(-not $KeepImageBool)
     $letter = Mount-VhdAndGetLetter -Vhd $state.Vhd
 
     $target = "${letter}:\$relPath"
@@ -61,6 +62,9 @@ try {
     }
 
     exit 0
+} catch {
+    $opFailed = $true
+    throw
 } finally {
-    Dismount-VhdAndCleanup -Vhd $Vhd -ImagePath $ImagePath -KeepImage $KeepImageBool
+    Dismount-VhdAndCleanup -OperationFailed $opFailed -Vhd $Vhd -ImagePath $ImagePath -KeepImage $KeepImageBool
 }

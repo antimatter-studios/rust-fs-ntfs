@@ -17,7 +17,7 @@
 //! fsutil's `NextUsn` is a floor, and its records are the journal's records
 //! below that floor, exactly.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::PathIo;
 use fs_ntfs::mkfs::format_filesystem;

@@ -1,7 +1,7 @@
 //! large-file fixture: 8 MB file with marker bytes at each MB boundary.
 //! Verifies the non-resident $DATA read path across multiple data runs.
 
-mod common;
+use crate::common;
 
 use ntfs::{NtfsAttributeType, NtfsReadSeek};
 

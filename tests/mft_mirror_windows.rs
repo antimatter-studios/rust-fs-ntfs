@@ -18,7 +18,7 @@ const IMAGE: &str = "test-disks/ntfs-salvage-streams.img";
 const REPORT: &str = "test-disks/ntfs-salvage-streams.tsv";
 const PROVIDER: &str = "test-disks/build-windows-salvage-stream-fixtures.ps1";
 
-mod common;
+use crate::common;
 
 /// The image file read a span at a time, damage laid over it in memory.
 type Image = common::PatchedImage;

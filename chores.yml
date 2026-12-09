@@ -55,15 +55,18 @@ vars:
   # equal. Cargo.toml, Cargo.lock and fuzz/Cargo.lock take the registry
   # rust-fs-core at the same version; no build here path-depends on this
   # checkout, which supplies the family scripts.
-  FS_CORE_REF: v0.5.0
+  FS_CORE_REF: v0.5.2
 
   # The Windows-VM test harness. Not a cargo dependency — a tool this
   # repo's scripts invoke — so nothing but this pin governs which
   # version runs the matrix.
   #
-  # v4.4.0 is the release whose persistent QEMU guest (scripts/local-vm.py)
-  # is the local Windows VM; the vm:* tasks below run it in place.
-  HARNESS_REF: v4.4.0
+  # `latest` is the harness's moving tag: each harness release moves it,
+  # and this repo follows it rather than pinning a release (the persistent
+  # QEMU guest, scripts/local-vm.py, arrived in v4.4.0; the vm:* tasks below
+  # run it in place). Anything that caches on this ref keys on the commit
+  # `latest` resolves to, never on the word.
+  HARNESS_REF: latest
 
   # The Linux test VM (fs-linux-test-harness): where Linux's own ntfs3
   # mounts what this crate writes, `chore test:kernel` (#486). Not a cargo
@@ -87,7 +90,15 @@ vars:
   # guest run gets a private disk-backed temporary directory.
   # v0.11.1: ci-setup-linux.sh leaves an already read-write /dev/kvm alone,
   # so a runner with no udev daemon passes setup.
-  LINUX_HARNESS_REF: v0.11.1
+  # v0.11.2: a run profile's preparation waits for a slow QEMU exit instead
+  # of forcing the guest down and refusing the profile.
+  # v0.12.0: runner setup refreshes only the Ubuntu and HashiCorp package
+  # indexes, so another vendor's outage cannot block installing the VM host.
+  # latest: follow the harness's moving tag (v0.13.0 at the switch), never a
+  # per-release pin. Keep the install-virtiofsd action refs in
+  # .github/workflows in sync. A cache keyed on the harness must use the
+  # resolved commit, not this word.
+  LINUX_HARNESS_REF: latest
 
   # The in-house VHD writer (rust-img-vhd) the Windows jobs build to wrap
   # a raw image for Windows. Not a cargo dependency, so this is the only
@@ -148,6 +159,260 @@ lifecycle:
     - '[ ! -x ../fs-linux-test-harness/scripts/vm.sh ] || ../fs-linux-test-harness/scripts/vm.sh reap'
 
 tasks:
+  prove:
+    desc: Run the Linux CI tiers in order and report every result with its log
+    cmds:
+      - >-
+        bash scripts/prove.sh
+        --not-covered "*-gate: GitHub runner selection"
+        --not-covered "changes: GitHub event and diff classification"
+        --not-covered "ci-ok: GitHub job aggregation"
+        --not-covered "test-linux-arm64: native arm64 tiers require an arm64 Linux host"
+        --not-covered "box-cache: GitHub cache maintenance for the VM box"
+        --not-covered "validate-mkfs-windows: verdict over the Windows matrix job"
+        --not-covered "op-sequence-chkdsk: Windows chkdsk grading requires Windows"
+        --not-covered "windows-native-read-fixtures: Windows-authored fixtures require Windows"
+        --not-covered "windows-4kn-fixture: Windows 4Kn fixtures require Windows"
+        --not-covered "validate-mkfs-windows-run: the Windows matrix requires Windows"
+        --not-covered "cargo-cache: GitHub cache seeding, which builds but runs no test"
+        lint clippy test:logfile-oracle test:scripts test:pwsh-scripts test:unit
+        test:repair-journal test:mkfs test:repair-plan-copy test:op-sequence-models
+        test:op-sequence-oracle check:op-sequence-samples test:unit:debug build:darwin-cross
+        test:readonly-file-name test:python-abi test:python-volume-info-windows
+        test:interrupted-bootstrap test:ignored test:suite test:integration-oracles test:asan
+        test:kernel test:staged-cli test:cli:host test:cli:oracle check:semver
+
+  test:staged-cli:
+    desc: Build and test the command-line tools from this checkout
+    cmds:
+      - task: cli:install
+      - 'PATH="$(scripts/cli-install.sh --print-bin-dir):$PATH" "{{.CHORE_EXE}}" test:cli'
+
+  clippy:
+    desc: 'Clippy on the host and the Windows target, as test-linux-x64 runs them'
+    deps: [siblings:gate]
+    cmds:
+      - |
+        bash ../rust-fs-core/scripts/tier.sh --refuse-skips clippy -- cargo clippy --locked --all-targets --features cli,harness -- -D warnings
+      - |
+        rustup target add x86_64-pc-windows-msvc
+        mv tmp/logs/clippy.log tmp/logs/clippy-host.log
+        bash ../rust-fs-core/scripts/tier.sh --refuse-skips clippy -- cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets --features cli,harness -- -D warnings
+
+  test:logfile-oracle:
+    desc: 'The independent $LogFile decoder: its tests, licences and formatting'
+    deps: [siblings:gate]
+    env:
+      CARGO_BUILD_JOBS: '2'
+    cmds:
+      - |
+        nice -n 10 cargo test --locked --manifest-path scripts/logfile-record-oracle/Cargo.toml --test physical_position -- --nocapture
+      - |
+        nice -n 10 cargo test --locked --manifest-path scripts/logfile-record-oracle/Cargo.toml --test raw_location -- --nocapture
+      - |
+        cargo deny --all-features check
+      - |
+        cargo deny --manifest-path scripts/logfile-record-oracle/Cargo.toml check licenses
+        cargo fmt --manifest-path scripts/logfile-record-oracle/Cargo.toml --check
+
+  test:pwsh-scripts:
+    desc: 'The PowerShell script tests test-linux-x64 runs (needs pwsh)'
+    deps: [siblings:gate]
+    cmds:
+      - |
+        pwsh -NoProfile -File tests/scripts/capture-chkdsk.ps1
+      - |
+        pwsh -NoProfile -File tests/scripts/windows-format-geometry.ps1
+      - |
+        pwsh -NoProfile -File tests/scripts/sync-vhd-order.ps1
+      - |
+        pwsh -NoProfile -File tests/scripts/quota-owner-usage.ps1
+      - |
+        pwsh -NoProfile -File tests/scripts/windows-fixture-phases.ps1
+
+  test:op-sequence-models:
+    desc: 'The operation model, generator, readback and fuzz-corpus tiers, with their floors'
+    deps: [siblings:gate]
+    cmds:
+      - |
+        # Reuse the measured fixture-free budget, keeping a distinct log.
+        read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
+        bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
+          op-sequence-reference-model op-sequence-reference-model "$lines" "$bytes" -- \
+          cargo test --profile test-opt --locked --test main -- op_sequence_reference_model::
+        n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/op-sequence-reference-model.log | awk '{s+=$4} END{print s+0}')
+        # Eight declared contracts in #680, #731's named streams and #732's
+        # EAs; zero selected is never a pass.
+        test "$n" -ge 10 || { echo "::error::model contracts: $n executed, floor 10"; exit 1; }
+      - |
+        read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
+        bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
+          op-sequence-generator op-sequence-generator "$lines" "$bytes" -- \
+          cargo test --profile test-opt --locked --test main -- op_sequence_generator::
+        n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/op-sequence-generator.log | awk '{s+=$4} END{print s+0}')
+        # Eight declared fixture-free contracts in #681, #684's pin format,
+        # #731's stream opcodes and #732's EA opcodes, on every host leg,
+        # #1024's input geometry and #1025's refused geometry.
+        test "$n" -ge 13 || { echo "::error::generator contracts: $n executed, floor 13"; exit 1; }
+      - |
+        read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
+        bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
+          op-sequence-readback op-sequence-readback "$lines" "$bytes" -- \
+          cargo test --profile test-opt --locked --test main -- op_sequence_readback::
+        n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/op-sequence-readback.log | awk '{s+=$4} END{print s+0}')
+        # Four original seeds, four declared #682 image-harness contracts,
+        # #683's corpus replay, #684's three shrink and capture contracts,
+        # #731's named-stream case, #732's EA case and #1025's refused
+        # geometry. #1026 adds four fixed cluster/record boundary replays
+        # and the contract that every committed seed names its geometry.
+        # #1031 adds the refusals-by-operation-and-reason case.
+        test "$n" -ge 21 || { echo "::error::readback contracts: $n executed, floor 21"; exit 1; }
+      - |
+        read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
+        bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
+          fuzz-coverage fuzz-coverage "$lines" "$bytes" -- \
+          cargo test --profile test-opt --locked --features cli,harness --test fuzz_decoders \
+            the_gate_covers_every_explorer_target -- --exact
+        grep -Fxq 'test the_gate_covers_every_explorer_target ... ok' tmp/logs/fuzz-coverage.log
+
+  check:op-sequence-samples:
+    desc: 'The retained operation samples are complete'
+    deps: [siblings:gate]
+    cmds:
+      - |
+        bash scripts/check-op-sequence-samples.sh
+
+  build:darwin-cross:
+    desc: 'Cross-build the library for aarch64-apple-darwin'
+    deps: [siblings:gate]
+    cmds:
+      - |
+        rustup target add aarch64-apple-darwin
+      - |
+        cargo build --locked --release --lib --target aarch64-apple-darwin
+
+  test:readonly-file-name:
+    desc: 'The readonly file-name test, through the suite tier'
+    deps: [siblings:gate]
+    env:
+      CARGO_TERM_COLOR: 'never'
+    cmds:
+      - |
+        mkdir -p tmp/logs
+        sha256sum tests/field_exhaustion_fn.rs > tmp/logs/readonly-test.sha256
+
+        bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- \
+          nice -n 10 cargo test --profile test-opt --locked --features cli,harness \
+          --test main -- field_exhaustion_fn::readonly_attribute_reflected_in_file_name --exact --nocapture
+        grep -Fxq 'test readonly_attribute_reflected_in_file_name ... ok' tmp/logs/suite.log
+        grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' tmp/logs/suite.log
+        sha256sum --check tmp/logs/readonly-test.sha256
+
+  test:python-abi:
+    desc: 'The Python client and C ABI probes against the Windows-recovered fixture (needs ntfs-3g, cc)'
+    deps: [siblings:gate]
+    env:
+      CARGO_BUILD_JOBS: '2'
+    cmds:
+      - |
+        python3 -m unittest -v tests/python/test_ci_gate.py
+      - |
+        python3 -m unittest -v tests/python/test_record_binding.py
+      - |
+        cargo rustc --profile test-opt --lib --crate-type cdylib
+      - |
+        cc -std=c11 -Wall -Werror -Iinclude tests/python/abi_volume_info.c -Ltarget/test-opt -lfs_ntfs -Wl,-rpath,"$PWD/target/test-opt" -o target/abi_volume_info
+      - |
+        gunzip -c test-disks/windows-interrupted-1.recovered.img.gz > target/python-abi.img
+      - |
+        python3 -m unittest -v tests/python/test_volume_info.py
+      - |
+        cc -std=c11 -Wall -Werror -Iinclude tests/python/abi_dir_listing.c -Ltarget/test-opt -lfs_ntfs -Wl,-rpath,"$PWD/target/test-opt" -o target/abi_dir_listing
+      - |
+        python3 -m unittest -v tests/python/test_dir_listing.py
+
+  test:python-volume-info-windows:
+    desc: 'The Python and C directory callers against the Windows-authored images'
+    deps: [siblings:gate]
+    env:
+      CARGO_BUILD_JOBS: '2'
+    cmds:
+      - |
+        cargo rustc --profile test-opt --lib --crate-type cdylib
+      - |
+        bash scripts/sparse-fixtures.sh test-disks
+      - |
+        python3 -m unittest -v tests/python/test_volume_info_windows.py
+      - |
+        cc -std=c11 -Wall -Werror -Iinclude tests/python/abi_dir_listing.c -Ltarget/test-opt -lfs_ntfs -Wl,-rpath,"$PWD/target/test-opt" -o target/abi_dir_listing
+      - |
+        python3 tests/python/test_dir_listing_windows.py
+
+  test:interrupted-bootstrap:
+    desc: 'The interrupted-bootstrap fixture guards (needs pwsh)'
+    deps: [siblings:gate]
+    cmds:
+      - |
+        bash tests/scripts/windows-4kn-fixture-phases.sh
+      - |
+        python3 scripts/check-interrupted-bootstrap.py
+      - |
+        python3 tests/interrupted_bootstrap_guard.py
+      - |
+        original=$(python3 -c 'import json; print(json.load(open("test-disks/windows-interrupted-bootstrap.json"))["original_commit"])')
+        git fetch --no-tags --depth=1 origin "$original"
+      - |
+        python3 tests/interrupted_bootstrap_preservation.py
+      - |
+        ./tests/scripts/scrub-bootstrap.ps1
+
+  test:integration-oracles:
+    desc: 'The integration job beside the suite: fixtures, $LogFile comparisons and the outcome list'
+    deps: [siblings:gate]
+    env:
+      CARGO_BUILD_JOBS: '2'
+    cmds:
+      - |
+        bash test-disks/build-ntfs-feature-images.sh
+      - |
+        bash scripts/sparse-fixtures.sh test-disks
+      - |
+        nice -n 10 cargo test --locked --manifest-path scripts/logfile-record-oracle/Cargo.toml --target-dir tmp/logfile-record-oracle/target --test checkpoint_identity
+        bash scripts/compare-logfile-record-type.sh
+      - |
+        bash scripts/compare-logfile-native-metadata.sh
+      - |
+        python3 scripts/test-outcomes.py list tmp/logs/suite.log tmp/logs/suite-outcomes.tsv
+
+  test:asan:
+    desc: 'Unit tests under AddressSanitizer on the pinned nightly'
+    deps: [siblings:gate]
+    env:
+      CARGO_BUILD_JOBS: '2'
+      ASAN_TOOLCHAIN: 'nightly-2026-09-01'
+    cmds:
+      - |
+        bash ../rust-fs-core/scripts/tier.sh --refuse-skips asan -- cargo "+$ASAN_TOOLCHAIN" test --profile test-opt --locked --lib \
+          --target x86_64-unknown-linux-gnu
+        # A floor on an ADVISORY job, which is not a contradiction. This job
+        # cannot gate a merge (it is not in .github-guard's required set),
+        # so the only thing it produces is a signal a human reads -- and a
+        # signal that reads green because it sanitized nothing is worse
+        # than no signal.
+        # ASan needs a nightly toolchain, `-Zsanitizer=address` and an
+        # explicit `--target`; every one of those can stop selecting tests
+        # without stopping the job.
+        #
+        # Measured 2026-09-17 from run 34985102618 (job 104435065061): 637
+        # executed, the same `--lib` set the stable legs run. Previous
+        # floor 601 plus two #816, one #817, one #821, one #822, one #1040 and one #1043 contracts is 608.
+        n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/asan.log | awk '{s+=$4} END{print s+0}')
+        echo "tests executed under ASan: $n (floor 608)"
+        if [ "$n" -lt 608 ]; then
+            echo "::error::only $n tests executed under ASan, floor is 608 -- 637 ran on 2026-09-17 in run 34985102618, plus the directory-stream contract in #815 and two directory-index contracts in #816 and one fold-back contract in #817 and one entry-identity contract in #821 and one unlisted-extension contract in #822 and one self-entry contract in #1040 and one type-order contract in #1043, and a run that executes less than that sanitized nothing rather than passed"
+            exit 1
+        fi
+
   staticlib:
     desc: Build the static library and its headers into this crate's dist/
     # NO `out` ARGUMENT, deliberately. A library does not write into its
@@ -190,7 +455,10 @@ tasks:
       - 'rustup target add {{.TRIPLE}}'
       - 'cargo build --release --target {{.TRIPLE}}'
       - 'mkdir -p "{{.OUT}}/include"'
-      - 'cp target/{{.TRIPLE}}/release/lib{{.LIBNAME}}.a "{{.OUT}}/lib{{.LIBNAME}}.a"'
+      # From the directory cargo actually built into: $CARGO_TARGET_DIR when
+      # set, target/ otherwise. A fixed target/ path would stage a stale
+      # library, or fail, whenever the caller redirects cargo's output (#1282).
+      - 'cp "${CARGO_TARGET_DIR:-target}/{{.TRIPLE}}/release/lib{{.LIBNAME}}.a" "{{.OUT}}/lib{{.LIBNAME}}.a"'
       - 'cp include/{{.LIBNAME}}.h "{{.OUT}}/include/{{.LIBNAME}}.h"'
       # Shipping fs_core.h is ours: the header we emit #includes it, so a
       # consumer handed only fs_ntfs.h cannot compile.
@@ -265,12 +533,18 @@ tasks:
             # Already there? Say nothing. This task runs before every
             # build, and a line of output per sibling per invocation is
             # noise that trains people to stop reading it.
+            # A moving tag: refresh the local copy first, or a stale tag
+            # reads as "already there" (a plain fetch never moves a tag).
+            if [ "$ref" = latest ]; then
+              git -C "$dir" fetch --quiet origin '+refs/tags/latest:refs/tags/latest'
+            fi
             if [ "$(git -C "$dir" rev-parse HEAD)" = "$(git -C "$dir" rev-parse "$ref^{commit}" 2>/dev/null || echo x)" ]; then
               continue
             fi
 
             echo "siblings: moving $name to $ref"
-            git -C "$dir" fetch --quiet --tags origin
+            # --force: a moving tag such as `latest` must be allowed to move here too.
+            git -C "$dir" fetch --quiet --force --tags origin
             git -C "$dir" checkout --quiet "$ref"
           done
 
@@ -450,11 +724,11 @@ tasks:
     cmds: [scripts/vm.sh exec -- bash scripts/setup-windows-vm.sh]
 
   vm:down:
-    desc: Shut the Windows test VM down cleanly, and wait for QEMU to exit
+    desc: Shut down the Windows test VM (pass -- --save to keep guest changes)
     silent: true
-    timeout: 5m
+    timeout: 15m
     deps: [siblings:gate]
-    cmds: [scripts/vm.sh down]
+    cmds: ['scripts/vm.sh down {{.CLI_ARGS}}']
 
   lint:
     desc: Formatting and clippy, exactly as CI runs them
@@ -508,7 +782,7 @@ tasks:
     # because ci-ok takes its runner from it).
     # A job added to ci.yml goes into ci-ok's needs, or here with a reason.
     cmds:
-      - "CI_GATE_NON_GATING='asan asan-gate box-cache box-cache-gate validate-mkfs-windows validate-mkfs-windows-gate ci-ok-gate' bash ../rust-fs-core/scripts/ci-gate.sh"
+      - "CI_GATE_NON_GATING='asan asan-gate box-cache box-cache-gate validate-mkfs-windows validate-mkfs-windows-gate ci-ok-gate' bash scripts/check-ready-ci-gate.sh"
 
   build:
     desc: Debug build
@@ -538,19 +812,22 @@ tasks:
     desc: Fixture-free repair journal framing and torn-tail tests
     deps: [siblings:gate]
     cmds:
-      - bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features plan-file --test repair_journal
+      - |-
+        bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features plan-file --test main -- repair_journal::
 
   test:repair-plan-copy:
     desc: Fixture-free copy-repair tests
     deps: [siblings:gate]
     cmds:
-      - bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features cli,harness --test repair_plan_copy
+      - |-
+        bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features cli,harness --test main -- repair_plan_copy::
 
   test:undo-index-compare:
     desc: Undo index observer sizing against a Windows-authored index block
     deps: [siblings:gate]
     cmds:
-      - bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --locked --test undo_index_compare
+      - |-
+        bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --locked --test main -- undo_index_compare::
 
   test:unit:debug:
     desc: 'Unit tests (src/), debug, overflow checks armed -- ci.yml "unit tests (debug, ...)"'
@@ -566,7 +843,8 @@ tasks:
     desc: 'The two fixture-free integration files -- ci.yml "fixture-free integration tests"'
     deps: [siblings:gate]
     cmds:
-      - bash ../rust-fs-core/scripts/tier.sh --refuse-skips mkfs -- cargo test --profile test-opt --locked --features cli,harness --test mkfs_roundtrip --test mkfs_bin_smoke
+      - |-
+        bash ../rust-fs-core/scripts/tier.sh --refuse-skips mkfs -- cargo test --profile test-opt --locked --features cli,harness --test main -- mkfs_roundtrip:: mkfs_bin_smoke::
 
   test:suite:
     desc: 'Every unit and integration test, test-opt -- ci.yml "full suite"'
@@ -589,9 +867,10 @@ tasks:
     # A harness session: this run detaches when cargo ends, however it ends,
     # while the shared guest stays up for the next consumer. The
     # floor fails a run that built no kernel test, which `cargo test` would
-    # report as a green `0 passed`.
+    # report as a green `0 passed`. One test at a time: the mounts take turns
+    # anyway, and the guest CI gives them is small.
     cmds:
-      - bash ../rust-fs-core/scripts/tier.sh --refuse-skips kernel -- ../fs-linux-test-harness/scripts/vm.sh session cargo test --profile test-opt --locked --features cli,harness,kernel --test kernel_ntfs3
+      - bash ../rust-fs-core/scripts/tier.sh --refuse-skips kernel -- ../fs-linux-test-harness/scripts/vm.sh session cargo test --profile test-opt --locked --features cli,harness,kernel --test kernel_ntfs3 -- --test-threads=1
       - bash ../rust-fs-core/scripts/test-floor.sh kernel 6
 
   test:
@@ -714,10 +993,12 @@ tasks:
     # mkdir --parents scenario (#647); 29 with truncate (#655);
     # 30 with positioned writes (#656); 31 with import (#1079); 34, the
     # group's count, with the object ID, timestamp and security id
-    # scenarios (#1065).
+    # scenarios (#1065); 36, the group's exact count, so a smaller earlier
+    # floor cannot pass for the full receipt (#1403 INFRA-02).
+    # tests/scripts/cli-host-harness-build.sh holds it to the group's size.
     deps: [build:cli, cli:install]
     cmds:
-      - 'bash ../rust-fs-core/scripts/tier.sh --refuse-skips cli-host -- python3 scripts/fs-windows-test-harness/run-host-steps --group cli --floor 34'
+      - 'bash ../rust-fs-core/scripts/tier.sh --refuse-skips cli-host -- python3 scripts/fs-windows-test-harness/run-host-steps --group cli --floor 36'
 
   test:ignored:
     desc: 'The #[ignore]d tests: known defects, run so a fix cannot go unnoticed'

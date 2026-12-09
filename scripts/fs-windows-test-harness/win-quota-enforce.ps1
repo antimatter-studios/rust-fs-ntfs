@@ -70,8 +70,9 @@ New-Item -ItemType Directory -Path $Diag -Force | Out-Null
 $Vhd = Get-VhdPathFor -ImagePath $ImagePath
 $report = "$Diag\quota-enforce.txt"
 
+$opFailed = $false
 try {
-    $state = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag
+    $state = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag -Disposable:(-not $KeepImageBool)
     $letter = Mount-VhdAndGetLetter -Vhd $state.Vhd
 
     $out = & fsutil.exe quota enforce "${letter}:" 2>&1
@@ -169,8 +170,9 @@ try {
                 "$accepted of $toWrite bytes accepted, length $lengthAfter, usage $usedBefore -> $usedAfter")
     exit 0
 } catch {
+    $opFailed = $true
     [Console]::Error.WriteLine("win-quota-enforce: $($_.Exception.Message)")
     exit 1
 } finally {
-    Dismount-VhdAndCleanup -Vhd $Vhd -ImagePath $ImagePath -KeepImage $KeepImageBool
+    Dismount-VhdAndCleanup -OperationFailed $opFailed -Vhd $Vhd -ImagePath $ImagePath -KeepImage $KeepImageBool
 }

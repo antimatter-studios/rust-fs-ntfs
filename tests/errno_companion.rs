@@ -2,7 +2,7 @@
 
 #![allow(unused_unsafe)]
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::mkfs::format_filesystem;
@@ -24,7 +24,7 @@ const EIO: i32 = 5;
 
 fn working_copy(tag: &str) -> String {
     let dst = common::temp_image_path(format!("errno_{tag}"));
-    std::fs::copy(BASIC_IMG, &dst).expect("copy");
+    common::copy_sparse(BASIC_IMG, &dst).expect("copy");
     dst
 }
 

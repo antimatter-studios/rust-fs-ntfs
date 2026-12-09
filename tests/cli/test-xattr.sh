@@ -8,7 +8,7 @@ printf content | fs.ntfs "$img" write /plain >/dev/null 2>&1
 check "write made a file" test $? -eq 0
 fs.ntfs "$img" mkdir /dir >/dev/null 2>&1
 check "mkdir made a directory" test $? -eq 0
-cp "$img" "$SANDBOX/before.img"
+copy_image "$img" "$SANDBOX/before.img"
 for item in /plain /PLAIN /dir /; do
     fs.ntfs "$img" xattr "$item" >"$SANDBOX/out" 2>"$SANDBOX/err"
     check "xattr $item succeeds" test $? -eq 0
@@ -47,7 +47,7 @@ for args in '' '/plain -o dest' '/plain user.a extra'; do
 done
 dd if=/dev/zero of="$SANDBOX/disk.img" bs=4096 count=1 2>/dev/null
 cat "$img" >>"$SANDBOX/disk.img"
-cp "$SANDBOX/disk.img" "$SANDBOX/disk-before.img"
+copy_image "$SANDBOX/disk.img" "$SANDBOX/disk-before.img"
 fs.ntfs "$SANDBOX/disk.img" xattr --offset 4096 /plain >"$SANDBOX/out" 2>"$SANDBOX/err"
 check "xattr honors the device offset" test $? -eq 0
 jq_check "offset listing is empty" '. == []' "$SANDBOX/out"

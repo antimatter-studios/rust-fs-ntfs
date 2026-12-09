@@ -6,6 +6,9 @@
 //! goes through `mft_io::update_mft_record` which handles USA fixup
 //! and `fsync`. The mutator closures here use [`attr_io`] to locate
 //! attributes without touching upstream.
+//!
+//! The functions that take a path check the volume first. The `_io` functions
+//! do not: call [`crate::fsck::refuse_hibernated_io`] or mount first.
 
 use crate::attr_io::{self, AttrType};
 use crate::bitmap;
@@ -405,7 +408,7 @@ fn security_id_is_defined_io<T: BlockIo + ?Sized>(
             .map_err(|e| e.context("reading $Secure:$SII"))?;
     if has_blocks {
         let ia = idx_block::load_index_io(io, SECURE_RECORD, crate::mkfs::stream::SII)?;
-        for vcn in ia.allocated_block_vcns() {
+        for vcn in ia.tree_block_vcns(io)? {
             let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
             index_io::collect_view_indx_block_keys(&block, &mut keys)?;
         }
@@ -531,7 +534,7 @@ fn set_entry_readonly_io<T: BlockIo + ?Sized>(
         });
     }
     let ia = idx_block::load_for_directory_io(io, parent)?;
-    for vcn in ia.allocated_block_vcns() {
+    for vcn in ia.tree_block_vcns(io)? {
         let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
         if index_io::find_entry_in_indx_block(&block, name, Some(upcase))?.is_some() {
             return idx_block::update_indx_block_io(io, &ia, vcn, |node| {
@@ -604,13 +607,17 @@ pub fn set_file_attributes_by_record_number_io<T: BlockIo + ?Sized>(
 // Content rewrite (non-resident $DATA, size-preserving)
 // ---------------------------------------------------------------------------
 
-/// Rewrite bytes inside the existing logical range of a non-resident
-/// `$DATA` attribute. Does not extend the file; does not touch
-/// compressed or sparse-range bytes (those require W2 machinery).
+/// Write `data` at `offset` in a file's unnamed `$DATA`, as `pwrite` does.
+/// The stream may be resident, non-resident or reached through an
+/// `$ATTRIBUTE_LIST`. A write past the end extends the file, and a gap reads
+/// as zeros. A resident value is promoted when it outgrows its record.
 ///
-/// `offset` is a byte offset within the file's logical data; `data` is
-/// written starting there. Returns the number of bytes written on
-/// success. A zero-length write to a file that exists is a no-op.
+/// Refuses a compressed or encrypted stream. A non-resident write into a
+/// sparse hole is an error.
+///
+/// `offset` is a byte offset within the file's logical data. Returns the
+/// number of bytes written on success. A zero-length write to a file that
+/// exists is a no-op.
 pub fn write_at(image: &Path, file_path: &str, offset: u64, data: &[u8]) -> Result<u64, Error> {
     // Still a read-only open for a write of nothing (#218), but the file
     // it names has to be there (#1168).
@@ -729,7 +736,9 @@ fn nonresident_data_size_io<T: BlockIo + ?Sized>(io: &mut T, rec: u64) -> Result
         .ok_or_else(|| Error::io("unnamed $DATA has no non-resident data size"))
 }
 
-/// See [`write_at`]. Takes a record number instead of a path.
+/// Like [`write_at`], by record number, but only inside the current length
+/// of a non-resident `$DATA`: it neither extends the file nor accepts a
+/// resident stream (a zero-length write is still a no-op).
 pub fn write_at_by_record_number(
     image: &Path,
     record_number: u64,
@@ -1276,13 +1285,17 @@ pub fn truncate_by_record_number_io<T: BlockIo + ?Sized>(
 /// `initialized_length` mechanism: we leave `initialized_length`
 /// where it was so readers zero-fill the tail.
 ///
-/// **Limits in this MVP:**
+/// By path, a resident value is resized as [`truncate`] resizes it, and
+/// promoted when it outgrows its record. A compressed, encrypted or sparse
+/// non-resident stream is refused.
+///
+/// **Limits:**
 /// * One contiguous allocation only. If the volume doesn't have a
 ///   contiguous free run large enough, returns an error — the caller
 ///   can retry with a smaller `new_size` or `fsck`.
-/// * The new mapping-pairs must fit within the existing attribute
-///   header's reserved space (we don't shift following attributes —
-///   that's W2.1 work). Most grows need 0 or 1 extra encoded bytes.
+/// * The new mapping-pairs must fit the MFT record. The attribute grows
+///   inside the record to hold them, and only a record with no room left
+///   refuses.
 pub fn grow_nonresident(image: &Path, file_path: &str, new_size: u64) -> Result<u64, Error> {
     let mut io = open_for_write(image)?;
     grow_nonresident_io(&mut io, file_path, new_size)
@@ -1716,7 +1729,7 @@ fn rename_same_length_unstamped_io<T: BlockIo + ?Sized>(
         }
         if ir_flags & index_io::IH_FLAG_HAS_SUBNODES != 0 {
             let ia = idx_block::load_for_directory_io(io, parent_rec)?;
-            for vcn in ia.allocated_block_vcns() {
+            for vcn in ia.tree_block_vcns(io)? {
                 let blk = idx_block::read_indx_block_io(io, &ia, vcn)?;
                 let own_here =
                     index_io::find_entry_in_indx_block(&blk, &current_basename, Some(&upcase))?;
@@ -1792,7 +1805,7 @@ fn rename_same_length_unstamped_io<T: BlockIo + ?Sized>(
         // Linear scan of allocated INDX blocks.
         let ia = idx_block::load_for_directory_io(io, parent_rec)?;
         let mut patched = false;
-        for vcn in ia.allocated_block_vcns() {
+        for vcn in ia.tree_block_vcns(io)? {
             let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
             if let Some(entry) =
                 index_io::find_entry_in_indx_block(&block, &current_basename, Some(&upcase))?
@@ -1923,7 +1936,7 @@ fn fold_listed_directory_index_io<T: BlockIo + ?Sized>(
     if !retain(root)? {
         return Ok(false);
     }
-    for vcn in ia.allocated_block_vcns() {
+    for vcn in ia.tree_block_vcns(io)? {
         let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
         if !retain(index_io::parse_indx_node_of(
             &block,
@@ -1998,7 +2011,7 @@ fn undo_index_rename_same_length<T: BlockIo + ?Sized>(
         )));
     }
     let ia = idx_block::load_for_directory_io(io, parent_rec)?;
-    for vcn in ia.allocated_block_vcns() {
+    for vcn in ia.tree_block_vcns(io)? {
         let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
         if index_io::find_entry_in_indx_block(&block, from, Some(upcase))?.is_some() {
             return idx_block::update_indx_block_io(io, &ia, vcn, |block| {
@@ -2036,7 +2049,7 @@ fn rename_keeps_index_slot_io<T: BlockIo + ?Sized>(
     index_io::collect_index_root_entries(parent_record_bytes, &mut entries)?;
     if ir_flags & index_io::IH_FLAG_HAS_SUBNODES != 0 {
         let ia = idx_block::load_for_directory_io(io, parent_rec)?;
-        for vcn in ia.allocated_block_vcns() {
+        for vcn in ia.tree_block_vcns(io)? {
             let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
             index_io::collect_indx_block_entries(&block, &mut entries)?;
         }
@@ -2211,7 +2224,7 @@ fn index_entry_io<T: BlockIo + ?Sized>(
         None if ir_flags & index_io::IH_FLAG_HAS_SUBNODES != 0 => {
             let ia = idx_block::load_for_directory_io(io, parent_rec)?;
             let mut found = None;
-            for vcn in ia.allocated_block_vcns() {
+            for vcn in ia.tree_block_vcns(io)? {
                 let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
                 if let Some(entry) = index_io::find_entry_in_indx_block(&block, name, Some(upcase))?
                 {
@@ -2604,7 +2617,7 @@ fn create_file_unstamped_io<T: BlockIo + ?Sized>(
     }
     if parent_has_overflow {
         let ia = idx_block::load_for_directory_io(io, parent_rec)?;
-        for vcn in ia.allocated_block_vcns() {
+        for vcn in ia.tree_block_vcns(io)? {
             let blk = idx_block::read_indx_block_io(io, &ia, vcn)?;
             if index_io::find_entry_in_indx_block(&blk, basename, Some(&upcase))?.is_some() {
                 return Err(Error::exists(format!(
@@ -3020,6 +3033,12 @@ impl IndexBlockAllocator {
                 self.index
             )));
         }
+        if block != 0 && self.ia.params.cluster_size > self.ia.block_size {
+            return Err(Error::refused(
+                "growing an index whose blocks are smaller than the volume's clusters is not \
+                 supported (#704)",
+            ));
+        }
         let byte = usize::try_from(block / 8).map_err(|_| "index block does not fit usize")?;
         let vcn = block * self.clusters;
         if reused.is_none() {
@@ -3031,12 +3050,38 @@ impl IndexBlockAllocator {
                     .taken
                     .last()
                     .map_or(self.ia.params.mft_lcn, |&(lcn, n)| lcn + n);
-                let lcn = crate::bitmap::find_free_run_io(io, &self.volume_bitmap, need, hint)?
-                    .ok_or_else(|| {
-                        Error::no_space(format!(
-                            "index capacity: no {need}-cluster run for a new INDX block"
-                        ))
-                    })?;
+                // A dry run takes nothing from the volume's bitmap, so what it found for
+                // the blocks before this one is still free to the search: skip it, or the
+                // one free run is counted for every block and a split that cannot be
+                // made passes its preflight.
+                let no_run = || {
+                    Error::no_space(format!(
+                        "index capacity: no {need}-cluster run for a new INDX block"
+                    ))
+                };
+                let mut search_from = hint;
+                let mut lcn = None;
+                for _ in 0..=self.taken.len() {
+                    let found = crate::bitmap::find_free_run_io(
+                        io,
+                        &self.volume_bitmap,
+                        need,
+                        search_from,
+                    )?
+                    .ok_or_else(no_run)?;
+                    match self
+                        .taken
+                        .iter()
+                        .find(|&&(at, n)| found < at + n && at < found + need)
+                    {
+                        None => {
+                            lcn = Some(found);
+                            break;
+                        }
+                        Some(&(at, n)) => search_from = at + n,
+                    }
+                }
+                let lcn = lcn.ok_or_else(no_run)?;
                 if !self.dry_run {
                     crate::bitmap::allocate_io(io, &self.volume_bitmap, lcn, need)?;
                 }
@@ -3065,6 +3110,16 @@ impl IndexBlockAllocator {
         self.ia.bitmap[byte] |= 1u8 << (block % 8);
         self.changed = true;
         Ok(vcn)
+    }
+
+    /// Mark the block at `vcn` free again: nothing routes to it any more. It
+    /// is reused by a later insert; the bytes in it are never read.
+    fn retire(&mut self, vcn: u64) {
+        let block = vcn / self.clusters;
+        if let Some(byte) = self.ia.bitmap.get_mut((block / 8) as usize) {
+            *byte &= !(1u8 << (block % 8));
+        }
+        self.changed = true;
     }
 
     /// Write the grown `$INDEX_ALLOCATION` and `$Bitmap` of the index
@@ -3140,8 +3195,14 @@ struct IndexSplitPlan {
     /// The directory's record with its new root and grown allocation.
     record: Vec<u8>,
     created: CreatedBlocks,
+    /// The one block, if any, that only gained the separator of a split below
+    /// it: the parent that publishes the new halves.
     rewritten: RewrittenBlocks,
     extensions: IndexExtensions,
+    /// `record` and `extensions` once the blocks the split replaced are free:
+    /// written after the routing has landed, never before.
+    final_record: Vec<u8>,
+    final_extensions: Vec<Vec<u8>>,
     allocator: IndexBlockAllocator,
 }
 
@@ -3195,7 +3256,7 @@ fn plan_index_split_io<T: BlockIo + ?Sized>(
     }
     let mut allocator = IndexBlockAllocator::new(io, &attributes, ia, index, dry_run)?;
 
-    let planned = (|| -> Result<(Vec<u8>, CreatedBlocks, RewrittenBlocks), Error> {
+    let planned = (|| -> Result<(Vec<u8>, CreatedBlocks, RewrittenBlocks, Vec<u64>), Error> {
         let mut created = Vec::new();
         let mut rewritten = Vec::new();
 
@@ -3204,6 +3265,9 @@ fn plan_index_split_io<T: BlockIo + ?Sized>(
         order.insert_sorted(&mut node, entry_bytes)?;
         // The separator the root still has to take, if every level split.
         let mut carry = None;
+        // The blocks whose halves were copied to new blocks: free once the
+        // routing to the copies has landed.
+        let mut retired = Vec::new();
         loop {
             if index_io::indx_node_fits(&block, &node)? {
                 let bytes = index_io::write_indx_node(&block, &node, vcn)?;
@@ -3212,17 +3276,21 @@ fn plan_index_split_io<T: BlockIo + ?Sized>(
             }
             let (left, separator, right) = node.split()?;
             let right_vcn = allocator.new_block(io)?;
-            let left_bytes = index_io::write_indx_node(&block, &left, vcn)?;
+            let left_vcn = allocator.new_block(io)?;
+            created.push((
+                left_vcn,
+                index_io::write_indx_node(&block, &left, left_vcn)?,
+            ));
             created.push((
                 right_vcn,
                 index_io::write_indx_node(&block, &right, right_vcn)?,
             ));
-            rewritten.push((vcn, left_bytes, block));
-            let split = (separator.key, vcn, right_vcn);
+            retired.push(vcn);
+            let split = (separator.key, vcn, right_vcn, left_vcn);
             match path.pop() {
                 Some((parent_vcn, parent_block)) => {
                     node = index_io::parse_indx_node_of(&parent_block, keys)?;
-                    node.route_split(split.0, split.1, split.2)?;
+                    node.route_split_copying(split.0, split.1, split.3, split.2)?;
                     vcn = parent_vcn;
                     block = parent_block;
                 }
@@ -3234,14 +3302,14 @@ fn plan_index_split_io<T: BlockIo + ?Sized>(
         }
 
         let mut root = index_io::parse_index_root_node_of(&record, index, keys)?;
-        if let Some((separator, left, right)) = carry {
-            root.route_split(separator, left, right)?;
+        if let Some((separator, old, right, left)) = carry {
+            root.route_split_copying(separator, old, left, right)?;
         }
         let mut out = record.clone();
         let fitted = index_io::write_index_root_node_of(&mut out, index, &root)
             .and_then(|()| allocator.finish_record(&mut out));
         match fitted {
-            Ok(()) => return Ok((out, created, rewritten)),
+            Ok(()) => return Ok((out, created, rewritten, retired)),
             Err(e) if e.contains("exceeds record capacity") => {}
             Err(e) => return Err(e),
         }
@@ -3280,22 +3348,40 @@ fn plan_index_split_io<T: BlockIo + ?Sized>(
         let mut out = record.clone();
         index_io::write_index_root_node_of(&mut out, index, &root)?;
         allocator.finish_record(&mut out)?;
-        Ok((out, created, rewritten))
+        Ok((out, created, rewritten, retired))
     })();
 
     match planned {
-        Ok((record, created, rewritten)) => {
+        Ok((record, created, rewritten, retired)) => {
             for (_, bytes, _) in &mut extensions {
                 if let Err(e) = allocator.finish_record(bytes) {
                     allocator.release(io)?;
                     return Err(e);
                 }
             }
+            // The same records with the replaced blocks free.
+            let mut final_record = record.clone();
+            let mut final_extensions: Vec<Vec<u8>> =
+                extensions.iter().map(|(_, b, _)| b.clone()).collect();
+            for vcn in retired {
+                allocator.retire(vcn);
+            }
+            let finished = allocator.finish_record(&mut final_record).and_then(|()| {
+                final_extensions
+                    .iter_mut()
+                    .try_for_each(|b| allocator.finish_record(b))
+            });
+            if let Err(e) = finished {
+                allocator.release(io)?;
+                return Err(e);
+            }
             Ok(IndexSplitPlan {
                 record,
                 created,
                 rewritten,
                 extensions,
+                final_record,
+                final_extensions,
                 allocator,
             })
         }
@@ -3306,10 +3392,23 @@ fn plan_index_split_io<T: BlockIo + ?Sized>(
     }
 }
 
-/// Write a planned split: the new blocks first, since nothing routes to
-/// them until the record does, then the rewritten blocks, then the record.
-/// A failure puts the rewritten blocks back and, once they are back, frees
-/// the clusters the split took.
+/// Write a planned split in an order in which a power cut between writes (each write
+/// whole, each flush honoured) leaves every name listed once. Both halves of a split
+/// block go to NEW blocks, so the old block is never half-rewritten: the new blocks
+/// first, then the records that allocate them, then the one block (or the root)
+/// that routes to them, and last the records that free the blocks the split
+/// replaced. Each step is flushed before the next. Until the routing lands the old
+/// tree is whole; once it has, the new one is. A cut before the last step leaks the
+/// replaced blocks as allocated until fsck, and loses and duplicates nothing.
+///
+/// What this does NOT cover: a write torn inside a block (a parent or leaf half
+/// written, which the update-sequence check refuses to read, so a parent block
+/// torn by the cut can still hide the names below it), and a device that
+/// reorders writes across a flush it said was complete.
+///
+/// A failure puts the grown block and the records back and, once they are
+/// back, frees the clusters the split took. The replaced blocks were never
+/// changed.
 fn commit_index_split_io<T: BlockIo + ?Sized>(
     io: &mut T,
     parent_rec: u64,
@@ -3320,6 +3419,8 @@ fn commit_index_split_io<T: BlockIo + ?Sized>(
         created,
         rewritten,
         extensions,
+        final_record,
+        final_extensions,
         allocator,
     } = plan;
     let ia = &allocator.ia;
@@ -3332,16 +3433,60 @@ fn commit_index_split_io<T: BlockIo + ?Sized>(
         return Err(e.context("write new INDX block"));
     }
 
-    let committed = rewritten
-        .iter()
-        .try_for_each(|(vcn, block, _)| idx_block::write_indx_block_io(io, ia, *vcn, block))
-        .and_then(|()| Ok(io.sync()?))
-        .and_then(|()| {
-            extensions.iter().try_for_each(|(number, bytes, _)| {
+    let old_record = match crate::mft_io::read_mft_record_io(io, parent_rec) {
+        Ok((_, bytes)) => bytes,
+        Err(e) => {
+            allocator.release(io)?;
+            return Err(e);
+        }
+    };
+    // The order, each step flushed (a record write syncs itself) before the next:
+    //   1. what allocates the new blocks: the extension records that hold the index
+    //      attributes, with the replaced blocks still in use, then the directory's
+    //      own record, which routes to the new blocks;
+    //   2. the one block, if any, that routes to them (a parent that only gained
+    //      the separator);
+    //   3. what frees the replaced blocks: the extension records again, then the
+    //      directory's record if it differs.
+    // A freed block is never one the tree still reaches: the extension record that
+    // clears its bit is written only after the record or block that stopped routing
+    // to it. When the directory's own record holds the index attributes and is
+    // the router, steps 1 and 3 are one atomic write.
+    let one_write = rewritten.is_empty() && extensions.is_empty();
+    let published_extensions: Vec<Vec<u8>> = extensions.iter().map(|(_, b, _)| b.clone()).collect();
+    let committed = if one_write {
+        crate::mft_io::restore_mft_record_io(io, parent_rec, &final_record)
+    } else {
+        extensions
+            .iter()
+            .zip(&published_extensions)
+            .try_for_each(|((number, _, _), bytes)| {
                 crate::mft_io::restore_mft_record_io(io, *number, bytes)
             })
-        })
-        .and_then(|()| crate::mft_io::restore_mft_record_io(io, parent_rec, &record));
+            .and_then(|()| crate::mft_io::restore_mft_record_io(io, parent_rec, &record))
+            .and_then(|()| Ok(io.sync()?))
+            .and_then(|()| {
+                rewritten.iter().try_for_each(|(vcn, block, _)| {
+                    idx_block::write_indx_block_io(io, ia, *vcn, block)
+                })
+            })
+            .and_then(|()| Ok(io.sync()?))
+            .and_then(|()| {
+                extensions
+                    .iter()
+                    .zip(&final_extensions)
+                    .try_for_each(|((number, _, _), bytes)| {
+                        crate::mft_io::restore_mft_record_io(io, *number, bytes)
+                    })
+            })
+            .and_then(|()| {
+                if final_record == record {
+                    Ok(())
+                } else {
+                    crate::mft_io::restore_mft_record_io(io, parent_rec, &final_record)
+                }
+            })
+    };
     let Err(e) = committed else {
         return Ok(());
     };
@@ -3353,6 +3498,7 @@ fn commit_index_split_io<T: BlockIo + ?Sized>(
                 crate::mft_io::restore_mft_record_io(io, *number, old)
             })
         })
+        .and_then(|()| crate::mft_io::restore_mft_record_io(io, parent_rec, &old_record))
         .and_then(|()| Ok(io.sync()?));
     if rollback.is_ok() {
         allocator.release(io)?;
@@ -3592,7 +3738,7 @@ fn mkdir_unstamped_io<T: BlockIo + ?Sized>(
     }
     if parent_has_overflow {
         let ia = idx_block::load_for_directory_io(io, parent_rec)?;
-        for vcn in ia.allocated_block_vcns() {
+        for vcn in ia.tree_block_vcns(io)? {
             let blk = idx_block::read_indx_block_io(io, &ia, vcn)?;
             if index_io::find_entry_in_indx_block(&blk, basename, Some(&upcase))?.is_some() {
                 return Err(Error::exists(format!(
@@ -4845,7 +4991,7 @@ where
         return Ok(());
     }
     let ia = idx_block::load_for_directory_io(io, parent)?;
-    for vcn in ia.allocated_block_vcns() {
+    for vcn in ia.tree_block_vcns(io)? {
         let mut block = idx_block::read_indx_block_io(io, &ia, vcn)?;
         if let Some(entry) = index_io::find_entry_in_indx_block(&block, name, Some(upcase))? {
             if entry.file_record_number != rec || !patch(&mut block, &entry)? {
@@ -5513,7 +5659,7 @@ fn refresh_entry_sizes_io<T: BlockIo + ?Sized>(
         return Ok(());
     }
     let ia = idx_block::load_for_directory_io(io, parent_rec)?;
-    for vcn in ia.allocated_block_vcns() {
+    for vcn in ia.tree_block_vcns(io)? {
         let mut block = idx_block::read_indx_block_io(io, &ia, vcn)?;
         if let Some(entry) = index_io::find_entry_in_indx_block(&block, name, Some(upcase))? {
             if entry.file_record_number != rec
@@ -6224,7 +6370,7 @@ fn link_unstamped_io<T: BlockIo + ?Sized>(
     }
     if parent_has_overflow {
         let ia = idx_block::load_for_directory_io(io, new_parent_rec)?;
-        for vcn in ia.allocated_block_vcns() {
+        for vcn in ia.tree_block_vcns(io)? {
             let blk = idx_block::read_indx_block_io(io, &ia, vcn)?;
             if index_io::find_entry_in_indx_block(&blk, new_basename, Some(&upcase))?.is_some() {
                 return Err(Error::exists(format!(
@@ -8193,7 +8339,7 @@ fn remove_parent_index_entry_io<T: BlockIo + ?Sized>(
     } else if ir_flags & index_io::IH_FLAG_HAS_SUBNODES != 0 {
         let ia = idx_block::load_for_directory_io(io, parent_rec)?;
         let mut removed = false;
-        for vcn in ia.allocated_block_vcns() {
+        for vcn in ia.tree_block_vcns(io)? {
             let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
             if let Some(entry) =
                 index_io::find_entry_in_indx_block(&block, basename, Some(&upcase))?
@@ -8671,7 +8817,7 @@ fn clear_index_block_bits_of(
             as usize;
     let length = bitmap.resident_value_length.unwrap_or(0) as usize;
     for &vcn in vcns {
-        let block = vcn * ia.params.cluster_size / ia.block_size;
+        let block = vcn * ia.vcn_unit() / ia.block_size;
         let byte = (block / 8) as usize;
         if byte >= length {
             return Err(Error::io(format!(
@@ -8714,6 +8860,9 @@ fn remove_dir_record_io<T: BlockIo + ?Sized>(
     let mut index_runs: Vec<(u64, u64)> = Vec::new();
     if ir_flags & index_io::IH_FLAG_HAS_SUBNODES != 0 {
         let ia = idx_block::load_for_directory_io(io, dir_rec)?;
+        // EVERY allocated block, not the ones the tree reaches: a block a cut left
+        // allocated and unreachable may still hold names, and a directory is not
+        // removed over them (fsck gives such a block back).
         for vcn in ia.allocated_block_vcns() {
             let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
             let mut entries = Vec::new();
@@ -9313,7 +9462,7 @@ fn find_existing_entry_record_io<T: BlockIo + ?Sized>(
         .ok_or_else(|| missing_index_root(&parent_record_bytes, "add a name to a directory"))?;
     if ir_flags & index_io::IH_FLAG_HAS_SUBNODES != 0 {
         let ia = idx_block::load_for_directory_io(io, parent_rec)?;
-        for vcn in ia.allocated_block_vcns() {
+        for vcn in ia.tree_block_vcns(io)? {
             let blk = idx_block::read_indx_block_io(io, &ia, vcn)?;
             if let Some(e) = index_io::find_entry_in_indx_block(&blk, name, Some(&upcase))? {
                 return Ok(Some(e.file_record_number));
@@ -10021,36 +10170,20 @@ mod tests {
     use crate::data_runs::DataRun;
     use crate::mkfs::format_filesystem;
 
-    // --- in-memory BlockIo harness for I/O tests ----------------------------
-
-    #[derive(Clone)]
-    struct MemDev {
-        buf: Vec<u8>,
-    }
-
-    impl BlockIo for MemDev {
-        fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
-            let off = offset as usize;
-            buf.copy_from_slice(&self.buf[off..off + buf.len()]);
-            Ok(())
-        }
-        fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), String> {
-            let off = offset as usize;
-            self.buf[off..off + buf.len()].copy_from_slice(buf);
-            Ok(())
-        }
-        fn size(&self) -> u64 {
-            self.buf.len() as u64
-        }
-    }
+    // --- BlockIo harness for I/O tests ---------------------------------------
+    //
+    // Each test's volume lives in a sparse file on disk (`ScratchVolume`),
+    // never in memory: a test reads back only the records and regions it
+    // checks.
+    use crate::test_image::ScratchVolume;
 
     struct RejectsWritesWithPromotionWords {
-        inner: MemDev,
+        inner: ScratchVolume,
         writes_attempted: usize,
     }
 
     impl RejectsWritesWithPromotionWords {
-        fn new(inner: MemDev) -> Self {
+        fn new(inner: ScratchVolume) -> Self {
             Self {
                 inner,
                 writes_attempted: 0,
@@ -10073,7 +10206,7 @@ mod tests {
         }
     }
 
-    fn fresh_vol() -> MemDev {
+    fn fresh_vol() -> ScratchVolume {
         // 16 MiB: mkfs places $MFTMirr at cluster_count/2 and requires the
         // primary metadata region (boot + 64-cluster $MFT + ~3.78 MiB
         // $LogFile + $UpCase + …) to end before that midpoint. With
@@ -10082,11 +10215,9 @@ mod tests {
         // mkfs returns "volume too small for chosen layout"; 16 MiB
         // (midpoint 2048) clears it with margin. Kept as small as
         // correctness allows so parallel runs under llvm-cov don't
-        // exhaust memory.
+        // exhaust the disk.
         const SIZE: u64 = 16 * 1024 * 1024;
-        let mut dev = MemDev {
-            buf: vec![0u8; SIZE as usize],
-        };
+        let mut dev = ScratchVolume::new("write-test", SIZE);
         format_filesystem(
             &mut dev as &mut dyn BlockIo,
             SIZE,
@@ -10110,13 +10241,13 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let before = dev.buf.clone();
+        let before = dev.snapshot();
         let err = create_file_io(&mut dev, "/", "file").unwrap_err();
         assert!(err.contains("parent security id 0x200"), "{err}");
-        assert_eq!(dev.buf, before);
+        dev.assert_unchanged(&before, "refused create changed the volume");
         let err = mkdir_io(&mut dev, "/", "directory").unwrap_err();
         assert!(err.contains("parent security id 0x200"), "{err}");
-        assert_eq!(dev.buf, before);
+        dev.assert_unchanged(&before, "refused mkdir changed the volume");
     }
 
     // ---------------------------------------------------------------
@@ -10125,11 +10256,15 @@ mod tests {
 
     /// `(HighestVcn, AllocatedLength, clusters the run list covers)` for
     /// the unnamed `$DATA` of `rec`, read back off the volume.
-    fn nonresident_data_header(dev: &mut MemDev, rec: u64) -> (i64, u64, u64) {
+    fn nonresident_data_header(dev: &mut ScratchVolume, rec: u64) -> (i64, u64, u64) {
         nonresident_header(dev, rec, None)
     }
 
-    fn nonresident_header(dev: &mut MemDev, rec: u64, name: Option<&str>) -> (i64, u64, u64) {
+    fn nonresident_header(
+        dev: &mut ScratchVolume,
+        rec: u64,
+        name: Option<&str>,
+    ) -> (i64, u64, u64) {
         let (_params, record) = crate::mft_io::read_mft_record_io(dev, rec).expect("read record");
         let loc = attr_io::find_attribute(&record, AttrType::Data, name).expect("$DATA");
         assert!(!loc.is_resident, "the attribute must have been promoted");
@@ -10234,7 +10369,7 @@ mod tests {
     /// `$DATA`, whose `AllocatedLength` is the full VCN span including
     /// holes — which is why it is the field the run list has to agree
     /// with, and `total_allocated` (0x40) is not.
-    fn sparse_data_header(dev: &mut MemDev, rec: u64) -> (i64, u64, u64) {
+    fn sparse_data_header(dev: &mut ScratchVolume, rec: u64) -> (i64, u64, u64) {
         nonresident_data_header(dev, rec)
     }
 
@@ -10557,15 +10692,15 @@ mod tests {
         // A longer key sorts into the same constrained leaf but cannot fit
         // even after a split. Preflight must refuse it without writing.
         let oversized_name = format!("0{}", "x".repeat(100));
-        let before = dev.buf.clone();
+        let before = dev.snapshot();
         let error = create_file_io(&mut dev, "/routed", &oversized_name)
             .expect_err("preflight must reject an impossible split");
         assert!(error.contains("split leaf does not fit"), "{error}");
-        assert_eq!(dev.buf, before, "failed create changed the volume");
+        dev.assert_unchanged(&before, "failed create changed the volume");
         let error = mkdir_io(&mut dev, "/routed", &oversized_name)
             .expect_err("preflight must reject an impossible split");
         assert!(error.contains("split leaf does not fit"), "{error}");
-        assert_eq!(dev.buf, before, "failed mkdir changed the volume");
+        dev.assert_unchanged(&before, "failed mkdir changed the volume");
     }
 
     /// A resident attribute of any type with a stream name.
@@ -10776,7 +10911,7 @@ mod tests {
             write_at_io(&mut dev, "/d/a.bin", 0, &[7; 5000]).unwrap();
             let d = crate::read::resolve_path(&mut dev, "/d").unwrap();
             let upcase = crate::upcase::UpcaseTable::load_io(&mut dev).unwrap();
-            let sizes = |name: &str, dev: &mut MemDev| {
+            let sizes = |name: &str, dev: &mut ScratchVolume| {
                 let (_, record) = crate::mft_io::read_mft_record_io(dev, d).unwrap();
                 let flags = crate::index_io::index_root_flags(&record).unwrap();
                 let (node, entry) = index_entry_io(dev, d, None, flags, name, &upcase)
@@ -10946,7 +11081,7 @@ mod tests {
         // original 4096 bytes survive and [4096, 12288) reads as zeros.
         {
             use ntfs::NtfsReadSeek;
-            let mut cur = std::io::Cursor::new(&dev.buf);
+            let mut cur = std::io::BufReader::new(std::fs::File::open(dev.path()).unwrap());
             let mut ntfs = ntfs::Ntfs::new(&mut cur).expect("parse ntfs");
             ntfs.read_upcase_table(&mut cur).expect("upcase");
             let root = ntfs.root_directory(&mut cur).expect("root");
@@ -11211,7 +11346,7 @@ mod tests {
         // Observe the bitmap during writes as well as afterwards: a
         // refusal before any allocation must not satisfy this test.
         struct SparseAllocationProbe<'a> {
-            inner: MemDev,
+            inner: ScratchVolume,
             bitmap: &'a crate::bitmap::BitmapLocation,
             minimum_free: u64,
         }
@@ -11261,7 +11396,7 @@ mod tests {
     /// `$FILE_NAME`. There is no way to make the second fail from the
     /// outside without failing the I/O, so the test fails it here.
     struct FailsWritesToRecord {
-        inner: MemDev,
+        inner: ScratchVolume,
         /// Byte range of the record whose writes are refused.
         deny: std::ops::Range<u64>,
     }
@@ -11269,7 +11404,7 @@ mod tests {
     impl FailsWritesToRecord {
         /// Deny writes to `record_number`, taking the geometry from the
         /// formatted volume rather than assuming it.
-        fn new(mut inner: MemDev, record_number: u64) -> Self {
+        fn new(mut inner: ScratchVolume, record_number: u64) -> Self {
             let params = crate::mft_io::read_boot_params_io(&mut inner).expect("boot params");
             let at = crate::mft_io::mft_record_offset(&params, record_number);
             let size = params.file_record_size;
@@ -11283,7 +11418,7 @@ mod tests {
     impl FailsWritesToRecord {
         /// The volume underneath, once the injected failure has done
         /// its job. Everything the failing run wrote is in it.
-        fn into_inner(self) -> MemDev {
+        fn into_inner(self) -> ScratchVolume {
             self.inner
         }
     }
@@ -12037,7 +12172,7 @@ mod tests {
 
     // --- path-based public wrappers ------------------------------------------
     //
-    // The `*_io` variants above run against an in-memory `MemDev`. The
+    // The `*_io` variants above run against a sparse-file `ScratchVolume`. The
     // path-based public wrappers (`create_file`, `mkdir`, `write_at`, …) are
     // thin delegations that open a `PathIo` over a real file and forward to
     // the `_io` form. These tests exercise that delegation + `PathIo::open_rw`
@@ -12242,9 +12377,9 @@ mod tests {
         use ntfs::NtfsReadSeek;
         use std::collections::BTreeMap;
 
-        let size = 16 * 1024 * 1024;
-        let mut dev = MemDev { buf: vec![0; size] };
-        format_filesystem(&mut dev, size as u64, 4096, 1024, None, Some(1)).unwrap();
+        let size: u64 = 16 * 1024 * 1024;
+        let mut dev = ScratchVolume::new("write-test", size);
+        format_filesystem(&mut dev, size, 4096, 1024, None, Some(1)).unwrap();
         let rec = mkdir_io(&mut dev, "/", "d").unwrap();
         for name in ["a", "b"] {
             create_file_io(&mut dev, "/d", name).unwrap();
@@ -12309,7 +12444,7 @@ mod tests {
 
         // Read every stream and directory entry through the independent
         // MIT/Apache-licensed ntfs crate, over a fresh view of the bytes.
-        let mut reader = std::io::Cursor::new(&dev.buf);
+        let mut reader = std::io::BufReader::new(std::fs::File::open(dev.path()).unwrap());
         let mut ntfs = ntfs::Ntfs::new(&mut reader).unwrap();
         ntfs.read_upcase_table(&mut reader).unwrap();
         let dir = ntfs.file(&mut reader, rec).unwrap();
@@ -12351,9 +12486,9 @@ mod tests {
             ("d".repeat(180), 0),
         ] {
             let directory_path = format!("/{directory}");
-            let size = 16 * 1024 * 1024;
-            let mut dev = MemDev { buf: vec![0; size] };
-            format_filesystem(&mut dev, size as u64, 4096, 1024, None, Some(1)).unwrap();
+            let size: u64 = 16 * 1024 * 1024;
+            let mut dev = ScratchVolume::new("write-test", size);
+            format_filesystem(&mut dev, size, 4096, 1024, None, Some(1)).unwrap();
             let rec = mkdir_io(&mut dev, "/", &directory).unwrap();
             write_ea_io(&mut dev, &directory_path, b"USER.BIG", &[7; 800], 0).unwrap();
             for i in 0..stream_count {
@@ -12413,7 +12548,7 @@ mod tests {
                     "list entry names a missing attribute: {entry:?}"
                 );
             }
-            let mut reader = std::io::Cursor::new(&dev.buf);
+            let mut reader = std::io::BufReader::new(std::fs::File::open(dev.path()).unwrap());
             let mut ntfs = ntfs::Ntfs::new(&mut reader).unwrap();
             ntfs.read_upcase_table(&mut reader).unwrap();
             let dir = ntfs.file(&mut reader, rec).unwrap();
@@ -12455,9 +12590,9 @@ mod tests {
             ("d".to_string(), 130),
             ("d".repeat(180), 0),
         ] {
-            let size = 16 * 1024 * 1024;
-            let mut dev = MemDev { buf: vec![0; size] };
-            format_filesystem(&mut dev, size as u64, 4096, 1024, None, Some(1)).unwrap();
+            let size: u64 = 16 * 1024 * 1024;
+            let mut dev = ScratchVolume::new("write-test", size);
+            format_filesystem(&mut dev, size, 4096, 1024, None, Some(1)).unwrap();
             let rec = mkdir_io(&mut dev, "/", &directory).unwrap();
             let directory_path = format!("/{directory}");
             write_ea_io(&mut dev, &directory_path, b"USER.BIG", &[7; 800], 0).unwrap();
@@ -12564,7 +12699,7 @@ mod tests {
                 saw_resident_with_names |= !has_allocation && !expected.is_empty();
 
                 // The independent MIT/Apache ntfs reader grades each state.
-                let mut reader = std::io::Cursor::new(&dev.buf);
+                let mut reader = std::io::BufReader::new(std::fs::File::open(dev.path()).unwrap());
                 let mut ntfs = ntfs::Ntfs::new(&mut reader).unwrap();
                 ntfs.read_upcase_table(&mut reader).unwrap();
                 let dir = ntfs.file(&mut reader, rec).unwrap();
@@ -12625,9 +12760,9 @@ mod tests {
     #[test]
     fn listed_directory_root_growth_moves_streams_before_spilling() {
         for stream in [true, false] {
-            let size = 16 * 1024 * 1024;
-            let mut dev = MemDev { buf: vec![0; size] };
-            format_filesystem(&mut dev, size as u64, 4096, 1024, None, Some(1)).unwrap();
+            let size: u64 = 16 * 1024 * 1024;
+            let mut dev = ScratchVolume::new("write-test", size);
+            format_filesystem(&mut dev, size, 4096, 1024, None, Some(1)).unwrap();
             let rec = mkdir_io(&mut dev, "/", "d").unwrap();
             write_ea_io(&mut dev, "/d", b"USER.BIG", &[7; 800], 0).unwrap();
             let (ty, attribute_name) = if stream {
@@ -12794,12 +12929,13 @@ mod tests {
         use super::*;
         use ntfs::structured_values::NtfsFileName;
         use ntfs::{Ntfs, NtfsAttributeType, NtfsReadSeek};
-        use std::io::Cursor;
+        use std::fs::File;
+        use std::io::BufReader;
 
         /// The names directory `dir` indexes, read by the independent `ntfs`
         /// crate over a fresh view of the bytes.
-        fn indexed_names(dev: &MemDev, dir: u64) -> Vec<String> {
-            let mut reader = Cursor::new(&dev.buf);
+        fn indexed_names(dev: &ScratchVolume, dir: u64) -> Vec<String> {
+            let mut reader = BufReader::new(File::open(dev.path()).unwrap());
             let mut fs = Ntfs::new(&mut reader).unwrap();
             fs.read_upcase_table(&mut reader).unwrap();
             let file = fs.file(&mut reader, dir).unwrap();
@@ -12815,8 +12951,8 @@ mod tests {
 
         /// Every `$FILE_NAME` record `rec` holds, as (parent record, name,
         /// namespace), read by the `ntfs` crate.
-        fn own_names(dev: &MemDev, rec: u64) -> Vec<(u64, String, u8)> {
-            let mut reader = Cursor::new(&dev.buf);
+        fn own_names(dev: &ScratchVolume, rec: u64) -> Vec<(u64, String, u8)> {
+            let mut reader = BufReader::new(File::open(dev.path()).unwrap());
             let mut fs = Ntfs::new(&mut reader).unwrap();
             fs.read_upcase_table(&mut reader).unwrap();
             let file = fs.file(&mut reader, rec).unwrap();
@@ -12841,8 +12977,8 @@ mod tests {
         }
 
         /// The unnamed stream of `rec`, read by the `ntfs` crate.
-        fn contents(dev: &MemDev, rec: u64) -> Vec<u8> {
-            let mut reader = Cursor::new(&dev.buf);
+        fn contents(dev: &ScratchVolume, rec: u64) -> Vec<u8> {
+            let mut reader = BufReader::new(File::open(dev.path()).unwrap());
             let mut fs = Ntfs::new(&mut reader).unwrap();
             fs.read_upcase_table(&mut reader).unwrap();
             let file = fs.file(&mut reader, rec).unwrap();
@@ -12868,17 +13004,17 @@ mod tests {
         const FITS_8_3: u8 = 3;
         const LONG: u8 = 0;
 
-        fn link_count(dev: &mut MemDev, rec: u64) -> u16 {
+        fn link_count(dev: &mut ScratchVolume, rec: u64) -> u16 {
             crate::read::read_stat(dev, rec).unwrap().link_count
         }
 
-        fn assert_clean(dev: &mut MemDev) {
+        fn assert_clean(dev: &mut ScratchVolume) {
             let report = crate::fsck::check_io(dev).unwrap();
             assert!(report.findings.is_empty(), "{:?}", report.findings);
         }
 
         /// `/a/f`, holding `body`, with `/a` and `/b` beside it.
-        fn two_directories(body: &[u8]) -> (MemDev, u64, u64, u64) {
+        fn two_directories(body: &[u8]) -> (ScratchVolume, u64, u64, u64) {
             let mut dev = fresh_vol();
             let a = mkdir_io(&mut dev, "/", "a").unwrap();
             let b = mkdir_io(&mut dev, "/", "b").unwrap();
@@ -13002,9 +13138,9 @@ mod tests {
         fn a_move_onto_another_name_of_the_same_file_changes_nothing() {
             let (mut dev, _, _, _) = two_directories(b"same file");
             link_io(&mut dev, "/a/f", "/b", "f").unwrap();
-            let before = dev.buf.clone();
+            let before = dev.snapshot();
             move_to_io(&mut dev, "/a/f", "/b", "F").unwrap();
-            assert!(dev.buf == before, "the volume changed");
+            assert!(dev.matches(&before), "the volume changed");
         }
 
         /// Each refusal is made before anything is written.
@@ -13013,7 +13149,7 @@ mod tests {
             let (mut dev, _, _, _) = two_directories(b"refused");
             mkdir_io(&mut dev, "/a", "d").unwrap();
             create_file_io(&mut dev, "/b", "taken").unwrap();
-            let before = dev.buf.clone();
+            let before = dev.snapshot();
             for (old, parent, name, kind) in [
                 ("/a/f", "/b", "TAKEN", crate::error::Kind::Exists),
                 ("/a/missing", "/b", "g", crate::error::Kind::NotFound),
@@ -13026,7 +13162,7 @@ mod tests {
             ] {
                 let err = move_to_io(&mut dev, old, parent, name).unwrap_err();
                 assert_eq!(err.kind(), kind, "{old} -> {parent}/{name}: {err}");
-                assert!(dev.buf == before, "{old} -> {parent}/{name} wrote");
+                assert!(dev.matches(&before), "{old} -> {parent}/{name} wrote");
             }
         }
     }

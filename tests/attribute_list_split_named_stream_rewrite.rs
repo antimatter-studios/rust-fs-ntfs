@@ -15,12 +15,13 @@
 //! `ntfs` crate -- a parser that is not this one -- reads the stream back,
 //! that the file's other streams are untouched, and that `check_io` is
 //! clean.
-mod common;
+use crate::common;
+use crate::common::fragment_free_space;
 
 use fs_ntfs::attr_io::{self, AttrType};
-use fs_ntfs::block_io::{BlockIo, PathIo};
+use fs_ntfs::block_io::PathIo;
 use fs_ntfs::mkfs::format_filesystem;
-use fs_ntfs::{bitmap, data_runs, fsck, mft_io, read, write};
+use fs_ntfs::{data_runs, fsck, mft_io, read, write};
 use ntfs::NtfsReadSeek;
 use std::fs::File;
 use std::path::Path;
@@ -41,7 +42,7 @@ fn volume_with_a_listed_file(tag: &str) -> (String, u64) {
     let f = File::create(&img).expect("create image");
     f.set_len(VOL_SIZE).expect("set_len");
     drop(f);
-    let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
+    let mut io = common::UnsyncedIo::open_rw(Path::new(&img)).expect("open_rw");
     format_filesystem(&mut io, VOL_SIZE, CLUSTER, RECORD_SIZE, None, Some(1))
         .expect("format_filesystem");
     let rec = write::create_file_io(&mut io, "/", "f").expect("create /f");
@@ -51,7 +52,7 @@ fn volume_with_a_listed_file(tag: &str) -> (String, u64) {
         write::write_named_stream_io(&mut io, "/f", &format!("s{i}"), &[b'a' + i as u8; 120])
             .unwrap_or_else(|e| panic!("write /f:s{i}: {e}"));
     }
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    io.sync_now(33);
     assert!(
         read::read_attribute_value_if_present(&mut io, rec, AttrType::AttributeList, None)
             .expect("read /f's list")
@@ -61,55 +62,8 @@ fn volume_with_a_listed_file(tag: &str) -> (String, u64) {
     (img, rec)
 }
 
-/// The longest run of free clusters on the volume.
-fn longest_free_run(io: &mut PathIo) -> u64 {
-    let bm = bitmap::locate_bitmap_io(io).expect("locate $Bitmap");
-    let (mut lo, mut hi) = (0u64, bm.total_bits);
-    while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        let found = bitmap::find_free_run_io(io, &bm, mid, 0).expect("scan $Bitmap");
-        if found.is_some() {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    lo
-}
-
-/// Cut the volume's free space into one-cluster holes: `2 * HOLES`
-/// one-cluster files, every free run longer than one cluster filled by a
-/// file of its own, then every other one-cluster file unlinked.
 fn fragment_free_space(img: &str) {
-    let mut io = PathIo::open_rw(Path::new(img)).expect("open_rw");
-    let one = vec![0xC5u8; CLUSTER as usize];
-    for i in 0..2 * HOLES {
-        let name = format!("c{i}");
-        write::create_file_io(&mut io, "/", &name).expect("create a one-cluster file");
-        write::write_file_contents_io(&mut io, &format!("/{name}"), &one)
-            .expect("write a one-cluster file");
-    }
-    let mut fill = 0;
-    loop {
-        let longest = longest_free_run(&mut io);
-        if longest < 2 {
-            break;
-        }
-        let name = format!("fill{fill}");
-        write::create_file_io(&mut io, "/", &name).expect("create a filler");
-        write::write_file_contents_io(
-            &mut io,
-            &format!("/{name}"),
-            &vec![0x3Cu8; (longest * CLUSTER as u64) as usize],
-        )
-        .unwrap_or_else(|e| panic!("fill a free run of {longest} clusters: {e}"));
-        fill += 1;
-    }
-    for i in (1..2 * HOLES).step_by(2) {
-        write::unlink_io(&mut io, &format!("/c{i}")).expect("unlink a one-cluster file");
-    }
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
-    let longest = longest_free_run(&mut io);
+    let longest = fragment_free_space::fragment_free_space(img, HOLES, CLUSTER);
     assert!(
         longest < STREAM_CLUSTERS as u64,
         "the free space was not fragmented: a run of {longest} clusters holds the stream"
@@ -319,11 +273,12 @@ fn stream_is_true(img: &str, rec: u64, expected: &[u8], what: &str) -> usize {
     extents
 }
 
-fn rewrite(img: &str, data: &[u8], what: &str) {
-    let mut io = PathIo::open_rw(Path::new(img)).expect("open_rw");
+/// Rewrites the stream, which asks for at least `syncs` syncs.
+fn rewrite(img: &str, data: &[u8], what: &str, syncs: u64) {
+    let mut io = common::UnsyncedIo::open_rw(Path::new(img)).expect("open_rw");
     write::write_named_stream_io(&mut io, "/f", STREAM, data)
         .unwrap_or_else(|e| panic!("{what}: write {} bytes to /f:big: {e}", data.len()));
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    io.sync_now(syncs);
 }
 
 /// A split named stream grows, takes a change inside it, is rewritten
@@ -336,23 +291,23 @@ fn a_split_named_stream_keeps_its_extents_true_through_rewrites() {
     fragment_free_space(&img);
     let cluster = CLUSTER as usize;
     let mut expected = pattern(STREAM_CLUSTERS * cluster - 100);
-    rewrite(&img, &expected, "the first write");
+    rewrite(&img, &expected, "the first write", 406);
     let extents = stream_is_true(&img, rec, &expected, "the first write");
     assert!(extents > 1, "the stream is in {extents} extent, not split");
 
     // The one-cluster files left between the holes go too, so a stream as
     // long again finds room, still one cluster at a time.
-    let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
+    let mut io = common::UnsyncedIo::open_rw(Path::new(&img)).expect("open_rw");
     for i in (0..2 * HOLES).step_by(2) {
         write::unlink_io(&mut io, &format!("/c{i}")).expect("unlink a one-cluster file");
     }
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    io.sync_now(2_125);
     drop(io);
 
     // Grown past its end.
     expected.resize(expected.len() + cluster, 0);
     expected.extend_from_slice(&vec![0x7Eu8; 9 * cluster]);
-    rewrite(&img, &expected, "growing it");
+    rewrite(&img, &expected, "growing it", 807);
     let extents = stream_is_true(&img, rec, &expected, "growing it");
     assert!(
         extents > 1,
@@ -362,23 +317,23 @@ fn a_split_named_stream_keeps_its_extents_true_through_rewrites() {
     // Changed inside.
     let at = 150 * cluster + 7;
     expected[at..at + 3 * cluster].fill(0xA5);
-    rewrite(&img, &expected, "a change inside it");
+    rewrite(&img, &expected, "a change inside it", 808);
     stream_is_true(&img, rec, &expected, "a change inside it");
 
     // Rewritten whole at the same length.
     expected = expected.iter().map(|b| b ^ 0x5A).collect();
-    rewrite(&img, &expected, "a rewrite");
+    rewrite(&img, &expected, "a rewrite", 808);
     stream_is_true(&img, rec, &expected, "a rewrite");
 
     // Cut short to two clusters: one extent, the rest gone with their
     // entries.
     expected.truncate(2 * cluster - 9);
-    rewrite(&img, &expected, "cutting it short");
+    rewrite(&img, &expected, "cutting it short", 408);
     let extents = stream_is_true(&img, rec, &expected, "cutting it short");
     assert_eq!(extents, 1, "a two-cluster stream is in {extents} extents");
 
     // Extended again with zeros.
     expected.resize(300 * cluster, 0);
-    rewrite(&img, &expected, "extending it");
+    rewrite(&img, &expected, "extending it", 21);
     stream_is_true(&img, rec, &expected, "extending it");
 }

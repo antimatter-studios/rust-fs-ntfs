@@ -19,9 +19,16 @@ from pathlib import Path
 import yaml
 
 
+# The draft switch: GitHub's default three types plus ready_for_review, exactly.
+# A draft takes no runner and marking it ready runs everything, so this list
+# filters no ready pull request; any other key or list is still a filter.
+READY_TYPES = "    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]"
+
+
 def pr_trigger_unfiltered(text):
     # #1302: every pull request runs the whole workflow, so the guard is that
-    # the pull_request trigger carries no paths, branches or types filter.
+    # the pull_request trigger carries no paths, branches or types filter
+    # beyond READY_TYPES.
     lines = text.splitlines()
     try:
         start = lines.index("on:") + 1
@@ -34,6 +41,8 @@ def pr_trigger_unfiltered(text):
         if line.rstrip() == "  pull_request:":
             for rest in lines[i + 1:]:
                 if not rest.strip() or rest.lstrip().startswith("#"):
+                    continue
+                if rest.rstrip() == READY_TYPES:
                     continue
                 return not rest.startswith("   ")
             return True

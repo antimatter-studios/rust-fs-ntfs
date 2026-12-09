@@ -13,7 +13,7 @@
 //! it owns, and the Windows matrix has chkdsk grade the volume and read
 //! every EA back through `NtQueryEaFile`.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};

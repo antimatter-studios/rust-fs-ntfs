@@ -79,10 +79,10 @@ call_complaints() {
     done
 
     needs="$(printf '%s\n' "$job" | sed -n 's/^    needs:[[:space:]]*//p')"
-    for gate in crates-test validate-windows; do
-        [[ "$needs" =~ (^|[^a-z-])$gate([^a-z-]|$) ]] \
-            || echo "the calling job does not need $gate, so an unvalidated binary could ship"
-    done
+    # ONE NAME NOW: `gate`, release.yml's call to ci.yml, which runs the
+    # full suite and the Windows chkdsk validation as ci.yml's own jobs.
+    [[ "$needs" =~ (^|[^a-z-])gate([^a-z-]|$) ]] \
+        || echo "the calling job does not need gate, so an unvalidated binary could ship"
 }
 
 # Every copy of core's packaging still in tree $1, one per line.
@@ -93,8 +93,14 @@ copy_complaints() {
     done
     grep -qE '^  package-cli:[[:space:]]*$' "$root/.github/workflows/release.yml" \
         && echo "release.yml still has a package-cli job of its own"
-    grep -qE '^[[:space:]]*-?[[:space:]]*uses:[[:space:]]*actions/attest-build-provenance' "$root/.github/workflows/release.yml" \
-        && echo "release.yml still attests the tarballs itself"
+    # A local attestation may name the crate this repository publishes; the
+    # command-line tarballs are core's, so any other subject here is the copy
+    # this asks about.
+    while IFS= read -r line; do
+        sed -n "${line},$((line + 6))p" "$root/.github/workflows/release.yml" \
+            | grep -qE '^[[:space:]]*subject-path:[[:space:]]*target/package/\*\.crate[[:space:]]*$' \
+            || echo "release.yml attests something other than the .crate it publishes; the tarballs are core's"
+    done < <(grep -nE '^[[:space:]]*-?[[:space:]]*uses:[[:space:]]*actions/attest-build-provenance' "$root/.github/workflows/release.yml" | cut -d: -f1)
     hits="$(grep -nE 'scripts/package-cli\.sh' "$root"/.github/workflows/*.yml "$root/chores.yml" "$root"/scripts/*.sh 2>/dev/null \
         | grep -vE ':[0-9]+:[[:space:]]*#' | grep -v 'rust-fs-core/scripts/package-cli\.sh' || true)"
     [ -n "$hits" ] && echo "these run a local copy instead of ../rust-fs-core/scripts/package-cli.sh: ${hits//$root\//}"
@@ -116,10 +122,10 @@ printf '[toolchain]\nchannel = "1.95.0"\n' > "$sandbox/rust-toolchain.toml"
 good_call() {
     cat <<EOF
 jobs:
-  crates-test:
-    runs-on: ubuntu-latest
+  gate:
+    uses: ./.github/workflows/ci.yml
   cli:
-    needs: [crates-test, validate-windows]
+    needs: gate
     permissions:
       contents: write
       id-token: write
@@ -147,7 +153,7 @@ expect "$(good_call 0f7714910080f5f2a080ed6032cccf19bc338064 v0.2.18)" "FS_CORE_
 expect "$(good_call 0f7714910080f5f2a080ed6032cccf19bc338064 v0.2.23 stable)" "rust-toolchain.toml" "a floating toolchain"
 expect "$(good_call | grep -v 'attestations: write')" "attestations: write" "a call without the attestation grant"
 expect "$(good_call | grep -v 'attestations: write'; printf '    # %070000d\n' 0)" "attestations: write" "a large call without the attestation grant"
-expect "$(good_call | sed 's/needs: \[crates-test, validate-windows\]/needs: [crates-test]/')" "validate-windows" "a call not gated on chkdsk"
+expect "$(good_call | sed 's/needs: gate/needs: []/')" "does not need gate" "a call not gated on the branch gate"
 expect "$(good_call | grep -v 'uses:')" "no job calls" "no call at all"
 
 mkdir -p "$sandbox/tree/scripts" "$sandbox/tree/.github/workflows" "$sandbox/tree/tests/scripts"
@@ -162,9 +168,23 @@ jobs:
 EOF
 : > "$sandbox/tree/scripts/package-cli.sh"
 got="$(copy_complaints "$sandbox/tree")"
-for want in 'scripts/package-cli.sh is a copy' 'package-cli job of its own' 'attests the tarballs itself' 'run a local copy'; do
+for want in 'scripts/package-cli.sh is a copy' 'package-cli job of its own' 'attests something other than the .crate it publishes' 'run a local copy'; do
     case "$got" in *"$want"*) ok ;; *) bad "a tree with a packaging copy: wanted '$want', got '$got'" ;; esac
 done
+
+cat > "$sandbox/tree/.github/workflows/release.yml" <<'EOF2'
+jobs:
+  publish:
+    steps:
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: target/package/*.crate
+EOF2
+got="$(copy_complaints "$sandbox/tree")"
+case "$got" in
+    *attest*) bad "a tree attesting only the .crate it publishes: got '$got'" ;;
+    *) ok ;;
+esac
 
 if [ "$fail" -gt 0 ]; then
     echo "release-cli-from-core: $pass passed, $fail failed"

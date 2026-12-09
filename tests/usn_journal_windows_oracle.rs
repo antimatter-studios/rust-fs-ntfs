@@ -19,7 +19,7 @@
 
 #![allow(unused_unsafe)]
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::AttrType;
 use fs_ntfs::block_io::{BlockIo, PathIo};
@@ -108,7 +108,7 @@ fn last_error() -> String {
 fn copy_of_fixture(stem: &str) -> String {
     require_fixtures();
     let copy = common::temp_image_path(stem);
-    std::fs::copy(IMG, &copy).expect("copy the fixture");
+    common::copy_sparse(IMG, &copy).expect("copy the fixture");
     copy
 }
 

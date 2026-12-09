@@ -18,23 +18,22 @@ use crate::compression;
 use crate::error::Error as NtfsError;
 use crate::mft_io::{self, BootParams};
 use crate::primitives::{
-    AttributeValue, FileNameEvidence, MftMap, NtfsPrimitiveAPI, RecordEvidence, ResolvedRecord,
-    SalvageStream,
+    AttributeEvidence, AttributeValue, FileNameEvidence, MftMap, NtfsPrimitiveAPI, RecordEvidence,
+    ResolvedAttribute, ResolvedRecord, SalvageStream,
 };
 use crate::read;
 use crate::volume::{RawVolume, Volume};
 use fs_core::layers::{
     check_bounds, ApiError, Candidate, CandidateKind, CandidateState, Capabilities, ClusterLayout,
     Damage, DamageKind, DamageReport, DirEntry, Encoding, Extent, ExtentWalk, FileAPI, Geometry,
-    HealthState, Integrity, Metadata, NodeKind, OpenVolume, Parent, ParentClaim, PrimitiveAPI,
-    Probe, Recognition, SalvageAdapter, SalvageError, ScanReport, Severity, Sink, Structure,
-    StructureRole, SuperblockCopy, Timestamp, Tree, TreeNode, VolumeAPI, VolumeHealth,
+    HealthState, Integrity, Metadata, NodeKind, OpenVolume, Parent, ParentClaim, PlanMetadata,
+    PrimitiveAPI, Probe, Recognition, SalvageAdapter, SalvageError, ScanReport, Severity, Sink,
+    Structure, StructureRole, SuperblockCopy, Timestamp, Tree, TreeNode, VolumeAPI, VolumeHealth,
     VolumeSupport, WalkEnd, WalkExtent,
 };
 use fs_core::BlockRead;
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::ops::ControlFlow;
 
 /// The root directory's record.
 const ROOT_RECORD: u64 = 5;
@@ -691,14 +690,51 @@ impl<D: BlockRead> PrimitiveAPI for NtfsVolume<D> {
     }
 }
 
-/// What a candidate is: one file record.
+/// [`NtfsCandidate::record`] of a carved record whose header claims no
+/// number (a layout older than NTFS 3.1).
+pub const NO_RECORD_NUMBER: u64 = u64::MAX;
+
+/// The step a scan looks for a record's signature at: records start on
+/// 512-byte boundaries whatever the sector size.
+const SCAN_STRIDE: u64 = 512;
+/// Bytes a scan reads at once.
+const SCAN_CHUNK: u64 = 1 << 20;
+const RECORD_NUMBER_MASK: u64 = 0x0000_ffff_ffff_ffff;
+
+/// What a candidate is: a file record, or one named `$DATA` stream of one.
+///
+/// A record is found wherever its signature lies on the source, at any
+/// 512-byte boundary. One the live `$MFT` maps is numbered by where the map
+/// puts it. One found anywhere else -- an orphaned copy in free space, a
+/// record a damaged `$MFT` run list no longer reaches -- is *carved*, and is
+/// numbered by its own header's claim.
+///
+/// A file record's candidate is the record and its unnamed `$DATA` stream.
+/// Each named stream (an alternate data stream) is a candidate of its own,
+/// located at the attribute holding the stream's first extent: in the base
+/// record, or in an extension record its `$ATTRIBUTE_LIST` names.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NtfsCandidate {
-    /// The record's number in `$MFT`.
+    /// The base record's number in `$MFT`; for a carved record, its own
+    /// header's claim, or [`NO_RECORD_NUMBER`] when it makes none.
     pub record: u64,
-    /// The record's sequence number.
+    /// The base record's sequence number.
     pub sequence: u16,
+    /// The named `$DATA` stream this candidate is; empty for the record
+    /// itself and its unnamed stream.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stream: String,
+    /// Where the base record starts on the source.
+    #[serde(default)]
+    pub record_offset: u64,
+    /// Found outside the records the live `$MFT` maps.
+    #[serde(default)]
+    pub carved: bool,
+    /// The extension records read for the base record's `$ATTRIBUTE_LIST`,
+    /// by number.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<u64>,
 }
 
 /// NTFS's salvage adapter: the boot parameters, and nothing read from a
@@ -706,6 +742,91 @@ pub struct NtfsCandidate {
 #[derive(Clone, Debug)]
 pub struct NtfsAdapter {
     boot: Option<BootParams>,
+}
+
+/// The attribute holding a stream's first extent: the lowest starting VCN.
+fn lead_attribute<'r>(resolved: &'r ResolvedRecord, name: &str) -> Option<&'r ResolvedAttribute> {
+    resolved
+        .attributes
+        .iter()
+        .filter(|entry| {
+            entry.attribute.type_code == AttrType::Data as u32 && entry.attribute.name == name
+        })
+        .min_by_key(|entry| match &entry.attribute.value {
+            AttributeValue::NonResident { first_vcn, .. } => *first_vcn,
+            AttributeValue::Resident(_) => 0,
+        })
+}
+
+/// The record a resolved attribute was read from.
+fn holder_of<'r>(
+    base: &'r RecordEvidence,
+    resolved: &'r ResolvedRecord,
+    entry: &ResolvedAttribute,
+) -> Option<&'r RecordEvidence> {
+    if entry.in_base {
+        return Some(base);
+    }
+    resolved
+        .extensions
+        .iter()
+        .find(|(number, _)| Some(*number) == entry.record)
+        .map(|(_, record)| record)
+}
+
+/// The bytes of `attribute` in the record that holds it.
+fn attribute_extent(holder: &RecordEvidence, attribute: &AttributeEvidence) -> Option<Extent> {
+    let fixed = holder.fixed.as_ref()?;
+    let length = fixed.get(attribute.offset + 4..attribute.offset + 8)?;
+    let length = u32::from_le_bytes(length.try_into().ok()?);
+    Some(Extent::new(
+        holder.offset.checked_add(attribute.offset as u64)?,
+        u64::from(length),
+    ))
+}
+
+fn signature(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"FILE") || bytes.starts_with(b"BAAD")
+}
+
+/// Streams candidates to the sink in location order, up to `below`; true
+/// when the sink stopped the scan.
+fn flush(
+    pending: &mut std::collections::BTreeMap<u64, Candidate<NtfsCandidate>>,
+    below: u64,
+    sink: &mut dyn Sink<Candidate<NtfsCandidate>>,
+    report: &mut ScanReport,
+) -> bool {
+    while let Some(entry) = pending.first_entry() {
+        if *entry.key() >= below {
+            break;
+        }
+        let candidate = entry.remove();
+        let offset = candidate.location.offset;
+        report.candidates += 1;
+        if sink.accept(candidate).is_break() {
+            report.stopped_at = Some(offset + 1);
+            return true;
+        }
+    }
+    false
+}
+
+/// Adds `extent`, clipped to `range`, to the unreadable ranges, merging it
+/// with the last when they touch.
+fn push_unreadable(report: &mut ScanReport, extent: Extent, range: Extent) {
+    let start = extent.offset.max(range.offset);
+    let end = extent
+        .offset
+        .saturating_add(extent.length)
+        .min(range.offset.saturating_add(range.length));
+    if start >= end {
+        return;
+    }
+    match report.unreadable.last_mut() {
+        Some(last) if last.offset + last.length == start => last.length = end - last.offset,
+        _ => report.unreadable.push(Extent::new(start, end - start)),
+    }
 }
 
 impl NtfsAdapter {
@@ -727,29 +848,279 @@ impl NtfsAdapter {
         self.boot.as_ref()
     }
 
+    /// The name and times a materialization plan carries for a candidate:
+    /// `plan.metadata = adapter.plan_metadata(source, &candidate)?`.
+    ///
+    /// The name is the candidate's. Times are the base record's
+    /// `$STANDARD_INFORMATION` FILETIMEs (100 ns since 1601-01-01 UTC) in
+    /// decimal. A time is absent when it is zero, and all three are absent
+    /// when the record cannot be read, does not validate, or has another
+    /// sequence number than the candidate's.
+    pub fn plan_metadata(
+        &self,
+        source: &dyn BlockRead,
+        candidate: &Candidate<NtfsCandidate>,
+    ) -> Result<PlanMetadata, SalvageError> {
+        let raw = raw_view(source);
+        let (_, lookup) = self.maps(&raw)?;
+        let times = self
+            .load(&raw, &lookup, &candidate.detail)
+            .filter(|(base, _)| {
+                base.sequence == candidate.detail.sequence
+                    && (!candidate.detail.carved
+                        || candidate.detail.record == NO_RECORD_NUMBER
+                        || base.record_number == Some(candidate.detail.record))
+            })
+            .and_then(|(base, _)| base.standard_information());
+        let time = |nt: u64| (nt != 0).then(|| nt.to_string());
+        Ok(PlanMetadata {
+            name: candidate.name.clone(),
+            created: times.as_ref().and_then(|t| time(t.created_nt)),
+            modified: times.as_ref().and_then(|t| time(t.modified_nt)),
+            accessed: times.as_ref().and_then(|t| time(t.accessed_nt)),
+        })
+    }
+
     fn geometry(&self) -> Result<&BootParams, SalvageError> {
         self.boot.as_ref().ok_or(SalvageError::NoGeometry)
     }
 
-    fn map(&self, raw: &RawVolume<View<'_>>) -> Result<MftMap, SalvageError> {
-        record_map(raw, self.geometry()?).map_err(|_| SalvageError::NoGeometry)
+    /// The live `$MFT`'s map when `$MFT` or `$MFTMirr` gives one, and the
+    /// map records are looked up through: the live one, or else the
+    /// hypothesis that `$MFT` runs on unbroken from where the boot sector
+    /// puts it, which a record read through it is checked against.
+    fn maps(&self, raw: &RawVolume<View<'_>>) -> Result<(Option<MftMap>, MftMap), SalvageError> {
+        let boot = self.geometry()?;
+        if let Ok(map) = record_map(raw, boot) {
+            return Ok((Some(map.clone()), map));
+        }
+        let hypothesis = MftMap::contiguous(
+            boot.mft_lcn
+                .checked_mul(boot.cluster_size)
+                .ok_or(SalvageError::NoGeometry)?,
+            boot.file_record_size as usize,
+            boot.bytes_per_sector,
+            boot.cluster_size,
+        )
+        .map_err(|_| SalvageError::NoGeometry)?;
+        Ok((None, hypothesis))
     }
 
-    fn resolve(
+    /// A candidate's base record, read again where the scan found it, with
+    /// every attribute its `$ATTRIBUTE_LIST` names.
+    fn load(
         &self,
         raw: &RawVolume<View<'_>>,
         map: &MftMap,
-        record: u64,
+        detail: &NtfsCandidate,
     ) -> Option<(RecordEvidence, ResolvedRecord)> {
-        let base = raw.read_mapped_record(map, record).ok()?;
+        let boot = self.boot.as_ref()?;
+        let base = if detail.carved {
+            raw.read_file_record_at(
+                detail.record_offset,
+                boot.file_record_size as usize,
+                boot.bytes_per_sector,
+            )
+            .ok()?
+        } else {
+            raw.read_mapped_record(map, detail.record).ok()?
+        };
         base.fixed.as_ref()?;
         let resolved = raw.resolve_salvage_record(&base, map).ok()?;
         Some((base, resolved))
     }
 
+    /// The candidates one record found at `record.offset` makes: the record
+    /// itself, when it is a base record or a damaged one, and each named
+    /// stream whose first extent it holds. `number` is where the live map
+    /// puts it, `None` for a carved record.
+    fn record_candidates(
+        &self,
+        raw: &RawVolume<View<'_>>,
+        live: Option<&MftMap>,
+        lookup: &MftMap,
+        record: &RecordEvidence,
+        number: Option<u64>,
+    ) -> Vec<Candidate<NtfsCandidate>> {
+        let Some(boot) = self.boot.as_ref() else {
+            return Vec::new();
+        };
+        let carved = number.is_none();
+        let location = Extent::new(record.offset, boot.file_record_size);
+        let claimed = number.or(record.record_number).unwrap_or(NO_RECORD_NUMBER);
+        if record.fixed.is_none() {
+            // Something shaped like a record that failed its check is kept
+            // as evidence that a record was here.
+            return vec![Candidate {
+                location,
+                kind: CandidateKind::Other,
+                state: CandidateState::Unknown,
+                integrity: Integrity::Failed,
+                name: None,
+                size: None,
+                detail: NtfsCandidate {
+                    record: claimed,
+                    sequence: u16::from_le_bytes([record.raw[0x10], record.raw[0x11]]),
+                    stream: String::new(),
+                    record_offset: record.offset,
+                    carved,
+                    extensions: Vec::new(),
+                },
+            }];
+        }
+        if record.base_reference != 0 {
+            // An extension record: the named streams whose first extent it
+            // holds, found through its base record. Its base is read where
+            // the live map puts it, or the hypothesis without one, and must
+            // name this very record, read at this offset: a copy of an
+            // extension record found anywhere else is an old one.
+            let map = live.unwrap_or(lookup);
+            let base_number = record.base_reference & RECORD_NUMBER_MASK;
+            let Ok(base) = raw.read_mapped_record(map, base_number) else {
+                return Vec::new();
+            };
+            if base.fixed.is_none()
+                || base.base_reference != 0
+                || base.sequence != (record.base_reference >> 48) as u16
+            {
+                return Vec::new();
+            }
+            let Ok(resolved) = raw.resolve_salvage_record(&base, map) else {
+                return Vec::new();
+            };
+            let here: Vec<u64> = resolved
+                .extensions
+                .iter()
+                .filter(|(_, extension)| extension.offset == record.offset)
+                .map(|(number, _)| *number)
+                .collect();
+            return Self::stream_candidates(
+                &base,
+                &resolved,
+                base_number,
+                live.is_none(),
+                record,
+                |entry| !entry.in_base && entry.record.is_some_and(|n| here.contains(&n)),
+            );
+        }
+        let resolved = raw.resolve_salvage_record(record, lookup).ok();
+        let names = resolved
+            .as_ref()
+            .map(ResolvedRecord::file_names)
+            .unwrap_or_else(|| record.file_names());
+        let size = (!record.is_directory)
+            .then(|| {
+                resolved
+                    .as_ref()
+                    .and_then(|r| r.stream(""))
+                    .map(|s| s.len())
+            })
+            .flatten();
+        let mut found = vec![Candidate {
+            location,
+            kind: if claimed < FIRST_USER_RECORD && claimed != ROOT_RECORD {
+                CandidateKind::Structure
+            } else if record.is_directory {
+                CandidateKind::Directory
+            } else {
+                CandidateKind::File
+            },
+            state: if record.in_use {
+                CandidateState::Live
+            } else {
+                CandidateState::Deleted
+            },
+            integrity: if record.issues.is_empty() {
+                Integrity::Verified
+            } else {
+                Integrity::Failed
+            },
+            name: best_name(&names).map(|name| name.name.clone()),
+            size,
+            detail: NtfsCandidate {
+                record: claimed,
+                sequence: record.sequence,
+                stream: String::new(),
+                record_offset: record.offset,
+                carved,
+                extensions: resolved
+                    .as_ref()
+                    .map(|r| r.extensions.iter().map(|(number, _)| *number).collect())
+                    .unwrap_or_default(),
+            },
+        }];
+        if let Some(resolved) = &resolved {
+            found.extend(Self::stream_candidates(
+                record,
+                resolved,
+                claimed,
+                carved,
+                record,
+                |entry| entry.in_base,
+            ));
+        }
+        found
+    }
+
+    /// The candidates of `base`'s named streams whose first extent
+    /// `holder` holds, as `held` tells.
+    fn stream_candidates(
+        base: &RecordEvidence,
+        resolved: &ResolvedRecord,
+        number: u64,
+        carved: bool,
+        holder: &RecordEvidence,
+        held: impl Fn(&ResolvedAttribute) -> bool,
+    ) -> Vec<Candidate<NtfsCandidate>> {
+        let names = resolved.file_names();
+        let name = best_name(&names);
+        let mut found: Vec<Candidate<NtfsCandidate>> = resolved
+            .streams()
+            .into_iter()
+            .filter(|stream| !stream.name.is_empty())
+            .filter_map(|stream| {
+                let lead = lead_attribute(resolved, &stream.name)?;
+                if !held(lead) {
+                    return None;
+                }
+                let location = attribute_extent(holder, &lead.attribute)?;
+                Some(Candidate {
+                    location,
+                    kind: CandidateKind::File,
+                    state: if base.in_use {
+                        CandidateState::Live
+                    } else {
+                        CandidateState::Deleted
+                    },
+                    integrity: if base.issues.is_empty() && holder.issues.is_empty() {
+                        Integrity::Verified
+                    } else {
+                        Integrity::Failed
+                    },
+                    name: name.map(|name| format!("{}:{}", name.name, stream.name)),
+                    size: Some(stream.len()),
+                    detail: NtfsCandidate {
+                        record: number,
+                        sequence: base.sequence,
+                        stream: stream.name.clone(),
+                        record_offset: base.offset,
+                        carved,
+                        extensions: resolved
+                            .extensions
+                            .iter()
+                            .map(|(number, _)| *number)
+                            .collect(),
+                    },
+                })
+            })
+            .collect();
+        found.sort_by_key(|candidate| candidate.location.offset);
+        found
+    }
+
     fn walk_stream(
         &self,
-        base: &RecordEvidence,
+        holder: Option<&RecordEvidence>,
         stream: &SalvageStream,
         cluster: u64,
     ) -> ExtentWalk {
@@ -764,7 +1135,9 @@ impl NtfsAdapter {
             return walk;
         }
         if let Some(value) = &stream.resident {
-            match resident_extents(base, &stream.name, value.len(), cluster) {
+            match holder
+                .and_then(|holder| resident_extents(holder, &stream.name, value.len(), cluster))
+            {
                 Some(extents) => walk.extents = extents,
                 None => walk.end = WalkEnd::Broken,
             }
@@ -955,6 +1328,11 @@ impl SalvageAdapter for NtfsAdapter {
         Capabilities::default()
     }
 
+    /// Every record whose signature starts on a 512-byte boundary of the
+    /// range, whether or not the live `$MFT` maps it (see
+    /// [`NtfsCandidate`]), in location order. `$MFTMirr`'s copies are left
+    /// out: [`PrimitiveAPI::structures`] names them. A record that starts
+    /// before the range is read for the candidates it locates inside it.
     fn find_candidates(
         &self,
         source: &dyn BlockRead,
@@ -992,145 +1370,131 @@ impl SalvageAdapter for NtfsAdapter {
             report.unreadable = lost;
             return Ok(report);
         }
-        let map = match self.map(&raw) {
-            Ok(map) => map,
-            Err(error) => {
-                // The records cannot be found: what could not be read is
-                // the evidence, when that is why.
-                let boot = self.geometry()?;
-                let lost: Vec<Extent> = [
-                    boot.mft_lcn.checked_mul(boot.cluster_size),
-                    boot.mft_mirror_offset(),
-                ]
-                .into_iter()
-                .flatten()
-                .map(|at| Extent::new(at, boot.file_record_size))
-                .filter(|extent| {
-                    extent.offset < range_end && extent.offset + extent.length > range.offset
-                })
-                .filter(|extent| !readable(source, *extent))
-                .collect();
-                if lost.is_empty() {
-                    return Err(error);
+        let boot = *self.geometry()?;
+        let (live, lookup) = self.maps(&raw)?;
+        let size = source.size_bytes();
+        let record_size = boot.file_record_size;
+        let mft: Vec<(u64, u64)> = live
+            .iter()
+            .flat_map(|map| map.runs())
+            .filter_map(|run| {
+                Some((
+                    run.lcn?.checked_mul(boot.cluster_size)?,
+                    run.length.checked_mul(boot.cluster_size)?,
+                ))
+            })
+            .collect();
+        let mirror = boot
+            .mft_mirror_offset()
+            .map(|at| (at, boot.mft_mirror_records().saturating_mul(record_size)));
+        let inside = |at: u64, (start, length): (u64, u64)| at >= start && at - start < length;
+        let mut pending = std::collections::BTreeMap::new();
+        let mut chunk_at =
+            range.offset.saturating_sub(record_size.saturating_sub(1)) / SCAN_STRIDE * SCAN_STRIDE;
+        let mut buffer = Vec::new();
+        while chunk_at < range_end {
+            let length = SCAN_CHUNK
+                .min(size - chunk_at)
+                .min((range_end - chunk_at).next_multiple_of(SCAN_STRIDE));
+            buffer.resize(length as usize, 0);
+            // Which strides of the chunk read; all of them, unless the whole
+            // read failed and each was read on its own.
+            let mut strides = vec![true; length.div_ceil(SCAN_STRIDE) as usize];
+            if source.read_at(chunk_at, &mut buffer).is_err() {
+                for (index, chunk) in buffer.chunks_mut(SCAN_STRIDE as usize).enumerate() {
+                    let at = chunk_at + index as u64 * SCAN_STRIDE;
+                    if source.read_at(at, chunk).is_err() {
+                        strides[index] = false;
+                        push_unreadable(&mut report, Extent::new(at, chunk.len() as u64), range);
+                    }
                 }
-                report.unreadable = lost;
-                return Ok(report);
             }
-        };
-        let records = map.records().unwrap_or(0);
-        let size = self.geometry()?.file_record_size;
-        for number in 0..records {
-            let Some(offset) = map.record_offset(number) else {
-                continue;
-            };
-            if offset < range.offset || offset.saturating_add(size) > range_end {
-                continue;
-            }
-            let location = Extent::new(offset, size);
-            let record = match raw.read_mapped_record(&map, number) {
-                Ok(record) => record,
-                Err(_) => {
-                    report.unreadable.push(location);
+            for (index, readable) in strides.iter().enumerate() {
+                let within = index * SCAN_STRIDE as usize;
+                let at = chunk_at + within as u64;
+                if at >= range_end {
+                    break;
+                }
+                if flush(&mut pending, at, sink, &mut report) {
+                    return Ok(report);
+                }
+                if !readable
+                    || !signature(&buffer[within..])
+                    || at.saturating_add(record_size) > size
+                    || mirror.is_some_and(|mirror| inside(at, mirror))
+                {
                     continue;
                 }
-            };
-            if record.raw.iter().all(|byte| *byte == 0) {
-                continue;
-            }
-            let candidate = if record.fixed.is_none() {
-                if &record.raw[..4] != b"FILE" && &record.raw[..4] != b"BAAD" {
+                let number = live.as_ref().and_then(|map| map.record_number_at(at));
+                if number.is_none() && mft.iter().any(|run| inside(at, *run)) {
+                    // Inside a live record, not at its start.
                     continue;
                 }
-                Candidate {
-                    location,
-                    kind: CandidateKind::Other,
-                    state: CandidateState::Unknown,
-                    integrity: Integrity::Failed,
-                    name: None,
-                    size: None,
-                    detail: NtfsCandidate {
-                        record: number,
-                        sequence: u16::from_le_bytes([record.raw[0x10], record.raw[0x11]]),
-                    },
+                let record = match (number, live.as_ref()) {
+                    (Some(number), Some(map)) => raw.read_mapped_record(map, number),
+                    _ => raw.read_file_record_at(at, record_size as usize, boot.bytes_per_sector),
+                };
+                let Ok(record) = record else { continue };
+                for candidate in
+                    self.record_candidates(&raw, live.as_ref(), &lookup, &record, number)
+                {
+                    let location = candidate.location;
+                    if location.offset >= range.offset
+                        && location.offset < range_end
+                        && location.end().is_some_and(|end| end <= size)
+                    {
+                        pending.insert(location.offset, candidate);
+                    }
                 }
-            } else {
-                if record.base_reference != 0 {
-                    continue;
-                }
-                let resolved = raw.resolve_salvage_record(&record, &map).ok();
-                let names = resolved
-                    .as_ref()
-                    .map(ResolvedRecord::file_names)
-                    .unwrap_or_else(|| record.file_names());
-                let size = (!record.is_directory)
-                    .then(|| {
-                        resolved
-                            .as_ref()
-                            .and_then(|r| r.stream(""))
-                            .map(|s| s.len())
-                    })
-                    .flatten();
-                Candidate {
-                    location,
-                    kind: if number < FIRST_USER_RECORD && number != ROOT_RECORD {
-                        CandidateKind::Structure
-                    } else if record.is_directory {
-                        CandidateKind::Directory
-                    } else {
-                        CandidateKind::File
-                    },
-                    state: if record.in_use {
-                        CandidateState::Live
-                    } else {
-                        CandidateState::Deleted
-                    },
-                    integrity: if record.issues.is_empty() {
-                        Integrity::Verified
-                    } else {
-                        Integrity::Failed
-                    },
-                    name: best_name(&names).map(|name| name.name.clone()),
-                    size,
-                    detail: NtfsCandidate {
-                        record: number,
-                        sequence: record.sequence,
-                    },
-                }
-            };
-            report.candidates += 1;
-            if let ControlFlow::Break(()) = sink.accept(candidate) {
-                report.stopped_at = Some(offset.saturating_add(size));
-                break;
             }
+            chunk_at += length;
         }
+        flush(&mut pending, u64::MAX, sink, &mut report);
         Ok(report)
     }
 
+    /// The candidate's stream: the unnamed one of a file record, or the
+    /// named one it is, joined from every record its base record's
+    /// `$ATTRIBUTE_LIST` names.
     fn walk_extents(
         &self,
         source: &dyn BlockRead,
         candidate: &Candidate<NtfsCandidate>,
     ) -> Result<ExtentWalk, SalvageError> {
         let raw = raw_view(source);
-        let map = self.map(&raw)?;
-        let Some((base, resolved)) = self.resolve(&raw, &map, candidate.detail.record) else {
+        let (_, lookup) = self.maps(&raw)?;
+        let claimed = candidate.size.unwrap_or(0);
+        let Some((base, resolved)) = self.load(&raw, &lookup, &candidate.detail) else {
             return Ok(ExtentWalk {
                 extents: Vec::new(),
-                claimed: candidate.size.unwrap_or(0),
+                claimed,
                 end: WalkEnd::Unreadable(candidate.location),
             });
         };
-        if base.sequence != candidate.detail.sequence {
+        let renumbered = candidate.detail.carved
+            && candidate.detail.record != NO_RECORD_NUMBER
+            && base.record_number != Some(candidate.detail.record);
+        if base.sequence != candidate.detail.sequence || renumbered {
             return Ok(ExtentWalk {
                 extents: Vec::new(),
-                claimed: candidate.size.unwrap_or(0),
+                claimed,
                 end: WalkEnd::Broken,
             });
         }
-        Ok(match resolved.stream("") {
-            Some(stream) if !base.is_directory => {
-                self.walk_stream(&base, &stream, self.geometry()?.cluster_size)
+        let name = candidate.detail.stream.as_str();
+        let cluster = self.geometry()?.cluster_size;
+        Ok(match resolved.stream(name) {
+            Some(stream) if !name.is_empty() || !base.is_directory => {
+                let holder = lead_attribute(&resolved, name)
+                    .filter(|lead| matches!(lead.attribute.value, AttributeValue::Resident(_)))
+                    .and_then(|lead| holder_of(&base, &resolved, lead));
+                self.walk_stream(holder, &stream, cluster)
             }
+            None if !name.is_empty() => ExtentWalk {
+                extents: Vec::new(),
+                claimed,
+                end: WalkEnd::Broken,
+            },
             _ => ExtentWalk {
                 extents: Vec::new(),
                 claimed: 0,
@@ -1139,49 +1503,69 @@ impl SalvageAdapter for NtfsAdapter {
         })
     }
 
+    /// Each candidate under the directories its names claim. A named
+    /// stream is claimed by its file's names, as `file:stream`. Where two
+    /// candidates are one record, a mapped one is the parent before a
+    /// carved copy, then the first on the source.
     fn rebuild_tree(
         &self,
         source: &dyn BlockRead,
         candidates: &[Candidate<NtfsCandidate>],
     ) -> Result<Tree, SalvageError> {
         let raw = raw_view(source);
-        let map = self.map(&raw)?;
+        let (_, lookup) = self.maps(&raw)?;
         // Parents and nodes are named by the candidate's location offset.
-        let index: std::collections::HashMap<u64, u64> = candidates
+        let mut index: std::collections::HashMap<u64, (bool, u64)> =
+            std::collections::HashMap::new();
+        for candidate in candidates
             .iter()
-            .rev()
-            .map(|candidate| (candidate.detail.record, candidate.location.offset))
-            .collect();
+            .filter(|candidate| candidate.detail.stream.is_empty())
+            .filter(|candidate| candidate.detail.record != NO_RECORD_NUMBER)
+        {
+            let key = (candidate.detail.carved, candidate.location.offset);
+            index
+                .entry(candidate.detail.record)
+                .and_modify(|best| *best = (*best).min(key))
+                .or_insert(key);
+        }
+        let parent_of = |record: u64| index.get(&record).map(|(_, offset)| *offset);
         let mut nodes = Vec::with_capacity(candidates.len());
         for candidate in candidates {
+            let suffix = match candidate.detail.stream.as_str() {
+                "" => String::new(),
+                stream => format!(":{stream}"),
+            };
             let mut parents = Vec::new();
             if candidate.detail.record == ROOT_RECORD {
                 parents.push(ParentClaim {
                     parent: Parent::Root,
-                    name: None,
+                    name: (!suffix.is_empty()).then(|| suffix.clone().into_bytes()),
                     state: candidate.state,
                 });
-            } else if let Some((_, resolved)) = self.resolve(&raw, &map, candidate.detail.record) {
+            } else if let Some((_, resolved)) = self.load(&raw, &lookup, &candidate.detail) {
                 for name in resolved.file_names() {
                     if name.is_dos_only() {
                         continue;
                     }
                     let parent = if name.parent_record == ROOT_RECORD {
-                        match index.get(&ROOT_RECORD) {
-                            Some(root) => Parent::Candidate(*root),
+                        match parent_of(ROOT_RECORD) {
+                            Some(root) => Parent::Candidate(root),
                             None => Parent::Root,
                         }
                     } else {
-                        match index.get(&name.parent_record) {
-                            Some(parent) => Parent::Candidate(*parent),
+                        match parent_of(name.parent_record) {
+                            Some(parent) => Parent::Candidate(parent),
                             None => continue,
                         }
                     };
-                    parents.push(ParentClaim {
+                    let claim = ParentClaim {
                         parent,
-                        name: Some(name.name.clone().into_bytes()),
+                        name: Some(format!("{}{suffix}", name.name).into_bytes()),
                         state: candidate.state,
-                    });
+                    };
+                    if !parents.contains(&claim) {
+                        parents.push(claim);
+                    }
                 }
             }
             nodes.push(TreeNode {
@@ -1434,9 +1818,100 @@ pub struct NtfsNode {
     pub sequence: u16,
 }
 
+/// One `$DATA` stream of a file or directory.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NtfsStream {
+    /// Empty for the unnamed stream, which holds a file's contents.
+    pub name: String,
+    pub size: u64,
+}
+
 impl<D: BlockRead> NtfsVolume<D> {
     fn stat(&self, node: &NtfsNode) -> Result<read::Stat, LayerError> {
         self.read_io(|io| read::read_stat(io, node.record))
+    }
+
+    /// A file's or directory's `$DATA` streams: the unnamed one first, when
+    /// it has one, then its named streams (alternate data streams) in the
+    /// order its record, or its `$ATTRIBUTE_LIST` when it has one, names
+    /// them. A stream held in extension records is listed once.
+    pub fn streams(&self, node: &NtfsNode) -> Result<Vec<NtfsStream>, LayerError> {
+        self.require_files()?;
+        let names = self.read_io(|io| {
+            let (_, record) = mft_io::read_mft_record_io(io, node.record)?;
+            let mut names: Vec<String> = Vec::new();
+            if crate::attr_io::find_attribute(&record, AttrType::AttributeList, None).is_some() {
+                let list =
+                    read::read_attribute_value(io, node.record, AttrType::AttributeList, None)?;
+                for entry in read::parse_attribute_list(&list)? {
+                    if entry.type_code == AttrType::Data as u32 {
+                        names.push(entry.name.unwrap_or_default());
+                    }
+                }
+            } else {
+                for attribute in crate::attr_io::iter_attributes(&record) {
+                    if attribute.type_code == AttrType::Data as u32 {
+                        names.push(crate::attr_io::decode_attr_name(&record, &attribute));
+                    }
+                }
+            }
+            Ok(names)
+        })?;
+        let mut streams: Vec<NtfsStream> = Vec::new();
+        for name in names {
+            if streams.iter().any(|stream| stream.name == name) {
+                continue;
+            }
+            let size = self.stream_size(node, &name)?;
+            streams.push(NtfsStream { name, size });
+        }
+        streams.sort_by_key(|stream| !stream.name.is_empty());
+        Ok(streams)
+    }
+
+    fn stream_size(&self, node: &NtfsNode, name: &str) -> Result<u64, LayerError> {
+        let label = (!name.is_empty()).then_some(name);
+        self.read_io(|io| read::attribute_allocation_io(io, node.record, AttrType::Data, label))?
+            .map(|allocation| allocation.data_size)
+            .ok_or_else(|| {
+                ApiError::NotFound(format!("record {} has no stream {name:?}", node.record)).into()
+            })
+    }
+
+    /// Reads a `$DATA` stream from `offset`, as [`FileAPI::read_at`] reads
+    /// the unnamed one: exactly the smaller of the bytes left and the
+    /// output's length. `name` is empty for the unnamed stream. A stream held
+    /// in extension records is read whole, through the `$ATTRIBUTE_LIST`.
+    pub fn read_stream_at(
+        &self,
+        node: &NtfsNode,
+        name: &str,
+        offset: u64,
+        output: &mut [u8],
+    ) -> Result<usize, LayerError> {
+        self.require_files()?;
+        if name.is_empty() {
+            return self.read_at(node, offset, output);
+        }
+        let size = self.stream_size(node, name)?;
+        if offset >= size || output.is_empty() {
+            return Ok(0);
+        }
+        let length = (size - offset).min(output.len() as u64) as usize;
+        let bytes = self.read_io(|io| {
+            read::read_attribute_range(io, node.record, AttrType::Data, Some(name), offset, length)
+        })?;
+        if bytes.len() != length {
+            return Err(ApiError::Bounds {
+                offset,
+                length: length as u64,
+                size,
+            }
+            .into());
+        }
+        output[..length].copy_from_slice(&bytes);
+        Ok(length)
     }
 }
 
@@ -1461,7 +1936,8 @@ impl<D: BlockRead> FileAPI for NtfsVolume<D> {
         if !stat.is_dir {
             return Err(ApiError::NotADirectory(format!("record {}", directory.record)).into());
         }
-        let entries = self.read_io(|io| read::read_dir_entries(io, directory.record))?;
+        let entries =
+            self.read_io(|io| read::read_dir_entries_for_salvage(io, directory.record))?;
         let mut out = Vec::with_capacity(entries.len());
         for entry in entries {
             if entry.name == "." || entry.name == ".." || entry.record_number < FIRST_USER_RECORD {

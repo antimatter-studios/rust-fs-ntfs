@@ -1,12 +1,14 @@
 //! One directory grows past the 64 index blocks an eight-byte resident
 //! `$Bitmap:$I30` describes (#1398, source #1346).
 
-mod common;
+use crate::common;
+use crate::common::counted_saves;
 
+use counted_saves::UnsyncedIo;
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::mkfs::format_filesystem;
-use fs_ntfs::{mft_io, write};
+use fs_ntfs::{fsck, mft_io, write};
 use ntfs::indexes::NtfsFileNameIndex;
 use ntfs::{Ntfs, NtfsReadSeek};
 use std::io::BufReader;
@@ -75,6 +77,16 @@ fn read_directory(img: &str, with_content: &[usize]) -> (Vec<String>, Vec<Vec<u8
     (names, contents)
 }
 
+// Keep the path mutators' preflight before each operation on the scratch handle.
+fn prepare_write(io: &mut UnsyncedIo) {
+    let boot = mft_io::read_boot_params_io(io).expect("read fixture geometry");
+    assert_eq!(boot.bytes_per_sector, 512);
+    assert_eq!(boot.cluster_size, u64::from(CLUSTER));
+    assert_eq!(boot.file_record_size, u64::from(CLUSTER));
+    fsck::prepare_rw_mount_io(io).expect("check that the fixture can be opened for writes");
+    fsck::retire_usn_journal_io(io).expect("retire the change journal");
+}
+
 #[test]
 fn one_directory_grows_past_sixty_four_index_blocks() {
     let img = common::temp_image_path("index_bitmap_growth");
@@ -95,17 +107,27 @@ fn one_directory_grows_past_sixty_four_index_blocks() {
     <PathIo as BlockIo>::sync(&mut io).expect("sync");
     drop(io);
     let path = Path::new(&img);
-    let directory = write::mkdir(path, "/", "d").expect("mkdir");
+    let mut io = UnsyncedIo::open_scratch(path).expect("open directory growth fixture");
+    prepare_write(&mut io);
+    let directory = write::mkdir_io(&mut io, "/", "d").expect("mkdir");
+    io.assert_saved();
 
     let with_content: Vec<usize> = (0..NAMES).step_by(CONTENT_EVERY).collect();
     for i in 0..NAMES {
-        write::create_file(path, "/d", &name(i))
+        prepare_write(&mut io);
+        write::create_file_io(&mut io, "/d", &name(i))
             .unwrap_or_else(|e| panic!("create {} after {i} names: {e}", name(i)));
+        io.assert_saved();
         if i % CONTENT_EVERY == 0 {
-            write::write_file_contents(path, &format!("/d/{}", name(i)), &content(i))
+            prepare_write(&mut io);
+            write::write_file_contents_io(&mut io, &format!("/d/{}", name(i)), &content(i))
                 .expect("write content");
+            io.assert_saved();
         }
     }
+
+    io.persist().expect("sync the directory growth fixture");
+    drop(io);
 
     let (_, record) = mft_io::read_mft_record(path, directory).expect("directory record");
     let bitmap = attr_io::find_attribute(&record, AttrType::Bitmap, Some("$I30"))

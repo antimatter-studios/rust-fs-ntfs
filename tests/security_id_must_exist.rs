@@ -8,7 +8,7 @@
 //! id. Each such id is refused with `Kind::Invalid` before anything is
 //! written.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::error::Kind;
@@ -16,7 +16,6 @@ use fs_ntfs::mkfs::format_filesystem;
 use fs_ntfs::{read, write};
 use std::fs::File;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 const VOL_SIZE: u64 = 16 * 1024 * 1024;
 
@@ -88,13 +87,8 @@ fn an_id_with_a_descriptor_is_set() {
 #[test]
 fn an_id_from_windows_own_files_is_set_on_a_volume_windows_wrote() {
     let img = common::temp_image_path("secid_windows");
-    let out = File::create(&img).expect("create image copy");
-    let status = Command::new("gzip")
-        .args(["-dc", "test-disks/windows-interrupted-1.recovered.img.gz"])
-        .stdout(Stdio::from(out))
-        .status()
-        .expect("run gzip");
-    assert!(status.success(), "decompress the Windows fixture");
+    common::unpack_gzip_sparse("test-disks/windows-interrupted-1.recovered.img.gz", &img)
+        .expect("decompress the Windows fixture");
     let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
 
     let mut windows_id = None;

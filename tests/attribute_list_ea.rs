@@ -12,7 +12,7 @@
 //! reports the volume clean, and the list is checked to name `$EA` and
 //! `$EA_INFORMATION` where they are.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};
@@ -303,7 +303,7 @@ fn a_file_windows_spread_over_extension_records_takes_an_ea() {
         "missing {FIXTURE}; run test-disks/build-windows-native-read-fixtures.ps1 on Windows"
     );
     let img = common::temp_image_path("alea_windows");
-    std::fs::copy(FIXTURE, &img).expect("copy the fixture");
+    common::copy_sparse(FIXTURE, &img).expect("copy the fixture");
     let rec = {
         let mut io = PathIo::open_ro(Path::new(&img)).expect("open_ro");
         write::resolve_path_to_record_number_io(&mut io, "/many.bin").expect("/many.bin")

@@ -12,7 +12,7 @@
 //! `chkdsk` grades the volume. Nothing here grades the files itself.
 #![cfg(windows)]
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::AttrType;
 use fs_ntfs::block_io::PathIo;
@@ -204,19 +204,17 @@ fn an_incomplete_windows_export_is_written_for_windows_to_grade() {
         }
     }
 
-    // Where the file's data lies, read from a copy so the fixture is never
-    // opened for writing. A wrong answer here damages some other file, and
-    // Windows' hash of that file then fails the CI step.
-    let copy = common::temp_image_path("rescue_export_windows_locate");
-    std::fs::copy(IMAGE, &copy).unwrap_or_else(|e| panic!("copy {IMAGE}: {e}"));
-    let mut io = PathIo::open_rw(copy.as_ref()).expect("open the copy");
+    // Where the file's data lies. The three reads below never write, so the
+    // fixture is opened read-only: a private copy was 256 MiB of disk for
+    // an answer the fixture itself already holds, and a read-only handle
+    // cannot damage the file Windows hashes afterwards.
+    let mut io = PathIo::open_ro(Path::new(IMAGE)).expect("open the fixture read-only");
     let params = read_boot_params_io(&mut io).expect("read the boot sector");
     let number =
         resolve_path(&mut io, DAMAGED_FILE).unwrap_or_else(|e| panic!("find {DAMAGED_FILE}: {e}"));
     let (data, length) = nonresident_contiguous_disk_range(&mut io, number, AttrType::Data, None)
         .unwrap_or_else(|e| panic!("{DAMAGED_FILE}'s data as one extent: {e}"));
     drop(io);
-    std::fs::remove_file(&copy).ok();
     let sector = u64::from(params.bytes_per_sector);
     let cluster = params.cluster_size;
     assert!(

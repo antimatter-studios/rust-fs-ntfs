@@ -8,7 +8,7 @@
 //! 4-byte entry alignment. Every test formats its own in-memory volume — no
 //! fixture images required.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::mkfs::format_filesystem;

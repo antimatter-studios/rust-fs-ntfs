@@ -7,7 +7,7 @@
 //! lives there — under the name the caller asked for. Not a missing file:
 //! the wrong file's contents, served as the right one (#257).
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::mkfs::format_filesystem;

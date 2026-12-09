@@ -21,7 +21,7 @@
 
 #![allow(unused_unsafe)]
 
-mod common;
+use crate::common;
 
 use std::ffi::{c_char, c_void, CString};
 
@@ -35,7 +35,7 @@ const BASIC_IMG: &str = "test-disks/ntfs-basic.img";
 
 fn copy_fixture(tag: &str) -> String {
     let dst = common::temp_image_path(format!("capi_fs_core_rw_{tag}"));
-    std::fs::copy(BASIC_IMG, &dst).expect("copy fixture");
+    common::copy_sparse(BASIC_IMG, &dst).expect("copy fixture");
     dst
 }
 

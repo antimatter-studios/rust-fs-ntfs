@@ -10,7 +10,7 @@ for file in "$img" "$oracle"; do
         finish
     fi
 done
-cp "$img" "$SANDBOX/before.img"
+copy_image "$img" "$SANDBOX/before.img"
 fs.ntfs "$img" ls -R / >"$SANDBOX/tree.json" 2>"$SANDBOX/error"
 rc=$?
 check "the Windows tree lists successfully ($(cat "$SANDBOX/error"))" test "$rc" -eq 0

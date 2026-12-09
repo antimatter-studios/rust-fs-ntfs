@@ -17,8 +17,30 @@
 # still names the fixture and the phase it was in when it stopped.
 function Write-FixturePhase {
     param([string]$Fixture, [string]$Phase)
-    Write-Host ("fixture-phase {0} {1} {2}" -f `
+    $line = ("fixture-phase {0} {1} {2}" -f `
         (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ'), $Fixture, $Phase)
+    Write-Host $line
+    if ($env:NTFS_FIXTURE_LIFECYCLE) {
+        [IO.File]::AppendAllText($env:NTFS_FIXTURE_LIFECYCLE, $line + [Environment]::NewLine)
+    }
+}
+
+function Publish-FixturePhaseState {
+    param([string]$State)
+    if ($env:NTFS_FIXTURE_PHASE_STATE) {
+        $temporary = $env:NTFS_FIXTURE_PHASE_STATE + '.next'
+        [IO.File]::WriteAllText($temporary, $State)
+        for ($attempt = 0; ; $attempt++) {
+            try {
+                [IO.File]::Move($temporary, $env:NTFS_FIXTURE_PHASE_STATE, $true)
+                return
+            } catch [IO.IOException], [UnauthorizedAccessException] {
+                # Windows refuses to replace a file the watchdog is reading.
+                if ($attempt -eq 49) { throw }
+                Start-Sleep -Milliseconds 20
+            }
+        }
+    }
 }
 
 # Runs one lifecycle phase as a nested pipeline in this runspace, so the
@@ -57,8 +79,16 @@ function Invoke-FixturePhase {
     $null = $nested.AddScript('param($fixturePhaseAction, $fixturePhaseArguments) & $fixturePhaseAction @fixturePhaseArguments', $false)
     $null = $nested.AddArgument($PhaseAction).AddArgument($PhaseArguments)
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
-    $timer = [FixturePhaseWatchdog]::Arm($nested, $PhaseTimeoutSeconds * 1000)
+    $timer = $null
     try {
+        if ($env:NTFS_FIXTURE_PHASE_STATE) {
+            Publish-FixturePhaseState (@{
+                id = [string][guid]::NewGuid()
+                name = $PhaseName
+                seconds = $PhaseTimeoutSeconds
+            } | ConvertTo-Json -Compress)
+        }
+        $timer = [FixturePhaseWatchdog]::Arm($nested, $PhaseTimeoutSeconds * 1000)
         $output = $nested.Invoke()
     } catch {
         $failure = $_.Exception
@@ -66,10 +96,11 @@ function Invoke-FixturePhase {
             $failure = $failure.InnerException
         }
     } finally {
-        $timer.Dispose()
+        if ($timer) { $timer.Dispose() }
         $stopped = $nested.InvocationStateInfo.State -eq 'Stopped'
         $errors = @($nested.Streams.Error)
         $nested.Dispose()
+        Publish-FixturePhaseState 'null'
     }
 
     if ($stopped -or $watch.Elapsed.TotalSeconds -ge $PhaseTimeoutSeconds) {
@@ -81,38 +112,6 @@ function Invoke-FixturePhase {
         throw "phase $PhaseName ran a native command that exited $global:LASTEXITCODE"
     }
     $output
-}
-
-# Detach a scratch VHD with diskpart, run as its own process with its own
-# deadline, its output kept in a file and its duration logged. The detach
-# outlasted a 30 s cleanup deadline on a different fixture in each of runs
-# 38874733868, 38897625186, 38904454140 (Dismount-DiskImage) and 38906122818
-# (diskpart run inline), so a stall now reports what diskpart printed and
-# how long it had run.
-function Dismount-ScratchVhd {
-    param([Parameter(Mandatory=$true)] [string]$Vhd, [int]$TimeoutSeconds = 120)
-    $tempRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
-    $stem = Join-Path $tempRoot ("detach-" + [guid]::NewGuid())
-    Set-Content -LiteralPath "$stem.txt" -Encoding ascii -Value @(
-        "select vdisk file=`"$Vhd`"", 'detach vdisk')
-    try {
-        $watch = [System.Diagnostics.Stopwatch]::StartNew()
-        $p = Start-Process -FilePath "$env:SystemRoot\System32\diskpart.exe" `
-            -ArgumentList '/s', "`"$stem.txt`"" -NoNewWindow -PassThru `
-            -RedirectStandardOutput "$stem.out" -RedirectStandardError "$stem.err"
-        if (-not $p.WaitForExit($TimeoutSeconds * 1000)) {
-            $p.Kill()
-            $p.WaitForExit()
-            throw ("diskpart detach vdisk did not exit within $TimeoutSeconds s: " +
-                (Get-Content -Raw -LiteralPath "$stem.out" -ErrorAction SilentlyContinue))
-        }
-        $p.WaitForExit()
-        $out = Get-Content -Raw -LiteralPath "$stem.out" -ErrorAction SilentlyContinue
-        Write-Host ("diskpart detach exited {0} after {1} ms" -f $p.ExitCode, [int]$watch.Elapsed.TotalMilliseconds)
-        if ($p.ExitCode -ne 0) { throw "diskpart detach vdisk exited $($p.ExitCode): $out" }
-    } finally {
-        Remove-Item -LiteralPath "$stem.txt", "$stem.out", "$stem.err" -Force -ErrorAction SilentlyContinue
-    }
 }
 
 # Initialize-VhdFromImg gives its partition the whole scratch VHD, which is

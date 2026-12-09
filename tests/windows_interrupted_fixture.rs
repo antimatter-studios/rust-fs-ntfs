@@ -87,7 +87,7 @@
 //! reached, or refuse with nothing written a log they cannot replay in
 //! full (#137).
 
-mod common;
+use crate::common;
 
 use common::{ImageBytes, TestDigest};
 use fs_ntfs::facade::{FileType, Filesystem};
@@ -3359,6 +3359,21 @@ fn a_copy_repair_reaches_what_windows_recovered_and_never_writes_its_source() {
         let _ = std::fs::remove_file(&target);
         copy_repair(&loaded, Path::new(&src), Path::new(&target))
             .unwrap_or_else(|e| panic!("{k}: copy-repair: {e}"));
+        // The capture is a 133 MiB partition with a few MiB of data. The
+        // target must keep the rest as holes: a dense copy wrote every zero
+        // and cost 133 MiB for each copy, which is what the interrupted
+        // suite's 25 GB was made of. `blocks` is the allocated size, not
+        // the apparent length.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let allocated = std::fs::metadata(&target).unwrap().blocks() * 512;
+            assert!(
+                allocated < loaded.source_size,
+                "{k}: the copy-repair target is {allocated} bytes allocated for a \
+                 133 MiB capture: the holes were written as zeros"
+            );
+        }
         assert_eq!(
             common::sha256_file(&src).unwrap(),
             pristine_sha,
@@ -4215,6 +4230,7 @@ fn an_in_place_repair_makes_each_unit_durable_in_the_journal_before_writing_it()
     // plan, one unit at a time, and must be exactly what reached the pair.
     // After the last unit's applied record, the audit (#941) reads the
     // device and does nothing else: no write and no sync on either side.
+    // Before the journal's header, the look for hibernation does the same.
     use fs_ntfs::repair_journal::apply_in_place;
     use IoEvent::{Read, Sync, Write};
     const J: bool = true;
@@ -4237,10 +4253,15 @@ fn an_in_place_repair_makes_each_unit_durable_in_the_journal_before_writing_it()
             want.extend([(J, Write), (J, Sync)]);
         }
         let got = log.borrow().clone();
+        // The look for hibernation reads the device before anything is
+        // written, and does nothing else.
+        let look = got.iter().take_while(|&&e| e == (D, Read)).count();
+        let got = &got[look..];
         let first = got.iter().zip(&want).position(|(a, b)| a != b);
         assert!(
             got.len() > want.len() && got[..want.len()] == want[..],
-            "{k}: {} events reached the device and journal, the units' {} expected first and \
+            "{k}: after the look for hibernation, {} events reached the device and journal, \
+             the units' {} expected first and \
              the audit's after them; first difference at event {first:?}",
             got.len(),
             want.len()
@@ -4525,6 +4546,10 @@ fn an_in_place_repair_stopped_after_any_write_resumes_to_the_uninterrupted_volum
     // a_replay_stopped_after_any_write_reaches_the_same_volume_when_run_again;
     // the resumed device must then reach the files and metadata Windows'
     // own restart reached.
+    //
+    // Every cut is a real apply stopped by the power, and every resume a
+    // real one. The image is not copied for each, nor compared whole: see
+    // RestoringIo for why comparing what was written proves the same.
     use fs_ntfs::repair_journal::{
         apply_in_place, read_journal, resume_in_place, JournalBinding, JournalRecord,
     };
@@ -4547,21 +4572,51 @@ fn an_in_place_repair_stopped_after_any_write_resumes_to_the_uninterrupted_volum
         };
         let every_unit: Vec<u32> = (0..loaded.units.len() as u32).collect();
 
+        // One image and one journal serve every cut, each rewound to the
+        // pristine image and an empty journal before it. The ranges an
+        // uninterrupted apply writes, with those a cut apply and its resume
+        // wrote, are all where the two devices can differ.
+        let power = Power::default();
+        let mut device = RestoringIo {
+            bytes: pristine.clone(),
+            journal: false,
+            undo: Vec::new(),
+            power: &power,
+            tear: None,
+        };
+        let mut journal = RestoringIo {
+            bytes: ImageBytes::new(),
+            journal: true,
+            undo: Vec::new(),
+            power: &power,
+            tear: None,
+        };
+        apply_in_place(&loaded, plan_sha256, &mut device, &mut journal)
+            .unwrap_or_else(|e| panic!("{k}: in-place repair on a restoring pair: {e}"));
+        let apply_ranges = device.written();
+        assert!(
+            device.holds(&whole, &apply_ranges),
+            "{k}: the uninterrupted apply on a restoring pair left other bytes"
+        );
+
         let mut bad = Vec::new();
-        let mut resumed = None;
         for stop in 0..writes {
-            let (mut device, mut journal, _) = recording_pair(&pristine, None);
-            cut_pair(&mut device, &mut journal, Some(stop));
+            device.rewind(0);
+            journal.rewind(0);
+            power.landed.set(0);
+            power.cut_after.set(Some(stop));
             if apply_in_place(&loaded, plan_sha256, &mut device, &mut journal).is_ok() {
                 bad.push(format!("stop after {stop}: the cut apply reported success"));
                 continue;
             }
-            cut_pair(&mut device, &mut journal, None);
+            power.cut_after.set(None);
             if let Err(e) = resume_in_place(&loaded, plan_sha256, &mut device, &mut journal) {
                 bad.push(format!("stop after {stop}: the resume refused: {e}"));
                 continue;
             }
-            if device.bytes != whole {
+            let mut ranges = device.written();
+            ranges.extend(apply_ranges.iter().cloned());
+            if !device.holds(&whole, &ranges) {
                 bad.push(format!(
                     "stop after {stop}: the device holds other bytes than an uninterrupted apply"
                 ));
@@ -4598,7 +4653,6 @@ fn an_in_place_repair_stopped_after_any_write_resumes_to_the_uninterrupted_volum
                 ));
                 continue;
             }
-            resumed = Some(device.bytes);
         }
         assert!(
             bad.is_empty(),
@@ -4606,9 +4660,20 @@ fn an_in_place_repair_stopped_after_any_write_resumes_to_the_uninterrupted_volum
             bad.len(),
             bad.iter().take(6).cloned().collect::<Vec<_>>().join("\n")
         );
+        assert!(writes > 0, "{k}: no stop resumed");
 
-        let device = format!("{src}.resumed");
-        resumed.expect("no stop resumed").copy_to(&device);
+        // Every stop resumed, so the device holds the last one's resume.
+        let resumed = format!("{src}.resumed");
+        device.bytes.copy_to(&resumed);
+        // The rewinds are the test's own machinery, so the whole image is
+        // compared once they have all run: a change that escaped them shows
+        // here.
+        device.rewind(0);
+        assert!(
+            device.bytes == pristine,
+            "{k}: the image is not pristine after every cut was rewound"
+        );
+        let device = resumed;
         let want = manifest(k);
         let got = walk(&device);
         assert!(
@@ -5073,6 +5138,11 @@ fn a_device_write_torn_by_a_cut_resumes_to_the_uninterrupted_volume() {
     // and then, as a device writing its sectors out of order can, only
     // the second half. Resumed on the same device and journal, the device
     // must hold exactly what an uninterrupted apply leaves.
+    //
+    // Every cut is a real apply torn and stopped by the power, and every
+    // resume a real one. The image is not copied for each, nor compared
+    // whole: see RestoringIo for why comparing what was written proves the
+    // same.
     use fs_ntfs::repair_journal::{apply_in_place, resume_in_place};
     for (k, _) in captures_holding_work() {
         let src = unpack(&format!("windows-interrupted-{k}"));
@@ -5093,11 +5163,41 @@ fn a_device_write_torn_by_a_cut_resumes_to_the_uninterrupted_volume() {
             .collect();
         assert!(!device_writes.is_empty(), "{k}: the apply wrote nothing");
 
+        // One image and one journal serve every cut, each rewound to the
+        // pristine image and an empty journal before it.
+        let power = Power::default();
+        let mut device = RestoringIo {
+            bytes: pristine.clone(),
+            journal: false,
+            undo: Vec::new(),
+            power: &power,
+            tear: None,
+        };
+        let mut journal = RestoringIo {
+            bytes: ImageBytes::new(),
+            journal: true,
+            undo: Vec::new(),
+            power: &power,
+            tear: None,
+        };
+        // The ranges an uninterrupted apply writes. Outside them and the
+        // ranges a cut apply and its resume wrote, both devices hold the
+        // pristine image's bytes, so those ranges are all that can differ.
+        apply_in_place(&loaded, plan_sha256, &mut device, &mut journal)
+            .unwrap_or_else(|e| panic!("{k}: in-place repair on a restoring pair: {e}"));
+        let apply_ranges = device.written();
+        assert!(
+            device.holds(&whole, &apply_ranges),
+            "{k}: the uninterrupted apply on a restoring pair left other bytes"
+        );
+
         let mut bad = Vec::new();
         for tear in [Tear::FirstHalf, Tear::SecondHalf] {
             for &stop in &device_writes {
-                let (mut device, mut journal, _) = recording_pair(&pristine, None);
-                cut_pair(&mut device, &mut journal, Some(stop));
+                device.rewind(0);
+                journal.rewind(0);
+                power.landed.set(0);
+                power.cut_after.set(Some(stop));
                 device.tear = Some(tear);
                 if apply_in_place(&loaded, plan_sha256, &mut device, &mut journal).is_ok() {
                     bad.push(format!(
@@ -5109,12 +5209,14 @@ fn a_device_write_torn_by_a_cut_resumes_to_the_uninterrupted_volume() {
                     bad.push(format!("{tear:?} of write {stop}: the cut tore no write"));
                     continue;
                 }
-                cut_pair(&mut device, &mut journal, None);
+                power.cut_after.set(None);
                 if let Err(e) = resume_in_place(&loaded, plan_sha256, &mut device, &mut journal) {
                     bad.push(format!("{tear:?} of write {stop}: the resume refused: {e}"));
                     continue;
                 }
-                if device.bytes != whole {
+                let mut ranges = device.written();
+                ranges.extend(apply_ranges.iter().cloned());
+                if !device.holds(&whole, &ranges) {
                     bad.push(format!(
                         "{tear:?} of write {stop}: the device holds other bytes than an \
                          uninterrupted apply"
@@ -5122,6 +5224,14 @@ fn a_device_write_torn_by_a_cut_resumes_to_the_uninterrupted_volume() {
                 }
             }
         }
+        // The rewinds are the test's own machinery, so the whole image is
+        // compared once they have all run: a change that escaped them shows
+        // here.
+        device.rewind(0);
+        assert!(
+            device.bytes == pristine,
+            "{k}: the image is not pristine after every cut was rewound"
+        );
         assert!(
             bad.is_empty(),
             "{k}: of {} torn device writes, {} did not resume to the uninterrupted apply:\n{}",
@@ -5198,6 +5308,10 @@ struct RestoringIo<'a> {
     journal: bool,
     undo: Vec<Replaced>,
     power: &'a Power,
+    /// As [`RecordingIo`]'s `tear`: the first write the cut stops lands
+    /// the half of its bytes this names, kept for the rewind like any
+    /// other write, before it fails.
+    tear: Option<Tear>,
 }
 
 /// What a write replaced: the bytes it overlapped, where they start, and the
@@ -5262,6 +5376,25 @@ impl RestoringIo<'_> {
                 .iter()
                 .all(|(at, was)| self.bytes.read(*at..*at + was.len()) == was[..])
     }
+
+    /// Every range written since the last rewind to nothing.
+    fn written(&self) -> Vec<std::ops::Range<usize>> {
+        self.undo
+            .iter()
+            .map(|r| r.at..r.at + r.bytes.len())
+            .collect()
+    }
+
+    /// Whether these bytes are `other`'s: the same length, and the same
+    /// bytes in every one of `ranges`. When every byte outside `ranges` is
+    /// the same on both, as with two devices written from one pristine
+    /// image, this is the comparison of the whole of both.
+    fn holds(&self, other: &ImageBytes, ranges: &[std::ops::Range<usize>]) -> bool {
+        self.bytes.len() == other.len()
+            && ranges
+                .iter()
+                .all(|r| self.bytes.read(r.clone()) == other.read(r.clone()))
+    }
 }
 
 #[cfg(feature = "plan-file")]
@@ -5278,10 +5411,19 @@ impl fs_ntfs::block_io::BlockIo for RestoringIo<'_> {
 
     fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), String> {
         let landed = self.power.landed.get();
+        let at = offset as usize;
         if self.power.cut_after.get().is_some_and(|n| landed >= n) {
+            let half = buf.len() / 2;
+            let landing = match self.tear.take() {
+                Some(Tear::FirstHalf) => Some(0..half),
+                Some(Tear::SecondHalf) => Some(half..buf.len()),
+                None => None,
+            };
+            if let Some(part) = landing {
+                self.replace(at + part.start, &buf[part]);
+            }
             return Err("the power was cut".into());
         }
-        let at = offset as usize;
         if !self.journal && self.bytes.len() < at + buf.len() {
             return Err("write past the end".into());
         }
@@ -5347,12 +5489,14 @@ fn a_resume_refuses_a_unit_whose_range_changed_while_stopped_and_names_the_byte(
             journal: false,
             undo: Vec::new(),
             power: &power,
+            tear: None,
         };
         let mut journal = RestoringIo {
             bytes: ImageBytes::new(),
             journal: true,
             undo: Vec::new(),
             power: &power,
+            tear: None,
         };
         let mut bad = Vec::new();
         let mut applied_cases = 0;

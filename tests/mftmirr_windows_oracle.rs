@@ -12,7 +12,7 @@
 //! this crate formats with the same size, cluster and record size must
 //! declare, and hold, what Windows' does.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::AttrType;
 use fs_ntfs::block_io::{BlockIo, PathIo};

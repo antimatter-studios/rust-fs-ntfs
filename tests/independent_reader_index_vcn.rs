@@ -12,7 +12,7 @@
 //! grown by ntfs-3g rather than by this crate. Linux-only: ntfs-3g writes it.
 #![cfg(target_os = "linux")]
 
-mod common;
+use crate::common;
 
 use std::path::Path;
 use std::process::{Command, Output};
@@ -41,7 +41,7 @@ fn ntfs_3g(tool: &str, arguments: &[&str]) -> Output {
 #[test]
 fn the_reader_follows_index_blocks_smaller_than_a_cluster() {
     let path = common::temp_image_path("windows-64k-grown-root");
-    std::fs::copy(WINDOWS_IMG, &path).unwrap_or_else(|error| {
+    common::copy_sparse(WINDOWS_IMG, &path).unwrap_or_else(|error| {
         panic!(
             "{WINDOWS_IMG}: {error} (the Windows-authored fixtures come from \
              test-disks/build-windows-native-read-fixtures.ps1)"

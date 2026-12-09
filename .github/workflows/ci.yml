@@ -5,6 +5,12 @@ on:
     branches: [main]
     tags: ['v*']
   pull_request:
+    # converted_to_draft is listed with the other four: without it, turning a
+    # ready pull request back into a draft started no run, so the pipeline it
+    # already had ran on to the end. The run this event starts is skipped job
+    # by job by the draft guard, and the concurrency block below cancels the
+    # one that was going.
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   # The merge queue's run: main plus the queued pull requests, the run that
   # decides whether they land. The queue reads ci-ok only from a workflow
   # that triggers here.
@@ -14,6 +20,18 @@ on:
   # Tweak the Rust crate, push, click "Run workflow", get real chkdsk
   # output back in ~5 minutes. The test job runs on every push too.
   workflow_dispatch:
+  # Callable so release.yml runs THIS gate rather than a copy of it: on a
+  # tag the tree has already passed here on main, and one definition
+  # cannot drift from itself.
+  workflow_call:
+
+# A new head cancels this workflow's obsolete runs of the same pull request.
+# Every other run has a group of its own, so main pushes, merge groups,
+# scheduled and manual runs, and `red:` evidence are never cancelled or
+# replaced (#1360). tests/scripts/ci-concurrency.sh holds this block.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'red:') && !startsWith(github.head_ref, 'red/') && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'red:') && !startsWith(github.head_ref, 'red/') }}
 
 # Read-only unless a job asks for more. A workflow that declares nothing
 # inherits the repository's default token, which a settings change can make
@@ -23,6 +41,77 @@ permissions:
   contents: read
 
 jobs:
+  cargo-cache-gate:
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: antimatter-vps-gate
+    timeout-minutes: 1
+    outputs:
+      linux-x64: ${{ steps.pick-x64.outputs.runner }}
+      linux-arm64: ${{ steps.pick-arm64.outputs.runner }}
+      windows-x64: ${{ steps.pick-windows.outputs.runner }}
+    steps:
+      - id: pick-x64
+        run: runner-gate pick linux-x64
+      - id: pick-arm64
+        run: runner-gate pick linux-arm64
+      - id: pick-windows
+        run: runner-gate pick windows-x64
+
+  cargo-cache:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: cargo-cache-gate
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [linux-x64, linux-arm64, windows-x64]
+    runs-on: ${{ needs.cargo-cache-gate.outputs[matrix.os] }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95.0"
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: cargo-deps-${{ runner.os }}-${{ runner.arch }}-
+      - name: Build dependencies and discard project artifacts
+        shell: bash
+        run: |
+          cargo test --locked --features cli,harness --lib --no-run
+          cargo test --locked --profile test-opt --features cli,harness --lib --no-run
+          cargo clean -p rust-fs-ntfs
+          cargo clean -p rust-fs-ntfs --profile test-opt
+      - uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p tmp/logs
+          status=0
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt || status=$?
+          # The same two lines go on the run's summary page, so the peak is
+          # read there without opening the job.
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo '### Memory the job held'; echo; echo '```'; cat tmp/logs/job-memory.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
   interrupted-bootstrap-gate:
     needs: changes
     runs-on: antimatter-vps-gate
@@ -42,6 +131,10 @@ jobs:
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       # The antimatter-vps runner image has python3 and no PyYAML, which the
       # 4Kn lifecycle test imports (tests/scripts/workflow-python-modules.sh).
       - name: Install PowerShell and PyYAML
@@ -62,6 +155,20 @@ jobs:
         shell: pwsh
         run: ./tests/scripts/scrub-bootstrap.ps1
 
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p tmp/logs
+          status=0
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt || status=$?
+          # The same two lines go on the run's summary page, so the peak is
+          # read there without opening the job.
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo '### Memory the job held'; echo; echo '```'; cat tmp/logs/job-memory.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
   python-abi-gate:
     needs: changes
     runs-on: antimatter-vps-gate
@@ -81,8 +188,12 @@ jobs:
       CARGO_BUILD_JOBS: 2
     steps:
       - uses: actions/checkout@v4
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       - name: Install Linux build tools
-        run: sudo apt-get update && sudo apt-get install -y build-essential
+        run: bash scripts/apt-ubuntu.sh build-essential
       - name: The aggregate gate requires every Python oracle job
         run: python3 -m unittest -v tests/python/test_ci_gate.py
       - name: The fsutil record binding refuses a wrong image or revision
@@ -106,7 +217,7 @@ jobs:
       - name: Compile the independent C directory-listing probe
         run: cc -std=c11 -Wall -Werror -Iinclude tests/python/abi_dir_listing.c -Ltarget/test-opt -lfs_ntfs -Wl,-rpath,"$PWD/target/test-opt" -o target/abi_dir_listing
       - name: Install the independent raw-directory reference
-        run: sudo apt-get update && sudo apt-get install -y ntfs-3g
+        run: bash scripts/apt-ubuntu.sh ntfs-3g
       - name: Python directory iterator agrees with the C ABI
         env:
           FS_NTFS_SHARED_LIB: ${{ github.workspace }}/target/test-opt/libfs_ntfs.so
@@ -114,6 +225,20 @@ jobs:
           FS_NTFS_FIXTURE: ${{ github.workspace }}/target/python-abi.img
         run: python3 -m unittest -v tests/python/test_dir_listing.py
 
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p tmp/logs
+          status=0
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt || status=$?
+          # The same two lines go on the run's summary page, so the peak is
+          # read there without opening the job.
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo '### Memory the job held'; echo; echo '```'; cat tmp/logs/job-memory.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
   python-volume-info-windows-gate:
     needs: [changes, windows-native-read-fixtures]
     runs-on: antimatter-vps-gate
@@ -131,25 +256,25 @@ jobs:
     needs: [changes, windows-native-read-fixtures, python-volume-info-windows-gate]
     runs-on: ${{ needs.python-volume-info-windows-gate.outputs.runner }}
     timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
     env:
+      CARGO_INCREMENTAL: "0"
       CARGO_BUILD_JOBS: 2
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux build tools
-        run: sudo apt-get update && sudo apt-get install -y build-essential
+        run: bash scripts/apt-ubuntu.sh build-essential
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
       - name: Build the shared library without changing the declared crate types
         run: cargo rustc --profile test-opt --lib --crate-type cdylib
-      - name: Download Windows-authored native read fixtures
-        uses: actions/download-artifact@v4
-        with:
-          name: ntfs-windows-native-read-fixtures
-          path: test-disks
-      # The images arrive dense, and most of each is zeros.
-      - name: Make the downloaded images sparse, their SHA-256 unchanged
-        run: bash scripts/sparse-fixtures.sh test-disks
+      - name: Restore Windows-authored fixtures as sparse files and verify their SHA-256
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/restore-native-fixtures.sh
       - name: Python client agrees with fsutil fsinfo ntfsinfo
         env:
           FS_NTFS_SHARED_LIB: ${{ github.workspace }}/target/test-opt/libfs_ntfs.so
@@ -196,8 +321,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       - name: Install Linux build tools
-        run: sudo apt-get update && sudo apt-get install -y build-essential
+        run: bash scripts/apt-ubuntu.sh build-essential
       - name: Record and verify the exact source head
         run: |
           mkdir -p tmp/logs
@@ -213,19 +342,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: cargo-deps-${{ runner.os }}-${{ runner.arch }}-
       - name: Run the unchanged readonly test through the existing suite tier
         run: |
           bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- \
             nice -n 10 cargo test --profile test-opt --locked --features cli,harness \
-            --test field_exhaustion_fn readonly_attribute_reflected_in_file_name -- --exact --nocapture
-          grep -Fxq 'test readonly_attribute_reflected_in_file_name ... ok' tmp/logs/suite.log
+            --test main -- field_exhaustion_fn::readonly_attribute_reflected_in_file_name --exact --nocapture
+          grep -Fxq 'test field_exhaustion_fn::readonly_attribute_reflected_in_file_name ... ok' tmp/logs/suite.log
           grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' tmp/logs/suite.log
           sha256sum --check tmp/logs/readonly-test.sha256
       - name: Retain focused verdict and exact-head evidence
@@ -239,6 +369,20 @@ jobs:
             tmp/logs/readonly-test.sha256
           if-no-files-found: error
 
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p tmp/logs
+          status=0
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt || status=$?
+          # The same two lines go on the run's summary page, so the peak is
+          # read there without opening the job.
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo '### Memory the job held'; echo; echo '```'; cat tmp/logs/job-memory.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
   test-linux-x64-gate:
     needs: [changes]
     runs-on: antimatter-vps-gate
@@ -254,13 +398,26 @@ jobs:
     runs-on: ${{ needs.test-linux-x64-gate.outputs.runner }}
     env:
       CARGO_BUILD_JOBS: 2
+      # No debug info in this job's dev and test builds: the overflow-checked
+      # `cargo test --lib` below and the log record oracle. Overflow checks and
+      # debug assertions stay on, EXPECT_OVERFLOW_CHECKS still proves the build
+      # traps, and a panic still names its file and line. The debug unit build
+      # was the job's largest compile: 1.70 GB peak RSS, against 1.08 GB without
+      # debug info; its library artifacts were 166 MB, now 22 MB. test-opt
+      # already builds without it (Cargo.toml).
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     # Every pull request runs both Linux architectures and the Darwin build below.
     # Only a push to main uses quick Linux checks, after the queue validated the tree.
     needs: [changes, test-linux-x64-gate]
     steps:
       - uses: actions/checkout@v4
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       - name: Install Linux build tools
-        run: sudo apt-get update && sudo apt-get install -y build-essential gh shellcheck python3-yaml
+        run: bash scripts/apt-ubuntu.sh build-essential gh shellcheck python3-yaml
       # Tools come from scripts/install-user-tools.sh, the script developers
       # run as `chore tools`, so CI and a developer's machine set up the same
       # way. PowerShell and chore use the existing cached user installation.
@@ -273,7 +430,7 @@ jobs:
       # with the harness's own scripts/run-profile.rb. Hosted runners ship
       # Ruby; the antimatter-vps runner image does not, and allows sudo apt.
       - name: ruby for the harness's run-profile resolver
-        run: command -v ruby >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq ruby; }
+        run: command -v ruby >/dev/null || bash scripts/apt-ubuntu.sh ruby
       - name: check out sibling repos
         # Replaces `submodules: recursive`. The pins live in chores.yml,
         # so CI and a developer's machine read the same declaration
@@ -289,15 +446,14 @@ jobs:
           toolchain: "1.95.0"
           components: rustfmt, clippy
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          # runner.arch: both Linux legs report runner.os == Linux, and a
-          # shared key would restore one architecture's target/ on the other.
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: cargo-deps-${{ runner.os }}-${{ runner.arch }}-
       - run: cargo fmt --check
 
       - name: Retain independent physical positions in the immutable Windows log
@@ -393,9 +549,9 @@ jobs:
         run: pwsh -NoProfile -File tests/scripts/windows-format-geometry.ps1
 
       # The Windows harness's image sync, run through the real function with
-      # the storage cmdlets mocked: dismount, then offline, then copy, and a
-      # failed dismount stops the copy. Linux only: the test stands an
-      # ordinary file in for \\.\PhysicalDriveN, which is a device on Windows.
+      # the storage cmdlets mocked: detach, then copy. A detach that fails, or
+      # does not finish within its limit on two tries, stops the copy and fails
+      # the operation.
       - name: Sync-VhdToImg order test
         shell: pwsh
         run: pwsh -NoProfile -File tests/scripts/sync-vhd-order.ps1
@@ -421,7 +577,7 @@ jobs:
       # pass?"
       #
       # `--lib` runs every unit test inside src/ (~hundreds of them).
-      # `--test mkfs_roundtrip --test mkfs_bin_smoke` runs the two
+      # `--test main -- mkfs_roundtrip:: mkfs_bin_smoke::` runs the two
       # integration-test files that generate their own data instead
       # of reading fixtures. Anything else is a fixture-test and
       # stays out of CI.
@@ -442,7 +598,7 @@ jobs:
       #
       # ONE FLOOR PER RUN SELECTION, NOT ONE PER JOB. The three `cargo test`
       # invocations in this job select DISJOINT sets: `--lib` is the unit
-      # tests, `--test mkfs_roundtrip --test mkfs_bin_smoke` is the two
+      # tests, `--test main -- mkfs_roundtrip:: mkfs_bin_smoke::` is the two
       # fixture-free integration files, and the debug `--lib` further down is
       # the same unit tests rebuilt with overflow checks on (it exists for
       # the PROFILE, not for the breadth -- see the long comment above it).
@@ -482,17 +638,18 @@ jobs:
               exit 1
           fi
       # The floor here is 15 out of a measured 16, which looks like no margin at
-      # all and is the right number anyway: this selection is two named test
-      # binaries, so it does not drift the way a `--lib` count does, and what
-      # the floor has to catch is the drop to ZERO -- a renamed file leaving
-      # `--test mkfs_roundtrip` selecting nothing, which `cargo test` reports
+      # all and is the right number anyway: this selection is two named
+      # modules, so it does not drift the way a `--lib` count does, and what
+      # the floor has to catch is the drop to ZERO -- a renamed module leaving
+      # `mkfs_roundtrip::` selecting nothing, which `cargo test` reports
       # as a clean pass. A small floor above zero catches that; a floor of
       # zero catches nothing. Raise it when the files grow.
       - name: fixture-free repair journal framing and torn-tail tests
-        run: bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features plan-file --test repair_journal
+        run: |-
+          bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features plan-file --test main -- repair_journal::
       - name: fixture-free integration tests with an executed-test floor
         run: |
-          bash ../rust-fs-core/scripts/tier.sh --refuse-skips mkfs -- cargo test --profile test-opt --locked --features cli,harness --test mkfs_roundtrip --test mkfs_bin_smoke
+          bash ../rust-fs-core/scripts/tier.sh --refuse-skips mkfs -- cargo test --profile test-opt --locked --features cli,harness --test main -- mkfs_roundtrip:: mkfs_bin_smoke::
           # Measured 16 executed (mkfs_roundtrip 9 + mkfs_bin_smoke 7) on
           # 2026-09-29, when mkfs_bin_smoke gained the --version test. Floor 15;
           # 16 since mkfs_bin_smoke gained the acl catalog test (#606).
@@ -506,7 +663,7 @@ jobs:
       # 5 executed on 2026-11-04; the floor catches the drop to zero.
       - name: fixture-free copy-repair tests with an executed-test floor
         run: |
-          bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features cli,harness --test repair_plan_copy
+          bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features cli,harness --test main -- repair_plan_copy::
           n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/suite.log | awk '{s+=$4} END{print s+0}')
           echo "tests executed: $n (floor 5)"
           if [ "$n" -lt 5 ]; then
@@ -516,7 +673,7 @@ jobs:
 
       - name: fixture-free copy-repair tests with an executed-test floor
         run: |
-          bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features cli,harness --test repair_plan_copy
+          bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features cli,harness --test main -- repair_plan_copy::
           n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/suite.log | awk '{s+=$4} END{print s+0}')
           echo "tests executed: $n (floor 5)"
           if [ "$n" -lt 5 ]; then
@@ -530,7 +687,7 @@ jobs:
           read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
           bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
             op-sequence-reference-model op-sequence-reference-model "$lines" "$bytes" -- \
-            cargo test --profile test-opt --locked --test op_sequence_reference_model
+            cargo test --profile test-opt --locked --test main -- op_sequence_reference_model::
           n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/op-sequence-reference-model.log | awk '{s+=$4} END{print s+0}')
           # Eight declared contracts in #680, #731's named streams and #732's
           # EAs; zero selected is never a pass.
@@ -541,7 +698,7 @@ jobs:
           read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
           bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
             op-sequence-generator op-sequence-generator "$lines" "$bytes" -- \
-            cargo test --profile test-opt --locked --test op_sequence_generator
+            cargo test --profile test-opt --locked --test main -- op_sequence_generator::
           n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/op-sequence-generator.log | awk '{s+=$4} END{print s+0}')
           # Eight declared fixture-free contracts in #681, #684's pin format,
           # #731's stream opcodes and #732's EA opcodes, on every host leg,
@@ -553,7 +710,7 @@ jobs:
           read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
           bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
             op-sequence-readback op-sequence-readback "$lines" "$bytes" -- \
-            cargo test --profile test-opt --locked --test op_sequence_readback
+            cargo test --profile test-opt --locked --test main -- op_sequence_readback::
           n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/op-sequence-readback.log | awk '{s+=$4} END{print s+0}')
           # Four original seeds, four declared #682 image-harness contracts,
           # #683's corpus replay, #684's three shrink and capture contracts,
@@ -635,6 +792,20 @@ jobs:
           path: tmp/logs/
           if-no-files-found: ignore
 
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p tmp/logs
+          status=0
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt || status=$?
+          # The same two lines go on the run's summary page, so the peak is
+          # read there without opening the job.
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo '### Memory the job held'; echo; echo '```'; cat tmp/logs/job-memory.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
   test-linux-arm64-gate:
     needs: [changes]
     if: needs.changes.outputs.code == 'true'
@@ -657,8 +828,12 @@ jobs:
     if: needs.changes.outputs.code == 'true'
     steps:
       - uses: actions/checkout@v4
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       - name: Install Linux build tools
-        run: sudo apt-get update && sudo apt-get install -y build-essential gh shellcheck python3-yaml
+        run: bash scripts/apt-ubuntu.sh build-essential gh shellcheck python3-yaml
       # Tools come from scripts/install-user-tools.sh, the script developers
       # run as `chore tools`, so CI and a developer's machine set up the same
       # way. PowerShell and chore use the existing cached user installation.
@@ -685,15 +860,14 @@ jobs:
           toolchain: "1.95.0"
           components: rustfmt, clippy
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          # runner.arch: both Linux legs report runner.os == Linux, and a
-          # shared key would restore one architecture's target/ on the other.
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: cargo-deps-${{ runner.os }}-${{ runner.arch }}-
       - run: cargo fmt --check
 
       - name: cargo clippy
@@ -715,17 +889,18 @@ jobs:
               exit 1
           fi
       # The floor here is 15 out of a measured 16, which looks like no margin at
-      # all and is the right number anyway: this selection is two named test
-      # binaries, so it does not drift the way a `--lib` count does, and what
-      # the floor has to catch is the drop to ZERO -- a renamed file leaving
-      # `--test mkfs_roundtrip` selecting nothing, which `cargo test` reports
+      # all and is the right number anyway: this selection is two named
+      # modules, so it does not drift the way a `--lib` count does, and what
+      # the floor has to catch is the drop to ZERO -- a renamed module leaving
+      # `mkfs_roundtrip::` selecting nothing, which `cargo test` reports
       # as a clean pass. A small floor above zero catches that; a floor of
       # zero catches nothing. Raise it when the files grow.
       - name: fixture-free repair journal framing and torn-tail tests
-        run: bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features plan-file --test repair_journal
+        run: |-
+          bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features plan-file --test main -- repair_journal::
       - name: fixture-free integration tests with an executed-test floor
         run: |
-          bash ../rust-fs-core/scripts/tier.sh --refuse-skips mkfs -- cargo test --profile test-opt --locked --features cli,harness --test mkfs_roundtrip --test mkfs_bin_smoke
+          bash ../rust-fs-core/scripts/tier.sh --refuse-skips mkfs -- cargo test --profile test-opt --locked --features cli,harness --test main -- mkfs_roundtrip:: mkfs_bin_smoke::
           # Measured 16 executed (mkfs_roundtrip 9 + mkfs_bin_smoke 7) on
           # 2026-09-29, when mkfs_bin_smoke gained the --version test. Floor 15;
           # 16 since mkfs_bin_smoke gained the acl catalog test (#606).
@@ -739,7 +914,7 @@ jobs:
       # 5 executed on 2026-11-04; the floor catches the drop to zero.
       - name: fixture-free copy-repair tests with an executed-test floor
         run: |
-          bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features cli,harness --test repair_plan_copy
+          bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features cli,harness --test main -- repair_plan_copy::
           n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/suite.log | awk '{s+=$4} END{print s+0}')
           echo "tests executed: $n (floor 5)"
           if [ "$n" -lt 5 ]; then
@@ -749,7 +924,7 @@ jobs:
 
       - name: fixture-free copy-repair tests with an executed-test floor
         run: |
-          bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features cli,harness --test repair_plan_copy
+          bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features cli,harness --test main -- repair_plan_copy::
           n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/suite.log | awk '{s+=$4} END{print s+0}')
           echo "tests executed: $n (floor 5)"
           if [ "$n" -lt 5 ]; then
@@ -763,7 +938,7 @@ jobs:
           read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
           bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
             op-sequence-reference-model op-sequence-reference-model "$lines" "$bytes" -- \
-            cargo test --profile test-opt --locked --test op_sequence_reference_model
+            cargo test --profile test-opt --locked --test main -- op_sequence_reference_model::
           n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/op-sequence-reference-model.log | awk '{s+=$4} END{print s+0}')
           # Eight declared contracts in #680, #731's named streams and #732's
           # EAs; zero selected is never a pass.
@@ -774,7 +949,7 @@ jobs:
           read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
           bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
             op-sequence-generator op-sequence-generator "$lines" "$bytes" -- \
-            cargo test --profile test-opt --locked --test op_sequence_generator
+            cargo test --profile test-opt --locked --test main -- op_sequence_generator::
           n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/op-sequence-generator.log | awk '{s+=$4} END{print s+0}')
           # Eight declared fixture-free contracts in #681, #684's pin format,
           # #731's stream opcodes and #732's EA opcodes, on every host leg,
@@ -786,7 +961,7 @@ jobs:
           read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
           bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
             op-sequence-readback op-sequence-readback "$lines" "$bytes" -- \
-            cargo test --profile test-opt --locked --test op_sequence_readback
+            cargo test --profile test-opt --locked --test main -- op_sequence_readback::
           n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/op-sequence-readback.log | awk '{s+=$4} END{print s+0}')
           # Four original seeds, four declared #682 image-harness contracts,
           # #683's corpus replay, #684's three shrink and capture contracts,
@@ -830,6 +1005,20 @@ jobs:
           path: tmp/logs/
           if-no-files-found: ignore
 
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p tmp/logs
+          status=0
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt || status=$?
+          # The same two lines go on the run's summary page, so the peak is
+          # read there without opening the job.
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo '### Memory the job held'; echo; echo '```'; cat tmp/logs/job-memory.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
   darwin-cross-gate:
     needs: changes
     runs-on: antimatter-vps-gate
@@ -850,7 +1039,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux build tools
-        run: sudo apt-get update && sudo apt-get install -y build-essential
+        run: bash scripts/apt-ubuntu.sh build-essential
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
@@ -880,6 +1069,10 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       - name: Download the retained operation samples
         uses: actions/download-artifact@v4
         with:
@@ -939,6 +1132,20 @@ jobs:
             tmp/op-sequence-model/*/geometry.txt
           if-no-files-found: error
 
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p tmp/logs
+          status=0
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt || status=$?
+          # The same two lines go on the run's summary page, so the peak is
+          # read there without opening the job.
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo '### Memory the job held'; echo; echo '```'; cat tmp/logs/job-memory.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
   windows-native-read-fixtures-gate:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -961,6 +1168,11 @@ jobs:
     # the 30-minute limit at step 28 of 34. Allow cold Rust builds and every
     # native capture while keeping the whole job bounded.
     timeout-minutes: 45
+    env:
+      # Keep the dev profile's checks and target/debug paths. Debug symbols
+      # consume disk and linker memory for every native oracle binary.
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_BUILD_JOBS: '2'
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
@@ -970,13 +1182,14 @@ jobs:
       # Full manual, merge-group and tag runs share the dedicated oracle's
       # descriptor/rights/hash contract. ci-ok directly needs this job.
       - name: Cache the Windows fixture Rust builds
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-${{ runner.arch }}-fixtures-cargo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: cargo-deps-${{ runner.os }}-${{ runner.arch }}-
       - name: Check out rust-fs-core at the sibling pin
         shell: bash
         run: |
@@ -984,6 +1197,15 @@ jobs:
           core_ref="$(sed -n 's/^  FS_CORE_REF: *//p' chores.yml | tr -d '\r')"
           git clone --quiet --depth 1 --branch "$core_ref" \
             https://github.com/antimatter-studios/rust-fs-core.git ../rust-fs-core
+      # include/fs_ntfs.h as MSVC lays it out on Windows x86_64 equals the
+      # Rust #[repr(C)] types (#1464): src/c_abi_layout.rs builds the probe
+      # with cl.exe through vcvars64.bat. The filter must run both tests.
+      - name: C header layout matches MSVC on Windows x86_64
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --profile test-opt --locked --lib c_abi_layout 2>&1 | tee c-abi-layout.log
+          grep -q 'test result: ok. 2 passed' c-abi-layout.log
       - name: Compare Windows descriptors and verify retained evidence
         shell: bash
         timeout-minutes: 10
@@ -1018,16 +1240,30 @@ jobs:
           $vhd = (Select-String -Path chores.yml -Pattern '^\s*IMG_VHD_REF:\s*(\S+)').Matches[0].Groups[1].Value
           git clone --depth 1 --branch $vhd https://github.com/antimatter-studios/rust-img-vhd.git $env:RUNNER_TEMP/rust-img-vhd
           cargo install --locked --path $env:RUNNER_TEMP/rust-img-vhd --features cli --bin rust-img-vhd
+      - name: Prove the native fixture watchdog interrupts a blocked phase
+        shell: pwsh
+        run: python tests/python/test_fixture_process.py FixtureProcess.test_blocked_dotnet_phase_and_its_descendant_end_at_the_phase_deadline
       - name: Build Windows-authored fixtures
         shell: pwsh
-        run: pwsh -File test-disks/build-windows-native-read-fixtures.ps1
+        run: >-
+          python scripts/run-fixture-process.py --watch-phases --timeout-seconds 900
+          --log-dir tmp/native-fixture-process
+          --lifecycle tmp/native-fixture-process/lifecycle.log
+          -- pwsh -NoProfile -File test-disks/build-windows-native-read-fixtures.ps1
+      - name: Retain native fixture watchdog diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ntfs-native-fixture-watchdog
+          path: tmp/native-fixture-process/
+          if-no-files-found: warn
       - name: Grade attribute-list extension records with read-only Windows chkdsk
         shell: pwsh
         env:
           NTFS_LIST_RECORD_CHECK_IMAGES: tmp/list-record-check
         run: |
           $failed = @()
-          cargo test --locked --test check_io_attribute_list_records
+          cargo test --locked --test main -- check_io_attribute_list_records:: --show-output
           if ($LASTEXITCODE -ne 0) { $failed += 'check_io extension-record cases failed' }
           # Clean + readonly records the raw result without the Damaged
           # shape's implicit /F and post-repair /scan passes. The next step
@@ -1074,15 +1310,23 @@ jobs:
         env:
           NTFS_LIST_CHECK_IMAGES: tmp/list-check
         run: |
-          cargo test --locked --test check_io_attribute_list_attributes
+          cargo test --locked --test main -- check_io_attribute_list_attributes:: --show-output
           if ($LASTEXITCODE -ne 0) { throw 'attribute-list checker disagreed with its cases' }
           foreach ($case in @('clean', 'type', 'name', 'vcn', 'instance', 'unlisted-attribute', 'unlisted-record', 'self-entry', 'order-type')) {
-            $shape = if ($case -eq 'clean') { 'Clean' } else { 'Damaged' }
+            # Clean records a single raw verdict. The grader below checks
+            # the report for the expected damage, without a repair or rescan.
+            $started = Get-Date
             pwsh -File scripts/fs-windows-test-harness/win-chkdsk.ps1 `
               -ImagePath (Join-Path $PWD "tmp/list-check/$case.img") `
-              -Diag "tmp/list-check/$case" -Modes readonly -VerdictShape $shape
-            if ($LASTEXITCODE -ne 0) { throw "chkdsk disagreed with $case" }
+              -Diag "tmp/list-check/$case" -Modes readonly -VerdictShape Clean
+            Write-Host "${case}: harness exited $LASTEXITCODE after $((Get-Date) - $started)"
+            if ($LASTEXITCODE -notin @(0, 1)) { throw "${case}: harness exited $LASTEXITCODE" }
           }
+          exit 0
+      - name: Every attribute-list entry copy has a matching Windows verdict
+        if: always()
+        shell: bash
+        run: python3 scripts/check-attrlist-records-chkdsk.py --entries
       - name: Retain both checkers' attribute-list findings
         if: always()
         uses: actions/upload-artifact@v4
@@ -1090,6 +1334,7 @@ jobs:
           name: attribute-list-entry-checks
           path: |
             tmp/list-check/*.txt
+            tmp/list-check/comparisons.json
             tmp/list-check/*/*.txt
             tmp/list-check/*/verdict.json
           if-no-files-found: error
@@ -1101,7 +1346,7 @@ jobs:
         env:
           NTFS_ATTRLIST_NAME_ORDER: tmp/attrlist-names
         run: |
-          cargo test --locked --test attrlist_name_order_windows
+          cargo test --locked --test main -- attrlist_name_order_windows::
           if ($LASTEXITCODE -ne 0) { throw 'Windows did not list every stream name it was handed' }
           Copy-Item test-disks/ntfs-attrlist-names.img tmp/attrlist-names/clean.img
           pwsh -File scripts/fs-windows-test-harness/win-chkdsk.ps1 `
@@ -1122,15 +1367,30 @@ jobs:
       # The rescue scan's allocated, free and tail bytes of ntfs-cli-read.img
       # against the cluster counts fsutil reported for that volume (#970).
       - name: Rescue scan totals agree with fsutil fsinfo ntfsinfo
+        id: rescue-scan
         shell: pwsh
-        run: cargo test --locked --test rescue_scan_windows
+        run: |
+          New-Item -ItemType Directory -Force tmp/rescue-scan | Out-Null
+          # Let the pipeline finish writing the transcript before propagating cargo's verdict.
+          $PSNativeCommandUseErrorActionPreference = $false
+          cargo test --locked --test main -- rescue_scan_windows:: 2>&1 | Tee-Object -FilePath tmp/rescue-scan/windows-scan.log
+          exit $LASTEXITCODE
+      - name: Retain the rescue scan Windows evidence
+        if: ${{ !cancelled() && steps.rescue-scan.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: rescue-scan-windows-evidence
+          path: |
+            tmp/rescue-scan/windows-scan.log
+            test-disks/ntfs-cli-read.ntfsinfo.txt
+          if-no-files-found: error
       # ntfs-cli-read.img rescued and exported, then handed back to Windows:
       # every file's Get-FileHash against the hash Windows recorded before the
       # rescue, and read-only chkdsk over the volume (#995).
       - name: Windows reads a rescued and exported image, and chkdsk finds it clean
         shell: pwsh
         run: |
-          cargo test --locked --test rescue_export_windows
+          cargo test --locked --test main -- rescue_export_windows::
           if ($LASTEXITCODE -ne 0) { throw 'the rescue could not export ntfs-cli-read.img' }
           # chkdsk grades the export before Windows has mounted it for the
           # hashes; KeepImage holds it for that second op, whose cleanup
@@ -1162,7 +1422,7 @@ jobs:
       - name: Windows reads an incomplete rescued export as dirty and every undamaged file intact
         shell: pwsh
         run: |
-          cargo test --locked --test rescue_export_windows an_incomplete_windows_export_is_written_for_windows_to_grade
+          cargo test --locked --test main -- rescue_export_windows::an_incomplete_windows_export_is_written_for_windows_to_grade
           if ($LASTEXITCODE -ne 0) { throw 'the incomplete export of ntfs-cli-read.img is not the injected sectors, dirty' }
           $image = Join-Path $PWD 'tmp/rescue-export-incomplete/ntfs-cli-read.img'
           # The dirty query attaches the export first; KeepImage holds it for
@@ -1247,7 +1507,7 @@ jobs:
         shell: pwsh
         run: |
           pwsh -File test-disks/capture-usn-v2-records.ps1
-          cargo test --locked --test usn_windows_capture
+          cargo test --locked --test main -- usn_windows_capture::
       # The fixtures upload below runs only on success, so a failed grade
       # would otherwise discard the bytes it graded. This keeps the raw
       # capture, fsutil's manifest and the tested head on every outcome, and
@@ -1299,7 +1559,7 @@ jobs:
           $m = Get-Content -Raw $env:NTFS_I30_SLACK_MANIFEST | ConvertFrom-Json
           $h = (Get-FileHash $env:NTFS_I30_SLACK_IMAGE -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($h -ne $m.image_sha256) { throw "image $h is not the captured $($m.image_sha256)" }
-          cargo test --profile test-opt --locked --lib --features windows-i30-oracle index_slack::windows_capture
+          cargo test --locked --lib --features windows-i30-oracle index_slack::windows_capture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # The capture writes its manifest and raw-scan diagnostic before it
       # judges PRECONDITION i30-raw-deleted-candidate, so a failed capture or
@@ -1324,14 +1584,14 @@ jobs:
         shell: pwsh
         run: |
           pwsh -File test-disks/capture-usn-journal-data.ps1
-          cargo test --locked --test usn_cursor_windows_capture
+          cargo test --locked --test main -- usn_cursor_windows_capture::
       # What FSCTL_READ_USN_JOURNAL answers for the current, a future and a
       # wrong-identity cursor on that same journal, read-only (#609). The probe
       # ran inside the capture step, while the disposable volume was attached.
       - name: Probe Windows USN journal reads and grade cursor admission
         shell: pwsh
         run: |
-          cargo test --locked --test usn_cursor_read_probe_windows
+          cargo test --locked --test main -- usn_cursor_read_probe_windows::
       # A volume Windows enforces quotas on, with a warning level and hard
       # limit of one owner's own, read here and checked against what
       # Windows' fsutil said about it before the detach (#868).
@@ -1341,7 +1601,7 @@ jobs:
         run: |
           pwsh -File test-disks/capture-quota-limits.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked --test quota_limits_windows_capture
+          cargo test --locked --test main -- quota_limits_windows_capture::
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # fsutil's output, as printed and as parsed, kept on every outcome.
       - name: Upload the quota limits capture
@@ -1369,11 +1629,13 @@ jobs:
             test-disks/usn-read-probe.wrong-id-control.tsv
           if-no-files-found: warn
           retention-days: 7
-      - name: Upload Windows-authored fixtures
-        uses: actions/upload-artifact@v4
-        with:
-          name: ntfs-windows-native-read-fixtures
-          path: |
+      # The upload's file list, and every file's SHA-256 for the consumers to
+      # check right after their download: download-artifact can report
+      # success with test-disks only partly written (run 47351656101).
+      - name: List the Windows-authored fixtures with their SHA-256
+        id: native-fixture-manifest
+        env:
+          NATIVE_READ_FIXTURES: |
             test-disks/usn-v2-capture.bin
             test-disks/usn-v2-capture.tsv
             test-disks/usn-journal-data.tsv
@@ -1411,6 +1673,13 @@ jobs:
             test-disks/ntfs-ls-recursive.windows.tsv
             test-disks/ntfs-i30-slack.img
             test-disks/ntfs-i30-slack.manifest.json
+        shell: pwsh
+        run: python scripts/fixture-manifest.py write test-disks/ntfs-windows-native-read-fixtures.sha256.tsv --paths-from-env NATIVE_READ_FIXTURES --github-output paths
+      - name: Upload Windows-authored fixtures
+        uses: actions/upload-artifact@v4
+        with:
+          name: ntfs-windows-native-read-fixtures
+          path: ${{ steps.native-fixture-manifest.outputs.paths }}
           if-no-files-found: error
           retention-days: 1
       - name: Upload the change journal measurements
@@ -1465,26 +1734,30 @@ jobs:
         with:
           toolchain: "1.95.0"
       - name: Cache the Windows fixture Rust builds
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-${{ runner.arch }}-fixtures-cargo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: cargo-deps-${{ runner.os }}-${{ runner.arch }}-
       # ntfs-cli-read.sha256.tsv names the files the 4Kn volume holds.
       - name: Download Windows-authored native read fixtures
         uses: actions/download-artifact@v4
         with:
           name: ntfs-windows-native-read-fixtures
           path: test-disks
+      - name: The Windows-authored fixture download is complete
+        shell: pwsh
+        run: python scripts/fixture-manifest.py check test-disks/ntfs-windows-native-read-fixtures.sha256.tsv --artifact ntfs-windows-native-read-fixtures
       - name: The fixture producer has an independent process deadline
         shell: pwsh
         run: python tests/python/test_fixture_process.py
       # Built before the disk exists, so no phase waits on the compiler.
       - name: Build the 4096-byte sector fixture's test
         shell: pwsh
-        run: cargo test --locked --test fixture_4kn_windows --test small_records_4kn_windows --test write_4kn_windows --no-run
+        run: cargo test --locked --test main --no-run
       - name: "4Kn create: make the scratch VHDX"
         timeout-minutes: 2
         shell: pwsh
@@ -1613,18 +1886,21 @@ jobs:
       # mounted volume and the file set of ntfs-cli-read.img (#1150).
       - name: The 4096-byte sector fixture is the volume Windows formatted
         shell: pwsh
-        run: cargo test --locked --test fixture_4kn_windows
+        run: |-
+          cargo test --locked --test main -- fixture_4kn_windows::
       # Windows gave that disk 1024-byte file records with one update
       # sequence word per 512 bytes: read whole, and writable (#1384, #1396).
       - name: The 4096-byte sector fixture's 1024-byte records read back
         shell: pwsh
-        run: cargo test --locked --test small_records_4kn_windows
+        run: |-
+          cargo test --locked --test main -- small_records_4kn_windows::
       # WRITE4K-02 (#1396): this crate creates, writes, renames and removes
       # files and directories in a copy of that volume; Windows then judges
       # the copy with chkdsk and its own listing and hashes.
       - name: This crate changes a copy of the 4096-byte sector volume
         shell: pwsh
-        run: cargo test --locked --test write_4kn_windows
+        run: |-
+          cargo test --locked --test main -- write_4kn_windows::
       # The control: the same grading of the volume Windows formatted, which
       # nothing else has written.
       - name: "4Kn control create: make the scratch VHDX"
@@ -1812,12 +2088,20 @@ jobs:
     # permitted, merge-group run 43569142215).
     runs-on: ${{ needs.integration-gate.outputs.runner }}
     needs: [changes, windows-native-read-fixtures, integration-gate]
+    permissions:
+      contents: read
+      actions: read
     env:
+      CARGO_INCREMENTAL: "0"
       CARGO_BUILD_JOBS: 2
     steps:
       - uses: actions/checkout@v4
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       - name: Install Linux build tools
-        run: sudo apt-get update && sudo apt-get install -y build-essential
+        run: bash scripts/apt-ubuntu.sh build-essential
       - name: check out sibling repos
         # Replaces `submodules: recursive`. The pins live in chores.yml,
         # so CI and a developer's machine read the same declaration
@@ -1868,35 +2152,29 @@ jobs:
         with:
           toolchain: "1.95.0"
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-integration-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-integration-registry-${{ hashFiles('**/Cargo.lock') }}
       # Fixture toolchain: ntfs-3g ships both mkntfs (format) and ntfs-3g
       # (loop-mount), the only tools the fixture builder needs. ntfs-3g is
       # used ONLY to author the fixtures — the test binary reads the images
       # raw through the crate's own reader.
       - name: Install fixture toolchain (mkntfs + ntfs-3g)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ntfs-3g attr
+          bash scripts/apt-ubuntu.sh ntfs-3g attr
       # Generate the read-path .img fixtures. With these present the
       # fixture-driven integration tests (tests/ads.rs, tests/unicode.rs,
       # …) run instead of self-skipping. The Windows-authored fixtures arrive
       # from the required producer job.
       - name: Generate NTFS read-path fixtures
         run: bash test-disks/build-ntfs-feature-images.sh
-      - name: Download Windows-authored native read fixtures
-        uses: actions/download-artifact@v4
-        with:
-          name: ntfs-windows-native-read-fixtures
-          path: test-disks
-      # The images arrive dense, and most of each is zeros.
-      - name: Make the downloaded images sparse, their SHA-256 unchanged
-        run: bash scripts/sparse-fixtures.sh test-disks
+      - name: Restore Windows-authored fixtures as sparse files and verify their SHA-256
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/restore-native-fixtures.sh
       # The Windows checkpoint captures these two steps read are pinned
       # (test-disks/logfile-checkpoint-captures.json): snapshots of a volume
       # Windows is writing hold whatever the timing gave them, so a live
@@ -1966,6 +2244,16 @@ jobs:
       # test should lose the attribute. Advisory, because the ones left
       # are known-bad by construction and a permanent red gates nothing
       # and means nothing.
+      # Keep short-lived scratch in a 1 GiB tmpfs to limit its share of the
+      # job's 4 GiB of memory. Run 47397572555 exhausted that space even
+      # with four workers, so large fixture modules and process-wide shared
+      # images stay on disk. Pin the worker count on runners with more CPUs.
+      - name: Test scratch images on a tmpfs
+        run: |
+          sudo mkdir -p /mnt/fs-ntfs-test-scratch
+          sudo mount -t tmpfs -o size=1g,mode=1777 fs-ntfs-test-scratch /mnt/fs-ntfs-test-scratch
+          echo "FS_NTFS_TEST_SCRATCH=/mnt/fs-ntfs-test-scratch" >> "$GITHUB_ENV"
+          echo "RUST_TEST_THREADS=4" >> "$GITHUB_ENV"
       - name: known defects (the ignored tests)
         continue-on-error: true
         run: chore test:ignored
@@ -1990,10 +2278,11 @@ jobs:
           # plus four #1015 rescue CLI contracts, two #1040 self-entry contracts and two #1043 type-order contracts,
           # plus one #1047 name-order measurement contract and one #935
           # corrupt-journal resume contract, plus two #952 layered-device
-          # journal contracts.
-          echo "tests executed: $n (floor 1412)"
-          if [ "$n" -lt 1412 ]; then
-              echo "::error::only $n tests executed, floor is 1412 -- baseline: 1427 ran on 2026-09-17 in run 34985102618, plus eight model contracts in #680, eight generator contracts in #681, four image-harness contracts in #682, one recursive-walk fault contract in #644, three named-stream contracts in #731, three EA contracts in #732 two CLI EA JSON contracts in #658 one fsck --apply CLI contract in #910 one fsck --apply --in-place CLI contract in #922 four journal device-relationship contracts in #948 one fsck --dry-run --plan CLI contract in #906 and one directory-stream contract in #815 and two directory-index contracts in #816 and two rescue-resume comparison contracts in #983 and one foreign-capture resume contract in #984 and one listed-index fold-back contract in #817 and three attribute-list contracts in #821 and three unlisted-extension contracts in #822 and three rescue-export contracts in #993 and one capture-export contract in #994 and two incomplete-export contracts in #1000 and three dirty-flag contracts in #1001 and four rescue CLI contracts in #1015 and one rescue exit-status contract in #1020 and two self-entry contracts in #1040 and two type-order contracts in #1043 and one name-order measurement contract in #1047 one corrupt-journal resume contract in #935 and two layered-device journal contracts in #952. The suite passed, so this is not a failing test and not a missing fixture (a missing fixture makes the suite FAIL, loudly). Something stopped tests from being selected: a renamed or unbuilt test binary, or a changed filter. Read tmp/logs/suite.log, uploaded as test-logs-integration."
+          # journal contracts, plus two C ABI layout, one callback error,
+          # and six callback behavior contracts in #1544.
+          echo "tests executed: $n (floor 1421)"
+          if [ "$n" -lt 1421 ]; then
+              echo "::error::only $n tests executed, floor is 1421 -- baseline: 1427 ran on 2026-09-17 in run 34985102618, plus eight model contracts in #680, eight generator contracts in #681, four image-harness contracts in #682, one recursive-walk fault contract in #644, three named-stream contracts in #731, three EA contracts in #732 two CLI EA JSON contracts in #658 one fsck --apply CLI contract in #910 one fsck --apply --in-place CLI contract in #922 four journal device-relationship contracts in #948 one fsck --dry-run --plan CLI contract in #906 and one directory-stream contract in #815 and two directory-index contracts in #816 and two rescue-resume comparison contracts in #983 and one foreign-capture resume contract in #984 and one listed-index fold-back contract in #817 and three attribute-list contracts in #821 and three unlisted-extension contracts in #822 and three rescue-export contracts in #993 and one capture-export contract in #994 and two incomplete-export contracts in #1000 and three dirty-flag contracts in #1001 and four rescue CLI contracts in #1015 and one rescue exit-status contract in #1020 and two self-entry contracts in #1040 and two type-order contracts in #1043 and one name-order measurement contract in #1047 one corrupt-journal resume contract in #935 and two layered-device journal contracts in #952 and nine C ABI contracts in #1544. The suite passed, so this is not a failing test and not a missing fixture (a missing fixture makes the suite FAIL, loudly). Something stopped tests from being selected: a renamed or unbuilt test binary, or a changed filter. Read tmp/logs/suite.log, uploaded as test-logs-integration."
               exit 1
           fi
       # Every test the suite ran, by name, with its outcome, in the
@@ -2014,6 +2303,20 @@ jobs:
           path: tmp/logs/
           if-no-files-found: ignore
 
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p tmp/logs
+          status=0
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt || status=$?
+          # The same two lines go on the run's summary page, so the peak is
+          # read there without opening the job.
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo '### Memory the job held'; echo; echo '```'; cat tmp/logs/job-memory.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
   asan-gate:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -2094,8 +2397,12 @@ jobs:
       ASAN_TOOLCHAIN: nightly-2026-09-01
     steps:
       - uses: actions/checkout@v4
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       - name: Install Linux build tools
-        run: sudo apt-get update && sudo apt-get install -y build-essential
+        run: bash scripts/apt-ubuntu.sh build-essential
       - name: check out sibling repos
         # Replaces `submodules: recursive`. The pins live in chores.yml,
         # so CI and a developer's machine read the same declaration
@@ -2153,13 +2460,14 @@ jobs:
           echo "::notice::${ASAN_TOOLCHAIN} could not be installed, so nothing was sanitized in this run. This job is advisory and stays green; bump ASAN_TOOLCHAIN in ci.yml."
       - name: Cache cargo registry
         if: steps.nightly.outcome == 'success'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: asan-${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: cargo-deps-${{ runner.os }}-${{ runner.arch }}-
       - name: Run unit tests under ASan
         # No continue-on-error: a finding here is the job's whole output.
         if: steps.nightly.outcome == 'success'
@@ -2195,7 +2503,22 @@ jobs:
           path: tmp/logs/
           if-no-files-found: ignore
 
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p tmp/logs
+          status=0
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt || status=$?
+          # The same two lines go on the run's summary page, so the peak is
+          # read there without opening the job.
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo '### Memory the job held'; echo; echo '```'; cat tmp/logs/job-memory.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
   changes-gate:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -2243,6 +2566,7 @@ jobs:
   # Only a push to main is quick, after the queue validated that tree.
   # The Windows decision follows the same plan without a changed-path filter.
   changes:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: CI validation depth
     needs: changes-gate
     runs-on: ${{ needs.changes-gate.outputs.runner }}
@@ -2251,12 +2575,30 @@ jobs:
       code: ${{ steps.code.outputs.code }}
     steps:
       - uses: actions/checkout@v4
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       - id: code
         env:
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
         run: bash scripts/ci-plan.sh
 
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p tmp/logs
+          status=0
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt || status=$?
+          # The same two lines go on the run's summary page, so the peak is
+          # read there without opening the job.
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo '### Memory the job held'; echo; echo '```'; cat tmp/logs/job-memory.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
   validate-mkfs-windows-run-gate:
     needs: [changes]
     if: needs.changes.outputs.mkfs == 'true'
@@ -2555,6 +2897,15 @@ jobs:
         run: |
           bash scripts/run-matrix.sh win-format-win-quota-enforce-win-chkdsk \
             --vm-host="${USERNAME}@localhost" \
+            --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
+            --vm-workdir=C:/rust-fs-ntfs-matrix
+      # Windows writes compressed files on a quota-tracked volume and retains
+      # native layout, readback, quota and chkdsk evidence (#1401).
+      - name: Validate Windows compressed files with quota tracking
+        shell: bash
+        run: |
+          bash scripts/run-matrix.sh win-format-win-quota-compressed-win-chkdsk \
+            --vm-host=runneradmin@localhost \
             --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
             --vm-workdir=C:/rust-fs-ntfs-matrix
       # Windows hard-linking one file past what its base record holds: which
@@ -2977,12 +3328,20 @@ jobs:
     # The Windows-authored volumes are the oracle for the read verbs
     # (tests/cli-oracle/); only a Windows runner can make them.
     needs: [changes, windows-native-read-fixtures, cli-gate]
+    permissions:
+      contents: read
+      actions: read
     env:
+      CARGO_INCREMENTAL: "0"
       CARGO_BUILD_JOBS: 2
     steps:
       - uses: actions/checkout@v4
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       - name: Install Linux build tools
-        run: sudo apt-get update && sudo apt-get install -y build-essential
+        run: bash scripts/apt-ubuntu.sh build-essential
       - name: Install chore and check out sibling repos
         shell: bash
         run: |
@@ -2995,21 +3354,19 @@ jobs:
         with:
           toolchain: "1.95.0"
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
-          key: ${{ runner.os }}-${{ runner.arch }}-cli-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-cli-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
       # man-db: tests/cli/test-docs.sh finds each page with `man -w`, from
       # PATH, as a user would. ntfs-3g: its own tools read what fs.ntfs
       # wrote (tests/cli-oracle/test-ntfs3g.sh), a second, independent
       # reader beside Windows.
       - name: Install man-db and ntfs-3g
         run: |
-          sudo apt-get update
-          sudo apt-get install -y man-db ntfs-3g
+          bash scripts/apt-ubuntu.sh man-db ntfs-3g
       - name: chore cli:install
         run: chore cli:install
       # FIRST on PATH, so a distribution's mkfs.ntfs later on PATH is the one
@@ -3022,16 +3379,25 @@ jobs:
       # The host half of the Windows matrix's cli scenarios, without the VM:
       # a break in it used to show only in the Windows job, ten minutes in
       # (#546). Windows still grades the images there.
+      #
+      # Its images go on a tmpfs of their own. Each fs.ntfs write syncs
+      # eight times, and the empty-directory scenario alone makes about
+      # 1,200 calls: on a busy runner disk the step waited 7-12 minutes on
+      # syncs for 6.5 CPU-minutes of work. The tests read back the same
+      # bytes either way. The runner's /dev/shm is 64 MiB, under the 28 MB
+      # snapshot plus its work, so this mounts one sized for the step.
+      - name: A tmpfs for the host steps' images
+        run: |
+          dir="$RUNNER_TEMP/host-steps-tmpfs"
+          mkdir -p "$dir"
+          sudo mount -t tmpfs -o size=1g,mode=1777 tmpfs "$dir"
+          echo "HOST_STEPS_TMP=$dir" >> "$GITHUB_ENV"
       - name: chore test:cli:host
         run: chore test:cli:host
-      - name: Download Windows-authored native read fixtures
-        uses: actions/download-artifact@v4
-        with:
-          name: ntfs-windows-native-read-fixtures
-          path: test-disks
-      # The images arrive dense, and most of each is zeros.
-      - name: Make the downloaded images sparse, their SHA-256 unchanged
-        run: bash scripts/sparse-fixtures.sh test-disks
+      - name: Restore Windows-authored fixtures as sparse files and verify their SHA-256
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/restore-native-fixtures.sh
       # Volumes Windows formatted and wrote, read by the installed fs.ntfs
       # and compared with the hashes and link targets Windows reported; and
       # volumes fs.ntfs wrote, read by ntfs-3g.
@@ -3057,8 +3423,22 @@ jobs:
           path: tmp/logs/*.log
           if-no-files-found: error
 
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p tmp/logs
+          status=0
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt || status=$?
+          # The same two lines go on the run's summary page, so the peak is
+          # read there without opening the job.
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo '### Memory the job held'; echo; echo '```'; cat tmp/logs/job-memory.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
   box-cache-gate:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -3075,11 +3455,15 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       - name: C toolchain for the gated runner
         # Only a self-hosted Linux runner lacks it; the hosted image has it.
         run: |
           if [ "$RUNNER_OS" = Linux ] && [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
-            sudo apt-get update && sudo apt-get install -y build-essential
+            bash scripts/apt-ubuntu.sh build-essential
           fi
       - name: Install chore and check out sibling repos
         shell: bash
@@ -3103,7 +3487,7 @@ jobs:
         # non-UTF-8 xattr name (fs-linux-test-harness #274), and the harness's
         # ci-setup-linux.sh no longer installs it. The tag must match
         # LINUX_HARNESS_REF in chores.yml.
-        uses: antimatter-studios/fs-linux-test-harness/.github/actions/install-virtiofsd@v0.11.1
+        uses: antimatter-studios/fs-linux-test-harness/.github/actions/install-virtiofsd@latest
       - name: KVM, QEMU, virtiofsd and Vagrant
         if: steps.box.outputs.cache-hit != 'true'
         run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
@@ -3124,6 +3508,20 @@ jobs:
           test -n "$box_version"
           vagrant box add "$box" --box-version "$box_version" --provider libvirt --architecture amd64
 
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p tmp/logs
+          status=0
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt || status=$?
+          # The same two lines go on the run's summary page, so the peak is
+          # read there without opening the job.
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo '### Memory the job held'; echo; echo '```'; cat tmp/logs/job-memory.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
   kernel-gate:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -3147,18 +3545,21 @@ jobs:
     runs-on: ${{ needs.kernel-gate.outputs.runner }}
     timeout-minutes: 45
     env:
-      # The shared guest's size. Harness v0.8.0 and later size it by a host
-      # resource profile, which on a GitHub-hosted runner is 2G and 2 CPUs;
-      # with that size test binaries were SIGKILLed in the guest in
-      # rust-fs-xfs and rust-fs-bcachefs (fs-linux-test-harness #290). 4G and
-      # 4 CPUs is the size those suites and rust-fs-btrfs's run on.
-      FLTH_SHARED_MEMORY: 4G
-      FLTH_SHARED_CPUS: "4"
+      CARGO_INCREMENTAL: "0"
+      # 1536 MiB is what the job's 3072 MiB QEMU budget (harness #354) admits
+      # beside the runner's 1024 MiB, and what the kernel tests run in.
+      FLTH_SHARED_MEMORY: 1536M
+      FLTH_SHARED_CPUS: "2"
+      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v4
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       - name: C toolchain for the gated runner
         if: runner.environment == 'self-hosted'
-        run: sudo apt-get update && sudo apt-get install -y build-essential
+        run: bash scripts/apt-ubuntu.sh build-essential
       - name: Install chore and check out sibling repos
         shell: bash
         run: |
@@ -3171,12 +3572,12 @@ jobs:
         # non-UTF-8 xattr name (fs-linux-test-harness #274), and the harness's
         # ci-setup-linux.sh no longer installs it. The tag must match
         # LINUX_HARNESS_REF in chores.yml.
-        uses: antimatter-studios/fs-linux-test-harness/.github/actions/install-virtiofsd@v0.11.1
+        uses: antimatter-studios/fs-linux-test-harness/.github/actions/install-virtiofsd@latest
       - name: KVM, QEMU, virtiofsd and Vagrant
         id: vm-host
         run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
       - name: Cache the Vagrant box
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ~/.vagrant.d/boxes
           key: ${{ steps.vm-host.outputs.box-cache-key }}
@@ -3185,13 +3586,12 @@ jobs:
         with:
           toolchain: "1.95.0"
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
-          key: ${{ runner.os }}-${{ runner.arch }}-kernel-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-kernel-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
       - name: chore test:kernel
         id: tier
         run: chore test:kernel
@@ -3208,6 +3608,20 @@ jobs:
           path: tmp/logs/*.log
           if-no-files-found: error
 
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p tmp/logs
+          status=0
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt || status=$?
+          # The same two lines go on the run's summary page, so the peak is
+          # read there without opening the job.
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo '### Memory the job held'; echo; echo '```'; cat tmp/logs/job-memory.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
   semver-gate:
     needs: changes
     runs-on: antimatter-vps-gate
@@ -3238,8 +3652,12 @@ jobs:
       OUTPUT_BUDGET_FAIL_TAIL: "200"
     steps:
       - uses: actions/checkout@v4
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       - name: Install Linux build tools
-        run: sudo apt-get update && sudo apt-get install -y build-essential
+        run: bash scripts/apt-ubuntu.sh build-essential
       - name: Install chore and check out sibling repos
         shell: bash
         run: |
@@ -3256,19 +3674,34 @@ jobs:
         with:
           tool: cargo-semver-checks@${{ env.CARGO_SEMVER_CHECKS_VERSION }}
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-semver-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: cargo-deps-${{ runner.os }}-${{ runner.arch }}-
       - name: chore check:semver
         run: chore check:semver
 
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p tmp/logs
+          status=0
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt || status=$?
+          # The same two lines go on the run's summary page, so the peak is
+          # read there without opening the job.
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo '### Memory the job held'; echo; echo '```'; cat tmp/logs/job-memory.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
   validate-mkfs-windows-gate:
     needs: [changes, validate-mkfs-windows-run]
-    if: always()
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && always()
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -3281,7 +3714,7 @@ jobs:
     name: validate rust-ntfs format (Windows chkdsk)
     runs-on: ${{ needs.validate-mkfs-windows-gate.outputs.runner || 'ubuntu-24.04' }}
     timeout-minutes: 3
-    if: always()
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && always()
     needs: [changes, validate-mkfs-windows-run, validate-mkfs-windows-gate]
     steps:
       - uses: actions/checkout@v4
@@ -3294,7 +3727,7 @@ jobs:
 
   ci-ok-gate:
     needs: [readonly-file-name, test-linux-x64, test-linux-arm64, darwin-cross, windows-native-read-fixtures, windows-4kn-fixture, integration, changes, validate-mkfs-windows, cli, kernel, semver, interrupted-bootstrap, python-abi, python-volume-info-windows, op-sequence-chkdsk, interrupted-bootstrap-gate, python-abi-gate, python-volume-info-windows-gate, readonly-file-name-gate, test-linux-x64-gate, test-linux-arm64-gate, darwin-cross-gate, op-sequence-chkdsk-gate, windows-native-read-fixtures-gate, windows-4kn-fixture-gate, integration-gate, changes-gate, cli-gate, kernel-gate, semver-gate, validate-mkfs-windows-gate]
-    if: always()
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && always()
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -3311,7 +3744,7 @@ jobs:
   ci-ok:
     name: ci-ok
     runs-on: ${{ needs.ci-ok-gate.outputs.runner || 'ubuntu-latest' }}
-    if: always()
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && always()
     needs: [readonly-file-name, test-linux-x64, test-linux-arm64, darwin-cross, windows-native-read-fixtures, windows-4kn-fixture, integration, changes, validate-mkfs-windows, cli, kernel, semver, interrupted-bootstrap, python-abi, python-volume-info-windows, op-sequence-chkdsk, interrupted-bootstrap-gate, python-abi-gate, python-volume-info-windows-gate, readonly-file-name-gate, test-linux-x64-gate, test-linux-arm64-gate, darwin-cross-gate, op-sequence-chkdsk-gate, windows-native-read-fixtures-gate, windows-4kn-fixture-gate, integration-gate, changes-gate, cli-gate, kernel-gate, semver-gate, validate-mkfs-windows-gate, ci-ok-gate]
     steps:
       - uses: actions/checkout@v4

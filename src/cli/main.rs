@@ -6,6 +6,8 @@
 
 mod ntfs;
 #[cfg(test)]
+use fs_ntfs::block_io;
+#[cfg(test)]
 #[path = "../test_image.rs"]
 mod test_image;
 #[cfg(test)]

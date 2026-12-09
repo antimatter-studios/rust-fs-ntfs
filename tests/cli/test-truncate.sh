@@ -37,7 +37,7 @@ free_after="$(fs.ntfs "$img" get free_bytes --text)"
 check "shrink releases the two clusters past the new end" test "$((free_after - free_before))" -eq "$((2 * $(cluster_size "$img")))"
 head -c 4096 /dev/zero >>"$SANDBOX/expected"
 resized nonresident 8193
-cp "$img" "$SANDBOX/same.img"
+copy_image "$img" "$SANDBOX/same.img"
 resized nonresident 8193
 check "same-size truncate changes no bytes" cmp -s "$img" "$SANDBOX/same.img"
 : >"$SANDBOX/expected"
@@ -54,7 +54,7 @@ fs.ntfs "$img" ln -s /resident /link >/dev/null 2>&1
 check "refusal symlink was made" test $? -eq 0
 refused() {
     local code="$1" name="$2" size="$3" rc
-    cp "$img" "$SANDBOX/before.img"
+    copy_image "$img" "$SANDBOX/before.img"
     fs.ntfs "$img" truncate "$name" "$size" >"$SANDBOX/out" 2>"$SANDBOX/err"
     rc=$?
     check "truncate $name $size exits $code (got $rc)" test "$rc" -eq "$code"

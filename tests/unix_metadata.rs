@@ -5,7 +5,7 @@
 //! store. Whether the bytes are WSL's is graded by Linux's ntfs3 in
 //! `tests/kernel_ntfs3.rs`.
 
-mod common;
+use crate::common;
 
 use std::path::Path;
 

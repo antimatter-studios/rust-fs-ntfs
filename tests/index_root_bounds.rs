@@ -19,7 +19,7 @@
 //!   a directory on that answer. An unreadable index is the one input
 //!   where reporting emptiness is destructive.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};

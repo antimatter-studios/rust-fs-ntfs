@@ -36,7 +36,7 @@ not_found() {
     check "$* prints nothing on stdout" test ! -s "$SANDBOX/nf.out"
     jq_check "$* reports the not_found kind" '.code == 1 and .kind == "not_found"' "$SANDBOX/nf.err"
 }
-cp "$img" "$SANDBOX/nf-before.img"
+copy_image "$img" "$SANDBOX/nf-before.img"
 not_found ls /missing
 not_found ls /missing/f
 not_found read /missing

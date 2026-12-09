@@ -13,7 +13,7 @@
 //! This sweep proves format + create + write + read + remount works
 //! at every supported cluster size.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::facade::Filesystem;

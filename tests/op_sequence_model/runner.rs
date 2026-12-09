@@ -1,6 +1,5 @@
 //! The operation executor shared by stable corpus mutation and libFuzzer.
-#[path = "../common/mod.rs"]
-pub(crate) mod common;
+use crate::common;
 #[allow(dead_code)]
 #[path = "generator.rs"]
 pub(crate) mod generator;

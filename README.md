@@ -387,6 +387,7 @@ fs.ntfs --offset 1048576 whole-disk.img info
 fsck.ntfs disk.img                 # dirty flag, $LogFile, $MFTMirr, MFT records; exit 0/1/4/8
 fsck.ntfs --dry-run disk.img       # every write -y would make, by unit; none is made
 fsck.ntfs --dry-run --plan plan disk.img   # and save them to a plan file for --apply
+fsck.ntfs -y disk.img              # replay $LogFile; first restart Windows or run shutdown /s /t 0
 rust-fs-ntfs doctor                # is every name on PATH this program?
 chore test:cli                     # the tools as installed: doctor, then tests/cli/
 chore test:cli:oracle              # against Windows-written volumes, and ntfs-3g (tests/cli-oracle/)
@@ -514,7 +515,8 @@ it up automatically.
 chore test                     # every tier CI runs, quietly, then one total
 chore test:unit                # one tier: unit | unit:debug | mkfs | suite
 chore test -- --verbose        # the same run, streamed as it happens
-cargo test --test capi_fsck_callbacks   # one file, straight through cargo
+chore prove                    # every task the Linux CI jobs run, in order, then a verdict per task and its log
+cargo test --test main -- capi_fsck_callbacks::   # one module, straight through cargo
 ```
 
 The full suite requires the Windows-authored `test-disks/ntfs-attrlist.img`,
@@ -558,14 +560,13 @@ a sibling checkout at `../fs-windows-test-harness/` pinned in
 are in `fs-windows-test-harness.toml`; the Windows-side PowerShell they
 run is in `scripts/fs-windows-test-harness/`.
 
-**The Windows VM is the harness's persistent Windows ARM64 guest under
-QEMU**, and setting it up is the harness's documentation, not this crate's:
-follow
-[`docs/qemu-vm.md`](https://github.com/antimatter-studios/fs-windows-test-harness/blob/main/docs/qemu-vm.md)
-in the harness. It runs on Linux ARM64 with KVM (a Raspberry Pi 5 among
-them) and on Apple Silicon macOS with HVF: install the guest once, and every
-run after that reuses it. Then `chore vm:setup` provisions what this crate
-needs on it (`format.com` / `chkdsk` tooling and `rust-img-vhd`).
+**The Windows VM is the harness's QEMU guest.** Follow the harness's
+[Windows VM setup guide](https://github.com/antimatter-studios/fs-windows-test-harness/blob/v4.7.0/docs/qemu-vm.md)
+for Linux ARM64 with KVM or Apple Silicon macOS with HVF. After
+provisioning the ARM64 guest, run `chore vm:setup` to install this crate's tools
+(`format.com` / `chkdsk` tooling and `rust-img-vhd`). Then run
+`chore vm:down -- --save` to keep them in the reset point. Each cold boot
+starts from that reset point, and ordinary shutdown discards the boot's changes.
 
 This machine's VM settings go in a gitignored `.test-env` at the repo
 root. The harness reads it as shell, so **quote any value with a space**:
@@ -581,15 +582,18 @@ VM_STATE=/path/to/guest/state          # only if not the harness's default state
 The VM is started and stopped by chore, which runs the harness's
 `scripts/local-vm.py` in place from the sibling checkout. Every task that
 reaches the guest runs inside `scripts/vm.sh exec`, which puts the guest's
-`ssh` and `scp` first on `PATH` and keeps any other run off the guest
-until it finishes:
+`ssh` and `scp` first on `PATH`. NTFS commands using the same guest run
+one at a time because they share images and diagnostics. Save a boot only
+when the base guest is idle.
 
 ```sh
 chore matrix -- smoke            # build the CLI if it changed, start the VM, run, fetch evidence
 chore matrix -- <scenario filter>
 chore vm:status                  # what the guest is doing
-chore vm:up / vm:down            # start it (a running guest is reused) / clean shutdown
+chore vm:up                      # start the guest or reuse the current boot
+chore vm:down                    # shut it down and discard the current boot
 chore vm:setup                   # provision this crate's tools on the guest
+chore vm:down -- --save           # shut down and save the provisioned boot
 ```
 
 After a run, `test-diagnostics/matrix/<scenario>/vm/` holds what Windows

@@ -139,42 +139,12 @@ fn mounted(image: &str, writable: bool, script: &str) -> String {
     let _one = ONE_MOUNT
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (options, losetup) = if writable {
-        ("rw", "")
-    } else {
-        ("ro", "--read-only")
-    };
-    let copy_back = if writable {
-        format!(
-            "cp --sparse=always \"$work/image\" {}",
-            quote(&guest_path(image))
-        )
-    } else {
-        String::new()
-    };
+    let options = if writable { "rw" } else { "ro" };
     let out = guest(&format!(
-        r#"work="$(mktemp -d /var/tmp/ntfs3-oracle.XXXXXX)"
-mnt="$work/mnt"
-mkdir -p "$mnt"
-cp --sparse=always {image} "$work/image"
-modprobe ntfs3
-marker="kernel-oracle-mount-$(basename "$work")"
-echo "$marker" > /dev/kmsg
-loop="$(losetup --find --show {losetup} "$work/image")"
-cleanup() {{
-    mountpoint -q "$mnt" && umount "$mnt" || true
-    losetup -d "$loop" 2>/dev/null || true
-    rm -rf "$work"
-}}
-trap cleanup EXIT
-mount -t ntfs3 -o {options} "$loop" "$mnt"
-(cd "$mnt" && MNT="$mnt" bash -euo pipefail -c {script})
-umount "$mnt"
-losetup -d "$loop"
-{copy_back}
-dmesg | sed -n "/$marker/,\$p" | sed 1d | grep -i ntfs3 | sed 's/^\[[^]]*\] *//; s/^/dmesg\t\t/' || true"#,
-        image = quote(&guest_path(image)),
-        script = quote(script),
+        "bash {} {} {options} {}",
+        quote(&guest_path("scripts/kernel-oracle-mount.sh")),
+        quote(&guest_path(image)),
+        quote(script),
     ));
     assert!(
         out.status.success(),

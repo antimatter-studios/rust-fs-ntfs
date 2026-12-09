@@ -1,7 +1,7 @@
 //! deep fixture: 20-level nested path — exercises repeated directory-index
 //! walks from root down to a leaf file.
 
-mod common;
+use crate::common;
 
 const IMG: &str = "test-disks/ntfs-deep.img";
 

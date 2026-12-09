@@ -11,7 +11,7 @@
 
 #![allow(unused_unsafe)]
 
-mod common;
+use crate::common;
 
 use std::ffi::{c_int, CStr, CString};
 use std::path::Path;

@@ -1,6 +1,6 @@
 //! Integration tests for the `$Bitmap` cluster allocator.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::bitmap::{self, BitmapLocation};
 use std::path::Path;
@@ -9,7 +9,7 @@ const BASIC_IMG: &str = "test-disks/ntfs-basic.img";
 
 fn working_copy(tag: &str) -> String {
     let dst = common::temp_image_path(format!("bitmap_{tag}"));
-    std::fs::copy(BASIC_IMG, &dst).expect("copy");
+    common::copy_sparse(BASIC_IMG, &dst).expect("copy");
     dst
 }
 

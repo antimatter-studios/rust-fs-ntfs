@@ -1,0 +1,5 @@
+{
+  "e41a624e5d4a31833796a12d8a4961699297e3b0": ["success", "success", "skipped"],
+  "e6012be8cda8ed5f1be05220114c12be6ccdcfcf": ["success", "failure"],
+  "67cdbef962bf17e3704ded6d8eabc0fed1eef6f2": ["cancelled", "success"]
+}

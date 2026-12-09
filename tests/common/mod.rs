@@ -4,12 +4,16 @@
 //! crate the way fs_ntfs uses it internally). No NTFS driver / FUSE / kernel
 //! driver is involved on the test side.
 
-// Test binaries compile this module once each and only use a subset of
-// helpers, so per-binary dead-code warnings are expected and meaningless.
+// Standalone oracles and feature combinations use different subsets of the helpers.
 #![allow(dead_code)]
 
 use std::fs::File;
 use std::io::BufReader;
+
+#[cfg(test)]
+pub mod counted_saves;
+#[cfg(test)]
+pub mod fragment_free_space;
 
 #[cfg(test)]
 mod image;
@@ -24,6 +28,13 @@ pub use image_bytes::{ImageBytes, TestDigest};
 mod patched_image;
 #[allow(unused_imports)]
 pub use patched_image::PatchedImage;
+#[cfg(test)]
+mod scratch_volume;
+#[cfg(test)]
+use fs_ntfs::block_io::BlockIo;
+#[cfg(test)]
+#[allow(unused_imports)]
+pub use scratch_volume::{ScratchVolume, MAX_VOLUME_READ};
 mod small_file;
 mod unsynced;
 #[allow(unused_imports)]

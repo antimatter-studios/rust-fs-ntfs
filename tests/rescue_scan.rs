@@ -12,9 +12,7 @@
 //! Each capture's archive is also exported (#994) and the image graded
 //! against the capture's recorded SHA-256.
 
-#![cfg(feature = "harness")]
-
-mod common;
+use crate::common;
 
 use fs_ntfs::rescue::recorded::{self, Step};
 use fs_ntfs::rescue::{
@@ -103,6 +101,15 @@ fn new_file(path: &str) -> File {
         .create_new(true)
         .open(path)
         .unwrap_or_else(|e| panic!("create {path}: {e}"))
+}
+
+/// Copies the first `length` bytes of `src` to a new file at `dest`, a
+/// small buffer at a time, so the prefix never sits whole in memory.
+fn copy_prefix(src: &str, dest: &str, length: u64) {
+    let copied = File::open(src)
+        .and_then(|f| std::io::copy(&mut f.take(length), &mut new_file(dest)))
+        .unwrap_or_else(|e| panic!("copy the first {length} bytes of {src}: {e}"));
+    assert_eq!(copied, length, "{src} is shorter than {length} bytes");
 }
 
 fn le32(b: &[u8]) -> u32 {
@@ -914,13 +921,7 @@ fn a_scan_stopped_after_the_allocated_pass_keeps_every_file() {
 fn cut_fixture() -> (common::ImageSnapshot, Archive, Vec<u64>) {
     let src = unpack("windows-interrupted-1");
     let prefix = common::temp_image_path("rescue_prefix");
-    let mut head = vec![0u8; 8 << 20];
-    File::open(&src)
-        .and_then(|mut f| f.read_exact(&mut head))
-        .expect("read the capture's first 8 MiB");
-    new_file(&prefix)
-        .write_all(&head)
-        .expect("write the prefix");
+    copy_prefix(&src, &prefix, 8 << 20);
     let mut source = Faulty {
         inner: FileSource::open(Path::new(&prefix)).unwrap(),
         bad: BTreeSet::from([100, 101, 9000]),
@@ -1130,13 +1131,7 @@ fn a_resumed_scan_reads_again_only_ranges_with_no_data_record() {
     // first pass only; sector 9000 fails on both.
     let src = unpack("windows-interrupted-1");
     let prefix = common::temp_image_path("rescue_resume_prefix");
-    let mut head = vec![0u8; 8 << 20];
-    File::open(&src)
-        .and_then(|mut f| f.read_exact(&mut head))
-        .expect("read the capture's first 8 MiB");
-    new_file(&prefix)
-        .write_all(&head)
-        .expect("write the prefix");
+    copy_prefix(&src, &prefix, 8 << 20);
     let options = ScanOptions {
         sector_size: Some(512),
         chunk_size: 256 << 10,
@@ -1234,7 +1229,10 @@ fn a_resumed_scan_reads_again_only_ranges_with_no_data_record() {
     let mut held: Vec<(u64, u64)> = Vec::new();
     let parsed = parse(&archive, |offset, bytes| {
         assert!(
-            bytes == &head[offset as usize..offset as usize + bytes.len()],
+            bytes
+                == common::read_image_region(&prefix, offset, bytes.len())
+                    .expect("read the capture's bytes")
+                    .as_slice(),
             "the data record at {offset}+{} differs from the capture",
             bytes.len()
         );
@@ -1279,6 +1277,8 @@ fn a_resumed_scan_reads_again_only_ranges_with_no_data_record() {
 /// the archive cut halfway through its last record's payload. Returns the
 /// source's path, its bytes and the archive's path.
 fn cut_linear_archive(name: &str) -> (String, Vec<u8>, String) {
+    // A 1 MiB synthetic source, no disk image: the tests change one byte of
+    // it and write it back as the expected source.
     let bytes: Vec<u8> = (0..1u32 << 20)
         .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
         .collect();

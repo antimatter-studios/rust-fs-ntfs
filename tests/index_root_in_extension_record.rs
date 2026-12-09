@@ -14,7 +14,7 @@
 //! record gets the list. The listing is graded against the `ntfs` crate, a
 //! parser that is not this one.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::{self, attr_off, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};

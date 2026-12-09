@@ -8,7 +8,7 @@
 //! the same runs each time. For unbounded fuzzing, see the §5.2
 //! `cargo-fuzz` targets.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::facade::Filesystem;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -34,7 +34,7 @@ impl Lcg {
 
 fn corrupt_copy(tag: &str, seed: u64, flips: usize) -> String {
     let dst = common::temp_image_path(format!("corrupt_{tag}"));
-    std::fs::copy(BASIC_IMG, &dst).expect("copy");
+    common::copy_sparse(BASIC_IMG, &dst).expect("copy");
     let length = std::fs::metadata(&dst).unwrap().len();
     let mut rng = Lcg::new(seed);
     // Leave the boot sector (first 512 bytes) mostly intact so the
@@ -109,7 +109,7 @@ fn random_flips_500_do_not_panic() {
 fn wiped_first_sector_does_not_panic() {
     // Deliberately destroy the boot sector entirely.
     let dst = common::temp_image_path("corrupt_wiped_boot");
-    std::fs::copy(BASIC_IMG, &dst).unwrap();
+    common::copy_sparse(BASIC_IMG, &dst).unwrap();
     common::write_image_region(&dst, 0, &[0; 512]).unwrap();
     assert_no_panic(&dst);
 }
@@ -117,7 +117,7 @@ fn wiped_first_sector_does_not_panic() {
 #[test]
 fn truncated_image_does_not_panic() {
     let dst = common::temp_image_path("corrupt_truncated");
-    std::fs::copy(BASIC_IMG, &dst).unwrap();
+    common::copy_sparse(BASIC_IMG, &dst).unwrap();
     std::fs::OpenOptions::new()
         .write(true)
         .open(&dst)

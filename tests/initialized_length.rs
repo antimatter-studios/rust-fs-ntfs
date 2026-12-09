@@ -20,7 +20,7 @@
 //! space first so that failure would be visible rather than a lucky
 //! screen of zeros.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::facade::Filesystem;

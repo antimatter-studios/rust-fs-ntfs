@@ -1,7 +1,7 @@
 //! manyfiles fixture: 512 files in /bigdir/ — forces the $INDEX_ALLOCATION
 //! B+ tree path (past the point a single resident $INDEX_ROOT can hold).
 
-mod common;
+use crate::common;
 
 const IMG: &str = "test-disks/ntfs-manyfiles.img";
 

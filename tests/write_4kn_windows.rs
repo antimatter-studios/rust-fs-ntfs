@@ -11,6 +11,8 @@
 //! compares Windows' own listing and hashes with that report.
 #![cfg(windows)]
 
+use crate::common;
+
 use fs_core::{BlockDevice, BlockRead, FileDevice};
 use fs_ntfs::file::NtfsFileAPI;
 use fs_ntfs::volume::Volume;
@@ -369,7 +371,8 @@ impl BlockDevice for Unsynced {
 
 #[test]
 fn files_and_directories_are_changed_for_windows_to_grade() {
-    std::fs::copy(SOURCE, IMAGE).unwrap_or_else(|e| panic!("{SOURCE}: {e}; {PROVIDER} builds it"));
+    common::copy_sparse(SOURCE, IMAGE)
+        .unwrap_or_else(|e| panic!("{SOURCE}: {e}; {PROVIDER} builds it"));
     let mut expected = Expected::from_windows();
 
     let device = Unsynced::open(IMAGE);

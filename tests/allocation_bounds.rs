@@ -20,7 +20,7 @@
 //! could hold since the same class of bug was found there. `$Bitmap`
 //! had no equivalent.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::{self, attr_off, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};

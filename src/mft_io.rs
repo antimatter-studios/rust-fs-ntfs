@@ -890,6 +890,7 @@ where
     F: FnOnce(&mut [u8]) -> Result<(), Error>,
 {
     let mut io = PathIo::open_rw(path)?;
+    crate::fsck::refuse_hibernated_io(&mut io, "a write to the volume")?;
     update_mft_record_io(&mut io, record_number, mutate)
 }
 
@@ -1154,36 +1155,15 @@ mod tests {
     /// carried the same USN as the ones still holding the first write.
     #[test]
     fn a_restore_does_not_reuse_the_usn_already_on_disk() {
-        use crate::block_io::BlockIo;
-
-        struct Mem {
-            bytes: Vec<u8>,
-        }
-        impl BlockIo for Mem {
-            fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
-                let at = offset as usize;
-                buf.copy_from_slice(&self.bytes[at..at + buf.len()]);
-                Ok(())
-            }
-            fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), String> {
-                let at = offset as usize;
-                self.bytes[at..at + buf.len()].copy_from_slice(buf);
-                Ok(())
-            }
-            fn size(&self) -> u64 {
-                self.bytes.len() as u64
-            }
-        }
+        use crate::test_image::ScratchVolume;
 
         const SIZE: u64 = 32 * 1024 * 1024;
-        let mut dev = Mem {
-            bytes: vec![0u8; SIZE as usize],
-        };
+        let mut dev = ScratchVolume::new("usn-restore", SIZE);
         crate::mkfs::format_filesystem(&mut dev, SIZE, 4096, 4096, Some("USN"), Some(1))
             .expect("format");
 
         let rec = 5; // the root directory: a real record, never mind its contents
-        let usn_of = |dev: &mut Mem| -> u16 {
+        let usn_of = |dev: &mut ScratchVolume| -> u16 {
             let (_p, r) = read_mft_record_io(dev, rec).expect("read");
             let (usa_offset, _c) = read_usa_header(&r).expect("usa");
             u16::from_le_bytes([r[usa_offset], r[usa_offset + 1]])
@@ -1260,6 +1240,8 @@ mod tests {
 
     /// In-memory `BlockIo` for tests. Tracks size so size()/read past-end
     /// behave like a real file.
+    // A 4 KiB toy device holding one synthetic boot sector; it holds no
+    // volume image. Formatted volumes use `ScratchVolume`, on disk.
     struct MemDev {
         buf: Vec<u8>,
     }
@@ -1734,9 +1716,9 @@ mod tests {
 
     // --- helpers for formatted-volume tests ----------------------------------
 
-    fn formatted_dev() -> MemDev {
+    fn formatted_dev() -> crate::test_image::ScratchVolume {
         const SIZE: u64 = 64 * 1024 * 1024;
-        let mut dev = MemDev::new(SIZE as usize);
+        let mut dev = crate::test_image::ScratchVolume::new("mft-io", SIZE);
         format_filesystem(&mut dev as &mut dyn BlockIo, SIZE, 4096, 4096, None, None)
             .expect("format_filesystem");
         dev

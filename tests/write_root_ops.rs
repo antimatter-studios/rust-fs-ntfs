@@ -2,7 +2,7 @@
 //! overflowed to `$INDEX_ALLOCATION` — specifically the root
 //! directory, which NTFS formatter always lays out that way.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::write;
 use ntfs::Ntfs;
@@ -13,7 +13,7 @@ const BASIC_IMG: &str = "test-disks/ntfs-basic.img";
 
 fn working_copy(tag: &str) -> String {
     let dst = common::temp_image_path(format!("root_ops_{tag}"));
-    std::fs::copy(BASIC_IMG, &dst).expect("copy");
+    common::copy_sparse(BASIC_IMG, &dst).expect("copy");
     dst
 }
 

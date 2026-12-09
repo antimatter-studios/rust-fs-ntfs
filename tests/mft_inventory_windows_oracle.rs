@@ -8,7 +8,7 @@
 //! `fsutil file queryfileid` reported for every surviving file. Each must
 //! appear, bit for bit, in a bounded, resumed inventory of the image.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::PathIo;
 use fs_ntfs::mft_inventory::{inventory_batch_io, InventoryCursor};

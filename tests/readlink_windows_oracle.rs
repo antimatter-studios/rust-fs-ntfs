@@ -16,7 +16,7 @@
 
 #![allow(unused_unsafe)]
 
-mod common;
+use crate::common;
 
 use fs_ntfs::{fs_ntfs_last_error, fs_ntfs_mount, fs_ntfs_readlink, fs_ntfs_umount};
 use std::ffi::{CStr, CString};

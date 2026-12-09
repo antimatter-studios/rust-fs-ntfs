@@ -26,7 +26,7 @@
 //! the same thing to an LCN; this file is about the run's *length*, the
 //! operand that bounds the transfer rather than placing it. See #243.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::{self, attr_off, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};

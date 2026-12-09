@@ -17,13 +17,14 @@
 //! that the extents cover the `$EA` end to end, that the `ntfs` crate -- a
 //! parser that is not this one -- reads the EAs back, that the file's
 //! streams are untouched, and that `check_io` is clean.
-mod common;
+use crate::common;
+use crate::common::fragment_free_space;
 
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::ea_io::{self, Ea};
 use fs_ntfs::mkfs::format_filesystem;
-use fs_ntfs::{bitmap, data_runs, fsck, mft_io, read, write};
+use fs_ntfs::{data_runs, fsck, mft_io, read, write};
 use ntfs::{NtfsAttributeType, NtfsReadSeek};
 use std::fs::File;
 use std::path::Path;
@@ -45,7 +46,7 @@ fn volume_with_a_listed_file(tag: &str) -> (String, u64) {
     let f = File::create(&img).expect("create image");
     f.set_len(VOL_SIZE).expect("set_len");
     drop(f);
-    let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
+    let mut io = common::UnsyncedIo::open_rw(Path::new(&img)).expect("open_rw");
     format_filesystem(&mut io, VOL_SIZE, CLUSTER, RECORD_SIZE, None, Some(1))
         .expect("format_filesystem");
     let rec = write::create_file_io(&mut io, "/", "f").expect("create /f");
@@ -90,59 +91,12 @@ fn volume_with_a_listed_file(tag: &str) -> (String, u64) {
         write::delete_named_stream_io(&mut io, "/f", &name)
             .unwrap_or_else(|e| panic!("delete /f:{name}: {e}"));
     }
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    io.sync_now(93);
     (img, rec)
 }
 
-/// The longest run of free clusters on the volume.
-fn longest_free_run(io: &mut PathIo) -> u64 {
-    let bm = bitmap::locate_bitmap_io(io).expect("locate $Bitmap");
-    let (mut lo, mut hi) = (0u64, bm.total_bits);
-    while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        let found = bitmap::find_free_run_io(io, &bm, mid, 0).expect("scan $Bitmap");
-        if found.is_some() {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    lo
-}
-
-/// Cut the volume's free space into one-cluster holes: `2 * HOLES`
-/// one-cluster files, every free run longer than one cluster filled by a
-/// file of its own, then every other one-cluster file unlinked.
 fn fragment_free_space(img: &str) {
-    let mut io = PathIo::open_rw(Path::new(img)).expect("open_rw");
-    let one = vec![0xC5u8; CLUSTER as usize];
-    for i in 0..2 * HOLES {
-        let name = format!("c{i}");
-        write::create_file_io(&mut io, "/", &name).expect("create a one-cluster file");
-        write::write_file_contents_io(&mut io, &format!("/{name}"), &one)
-            .expect("write a one-cluster file");
-    }
-    let mut fill = 0;
-    loop {
-        let longest = longest_free_run(&mut io);
-        if longest < 2 {
-            break;
-        }
-        let name = format!("fill{fill}");
-        write::create_file_io(&mut io, "/", &name).expect("create a filler");
-        write::write_file_contents_io(
-            &mut io,
-            &format!("/{name}"),
-            &vec![0x3Cu8; (longest * CLUSTER as u64) as usize],
-        )
-        .unwrap_or_else(|e| panic!("fill a free run of {longest} clusters: {e}"));
-        fill += 1;
-    }
-    for i in (1..2 * HOLES).step_by(2) {
-        write::unlink_io(&mut io, &format!("/c{i}")).expect("unlink a one-cluster file");
-    }
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
-    let longest = longest_free_run(&mut io);
+    let longest = fragment_free_space::fragment_free_space(img, HOLES, CLUSTER);
     assert!(
         longest < 2,
         "the free space was not fragmented: a run of {longest} clusters is free"
@@ -562,8 +516,9 @@ fn eas_are_true(img: &str, rec: u64, expected: &[(&[u8], Vec<u8>)], what: &str) 
     extents
 }
 
-fn write_ea(img: &str, name: &[u8], value: &[u8], what: &str) {
-    let mut io = PathIo::open_rw(Path::new(img)).expect("open_rw");
+/// Writes the EA, which asks for at least `syncs` syncs.
+fn write_ea(img: &str, name: &[u8], value: &[u8], what: &str, syncs: u64) {
+    let mut io = common::UnsyncedIo::open_rw(Path::new(img)).expect("open_rw");
     write::write_ea_io(&mut io, "/f", name, value, 0).unwrap_or_else(|e| {
         panic!(
             "{what}: write EA {} of {} bytes on /f: {e}",
@@ -571,18 +526,19 @@ fn write_ea(img: &str, name: &[u8], value: &[u8], what: &str) {
             value.len()
         )
     });
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    io.sync_now(syncs);
 }
 
-fn remove_ea(img: &str, name: &[u8], what: &str) {
-    let mut io = PathIo::open_rw(Path::new(img)).expect("open_rw");
+/// Removes the EA, which asks for at least `syncs` syncs.
+fn remove_ea(img: &str, name: &[u8], what: &str, syncs: u64) {
+    let mut io = common::UnsyncedIo::open_rw(Path::new(img)).expect("open_rw");
     write::remove_ea_io(&mut io, "/f", name).unwrap_or_else(|e| {
         panic!(
             "{what}: remove EA {} from /f: {e}",
             String::from_utf8_lossy(name)
         )
     });
-    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    io.sync_now(syncs);
 }
 
 /// Split `/f`'s `$EA` by hand and check the split is true before the
@@ -609,47 +565,47 @@ fn a_split_ea_keeps_its_extents_true_through_rewrites() {
     let two: &[u8] = b"USER.TWO";
 
     let mut expected = vec![(tag, vec![b'e'; 64]), (big, pattern(40_000, 0))];
-    write_ea(&img, big, &expected[1].1, "the first write");
+    write_ea(&img, big, &expected[1].1, "the first write", 13);
     eas_are_true(&img, rec, &expected, "the first write");
 
     // Another EA grows it.
     split(&img, rec, &expected, "adding an EA");
     expected.push((two, pattern(3_000, 0x11)));
-    write_ea(&img, two, &expected[2].1, "adding an EA");
+    write_ea(&img, two, &expected[2].1, "adding an EA", 25);
     eas_are_true(&img, rec, &expected, "adding an EA");
 
     // A changed EA at the same length.
     split(&img, rec, &expected, "changing an EA");
     expected[1].1 = pattern(40_000, 0x5A);
-    write_ea(&img, big, &expected[1].1, "changing an EA");
+    write_ea(&img, big, &expected[1].1, "changing an EA", 26);
     eas_are_true(&img, rec, &expected, "changing an EA");
 
     // A changed EA shrinks it.
     split(&img, rec, &expected, "shrinking an EA");
     expected[1].1 = pattern(9_000, 0x33);
-    write_ea(&img, big, &expected[1].1, "shrinking an EA");
+    write_ea(&img, big, &expected[1].1, "shrinking an EA", 18);
     eas_are_true(&img, rec, &expected, "shrinking an EA");
 
     // A changed EA grows it near the 64 KiB cap.
     split(&img, rec, &expected, "growing an EA");
     expected[1].1 = pattern(60_000, 0x77);
-    write_ea(&img, big, &expected[1].1, "growing an EA");
+    write_ea(&img, big, &expected[1].1, "growing an EA", 23);
     eas_are_true(&img, rec, &expected, "growing an EA");
 
     // Removing the large EA shrinks it to one cluster.
     split(&img, rec, &expected, "removing an EA");
     expected.remove(1);
-    remove_ea(&img, big, "removing an EA");
+    remove_ea(&img, big, "removing an EA", 21);
     eas_are_true(&img, rec, &expected, "removing an EA");
 
     // Grown again, split, then every EA removed takes the $EA out.
     expected.push((big, pattern(50_000, 0x99)));
-    write_ea(&img, big, &expected[2].1, "growing it again");
+    write_ea(&img, big, &expected[2].1, "growing it again", 17);
     eas_are_true(&img, rec, &expected, "growing it again");
     split(&img, rec, &expected, "removing every EA");
-    for name in [tag, two, big] {
+    for (name, syncs) in [(tag, 30), (two, 29), (big, 15)] {
         expected.retain(|(n, _)| *n != name);
-        remove_ea(&img, name, "removing every EA");
+        remove_ea(&img, name, "removing every EA", syncs);
     }
     eas_are_true(&img, rec, &expected, "removing every EA");
 }

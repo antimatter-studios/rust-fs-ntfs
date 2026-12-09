@@ -2,9 +2,10 @@
 //! and a refused duplicate create. Every successful operation must execute;
 //! unsupported operations fail rather than disappearing from the workload.
 #[path = "op_sequence_model/runner.rs"]
-mod runner;
+pub(crate) mod runner;
 
-use runner::{common, generator, harness, model, reference_tools, shrink, CORPUS, SIZE};
+use crate::common;
+use runner::{generator, harness, model, reference_tools, shrink, CORPUS, SIZE};
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::{fsck, mkfs, read, write};

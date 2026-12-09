@@ -2,7 +2,7 @@
 
 #![allow(unused_unsafe)]
 
-mod common;
+use crate::common;
 
 use fs_ntfs::{fs_ntfs_last_error, fs_ntfs_write_file};
 use ntfs::{Ntfs, NtfsAttributeType, NtfsReadSeek};
@@ -13,7 +13,7 @@ const LARGE_IMG: &str = "test-disks/ntfs-large-file.img";
 
 fn working_copy(tag: &str) -> String {
     let dst = common::temp_image_path(format!("capi_write_content_{tag}"));
-    std::fs::copy(LARGE_IMG, &dst).expect("copy");
+    common::copy_sparse(LARGE_IMG, &dst).expect("copy");
     dst
 }
 

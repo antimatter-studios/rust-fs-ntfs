@@ -21,7 +21,7 @@
 //! allocated in `$MFT:$Bitmap` and pointing back at the base through its
 //! `base_file_record_reference`, holds VCN 1.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::attr_io::{self, attr_off, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};

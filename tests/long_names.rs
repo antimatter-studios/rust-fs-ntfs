@@ -11,7 +11,7 @@
 //!   * paths long enough to exceed Windows' classic 260-char MAX_PATH
 //!     even though NTFS itself has no path-length cap
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::facade::Filesystem;

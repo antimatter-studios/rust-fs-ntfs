@@ -3,7 +3,7 @@
 //! source that cannot be written. No fixture: the plans and sources are
 //! built here, so each failure lands on a chosen write or flush.
 
-mod common;
+use crate::common;
 
 use fs_ntfs::block_io::BlockIo;
 use fs_ntfs::repair_plan::{apply_plan_units, copy_repair, PlanUnit, PlannedWrite, SavedPlan};
@@ -412,4 +412,50 @@ fn set_read_only(path: &str, read_only: bool) {
     #[allow(clippy::permissions_set_readonly_false)]
     permissions.set_readonly(read_only);
     std::fs::set_permissions(path, permissions).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_copy_repair_leaves_the_source_s_empty_space_empty_in_the_target() {
+    // An image is mostly zeroes. They are left as a hole in the target, so
+    // the copy writes the data and the plan's own ranges and nothing else.
+    use std::os::unix::fs::MetadataExt;
+    const LENGTH: u64 = 32 << 20;
+    const CHUNK: u64 = 1 << 20;
+
+    let directory = new_directory("copy-repair-holes");
+    let (source, target) = (directory.join("source"), directory.join("target"));
+    std::fs::File::create(&source)
+        .unwrap()
+        .set_len(LENGTH)
+        .unwrap();
+    common::write_image_region(&source, SERIAL_OFFSET as u64, &SERIAL.to_le_bytes()).unwrap();
+    // Across a boundary between two reads, one byte alone, and the last byte.
+    common::write_image_region(&source, 3 * CHUNK - 5000, &[0xa5; 10_000]).unwrap();
+    common::write_image_region(&source, 9 * CHUNK + 4097, &[1]).unwrap();
+    common::write_image_region(&source, LENGTH - 1, &[2]).unwrap();
+    let pristine = common::snapshot_image(&source).unwrap();
+    let plan = SavedPlan {
+        clear_dirty_from: None,
+        source_size: LENGTH,
+        volume_serial: SERIAL,
+        units: vec![PlanUnit {
+            // In empty space, across two of its blocks.
+            writes: vec![write(20 * CHUNK + 4094, 3)],
+        }],
+    };
+
+    copy_repair(&plan, &source, &target).unwrap_or_else(|e| panic!("copy-repair: {e}"));
+
+    let mut expected = pristine.clone();
+    let planned = &plan.units[0].writes[0];
+    expected.write(planned.offset as usize, &planned.after);
+    common::assert_images_equal(&target, expected.path(), "image contents");
+    assert!(pristine.matches(&source), "copy-repair changed its source");
+    let held = std::fs::metadata(&target).unwrap().blocks() * 512;
+    assert!(
+        held <= CHUNK,
+        "the target of a source holding 10 kB takes {held} bytes of disk"
+    );
+    std::fs::remove_dir_all(&directory).unwrap();
 }

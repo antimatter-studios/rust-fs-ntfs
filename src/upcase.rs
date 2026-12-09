@@ -243,33 +243,11 @@ mod tests {
         assert_eq!(t.cmp_names(&utf16("a"), &[]), std::cmp::Ordering::Greater);
     }
 
-    // --- load_io (via in-memory formatted filesystem) ----------------------
+    // --- load_io (via a formatted filesystem on disk) ----------------------
 
-    struct MemDev {
-        buf: Vec<u8>,
-    }
-
-    impl crate::block_io::BlockIo for MemDev {
-        fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
-            let off = offset as usize;
-            buf.copy_from_slice(&self.buf[off..off + buf.len()]);
-            Ok(())
-        }
-        fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), String> {
-            let off = offset as usize;
-            self.buf[off..off + buf.len()].copy_from_slice(buf);
-            Ok(())
-        }
-        fn size(&self) -> u64 {
-            self.buf.len() as u64
-        }
-    }
-
-    fn formatted_dev() -> MemDev {
+    fn formatted_dev() -> crate::test_image::ScratchVolume {
         const SIZE: u64 = 64 * 1024 * 1024;
-        let mut dev = MemDev {
-            buf: vec![0u8; SIZE as usize],
-        };
+        let mut dev = crate::test_image::ScratchVolume::new("upcase", SIZE);
         crate::mkfs::format_filesystem(
             &mut dev as &mut dyn crate::block_io::BlockIo,
             SIZE,

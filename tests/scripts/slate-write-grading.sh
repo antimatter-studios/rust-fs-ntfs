@@ -16,9 +16,16 @@ import re, sys
 from pathlib import Path
 
 
+# The draft switch: GitHub's default three types plus ready_for_review, exactly.
+# A draft takes no runner and marking it ready runs everything, so this list
+# filters no ready pull request; any other key or list is still a filter.
+READY_TYPES = "    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]"
+
+
 def pr_trigger_unfiltered(text):
     # #1302: every pull request runs the whole workflow, so the guard is that
-    # the pull_request trigger carries no paths, branches or types filter.
+    # the pull_request trigger carries no paths, branches or types filter
+    # beyond READY_TYPES.
     lines = text.splitlines()
     try:
         start = lines.index("on:") + 1
@@ -31,6 +38,8 @@ def pr_trigger_unfiltered(text):
         if line.rstrip() == "  pull_request:":
             for rest in lines[i + 1:]:
                 if not rest.strip() or rest.lstrip().startswith("#"):
+                    continue
+                if rest.rstrip() == READY_TYPES:
                     continue
                 return not rest.startswith("   ")
             return True
@@ -48,15 +57,21 @@ if not job:
     problems.append("the workflow has no slate-writes-windows job")
 for want, why in [
     (r"\n    needs: \[slate-check, slate-writes-windows-gate\]\n", "does not run after slate-check, which writes the copies"),
-    (r"\n    if: \$\{\{ !cancelled\(\) \}\}\n", "is skipped when the comparison disagreed"),
+    # The writer's own output, not slate-check's result: a disagreement fails
+    # slate-check after the copies are written, and they are still graded.
+    # The draft guard may join the condition and change nothing for a ready PR.
+    (r"\n    if: (?:\$\{\{ !cancelled\(\) \}\}|"
+     r"(?:\(github\.event_name != 'pull_request' \|\| !github\.event\.pull_request\.draft\) && )?"
+     r"\(!cancelled\(\)\)(?: && needs\.slate-check\.outputs\.writes == 'true')?)\n",
+     "is skipped when the comparison disagreed, or runs when Slate wrote no copies"),
     (r"\n    runs-on: \$\{\{ needs\.slate-writes-windows-gate\.outputs\.runner \|\| 'windows-latest' \}\}\n", "does not run on Windows"),
     (r"\n    timeout-minutes: \d+\n", "has no timeout"),
-    (r"name: slate-oracle-writes-\$\{\{ github\.sha \}\}\n\s+path: tmp/slate-writes-input\n",
-     "does not download the slate-oracle-writes artifact"),
+    (r"name: slate-oracle-writes-\$\{\{ github\.sha \}\}\n\s+path: tmp/slate-writes-input/writes\n",
+     "does not download the slate-oracle-writes artifact into tmp/slate-writes-input/writes"),
     (r"build-slate-oracle-cases\.ps1\s+-OutDir tmp/slate-write-grades\s+"
      r"-SlateWrites tmp/slate-writes-input/writes/slate-writes\.tsv\s+"
-     r"-SlateWriteImages tmp/slate-writes-input/writes/images\n",
-     "does not grade the writer table's copies with build-slate-oracle-cases.ps1 -SlateWrites"),
+     r"-SlateWriteImages tmp/slate-writes-input/writes/images\s+-MoveWriterInputs\n",
+     "does not grade the writer table's copies with build-slate-oracle-cases.ps1 -SlateWrites, moving the downloaded copies"),
 ]:
     if not re.search(want, job):
         problems.append(f"the slate-writes-windows job {why}")

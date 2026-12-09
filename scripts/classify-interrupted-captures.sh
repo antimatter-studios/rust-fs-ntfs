@@ -28,6 +28,13 @@ command -v jq >/dev/null 2>&1 || {
     echo "classify: jq is required (apt-get install jq)" >&2
     exit 1
 }
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+scratch="$(mktemp -d)"
+trap 'rm -rf "$scratch"' EXIT
+report="$scratch/check-report"
+summarize() {
+    jq --stream -c . "${1:--}" | jq -nc -f "$here/classify-check-report.jq"
+}
 offset="$(jq -er .partition_offset "$dir/layout.json")"
 out="$dir/classification.tsv"
 printf 'snapshot\tlog\toutcome\treason\n' >"$out"
@@ -43,28 +50,33 @@ for pre in "${pres[@]}"; do
     k="$(basename "$pre" .vhd)"
     k="${k#pre-}"
     set +e
-    state="$("$fsck" --offset "$offset" "$pre" 2>/dev/null | jq -r '.logfile // "unreadable"')"
+    state="$("$fsck" --offset "$offset" "$pre" 2>/dev/null | summarize | jq -r .state)"
     work="$dir/.classify-$k.vhd"
     cp "$pre" "$work"
-    report="$("$fsck" -y --offset "$offset" "$work" 2>&1)"
+    "$fsck" -y --offset "$offset" "$work" >"$report" 2>&1
     status=$?
     set -e
     rm -f "$work"
-    replay_ran="$(jq -r '[.findings[] | select(.kind == "logfile") | .repaired] | first // false' <<<"$report" 2>/dev/null || echo false)"
-    remaining_findings="$(jq -r '[.findings[] | select(.kind != "logfile" and .kind != "dirty") | (if .record then "record \(.record): " else "" end) + (.why // .kind)] | .[:3] | join("; ")' <<<"$report" 2>/dev/null || echo "")"
+    summary="$(summarize "$report" 2>/dev/null)" || summary=''
+    replay_ran="$(jq -r '.log.repaired // false' <<<"$summary" 2>/dev/null || echo false)"
+    remaining_findings="$(jq -r '.remaining | join("; ")' <<<"$summary" 2>/dev/null || echo "")"
     if [ "$status" -eq 1 ] || { [ "$replay_ran" = true ] && [ -z "$remaining_findings" ]; }; then
         outcome="replayed"
-        reason="$(jq -r '[.findings[] | select(.kind == "logfile") | .replayed] | first // "" | "\(.) redo operations"' <<<"$report" 2>/dev/null || echo "")"
+        reason="$(jq -r '.log.replayed // "" | "\(.) redo operations"' <<<"$summary" 2>/dev/null || echo "")"
     elif [ "$status" -eq 0 ]; then
         outcome="nothing-to-replay"
         reason=""
     elif [ "$replay_ran" = true ]; then
         outcome="damaged"
         damaged=1
-        reason="$(jq -r '[.findings[] | select(.kind == "logfile") | .replayed] | first // ""' <<<"$report") redo operations, then $remaining_findings"
+        reason="$(jq -r '.log.replayed // ""' <<<"$summary") redo operations, then $remaining_findings"
     else
         outcome="refused"
-        reason="$(jq -r '[.findings[] | select(.kind == "logfile") | .why] | first // .error // ""' <<<"$report" 2>/dev/null || printf '%s' "$report" | head -c 300)"
+        reason="$(if [ -n "$summary" ]; then
+            jq -r '.log.why // .error // ""' <<<"$summary"
+        else
+            head -c 300 "$report"
+        fi)"
     fi
     printf '%s\t%s\t%s\t%s\n' "$k" "$state" "$outcome" "$reason" >>"$out"
 done

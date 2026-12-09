@@ -50,6 +50,15 @@ if got=$(python3 -I "$TOOL" list "$work/a.log") && [ "$got" = "$want" ]; then ok
 python3 -I "$TOOL" list "$work/a.log" "$work/a.tsv"
 if python3 -I "$TOOL" compare "$work/a.tsv" "$work/a.tsv" >/dev/null; then ok; else bad "a list matches itself"; fi
 
+sed -e '/Running.*tests\/ads.rs/,/test result: FAILED/ {
+    s@tests/ads.rs@tests/main.rs@
+    s/^test /test ads::/
+}' "$work/a.log" > "$work/combined.log"
+if python3 -I "$TOOL" list "$work/combined.log" "$work/combined.tsv" &&
+   python3 -I "$TOOL" compare "$work/a.tsv" "$work/combined.tsv" >/dev/null; then
+    ok
+else bad "combined test names match the original target names"; fi
+
 sed 's/^test slow_one .*/test slow_one ... ok/' "$work/a.log" > "$work/changed.log"
 python3 -I "$TOOL" list "$work/changed.log" "$work/changed.tsv"
 if out=$(python3 -I "$TOOL" compare "$work/a.tsv" "$work/changed.tsv"); then
@@ -72,6 +81,16 @@ else ok; fi
 
 : > "$work/empty.log"
 if python3 -I "$TOOL" list "$work/empty.log" >/dev/null 2>&1; then bad "a log with no tests is refused"; else ok; fi
+
+# Compare must refuse corrupt evidence even when both manifests are identical.
+printf 'tests/ads.rs::shared_name\tok\ntests/ads.rs::shared_name\tok\n' > "$work/duplicate.tsv"
+printf 'tests/ads.rs::shared_name\tskipped\n' > "$work/invalid.tsv"
+: > "$work/empty.tsv"
+for invalid in duplicate invalid empty; do
+    out=$(python3 -I "$TOOL" compare "$work/$invalid.tsv" "$work/$invalid.tsv" 2>&1)
+    if [ "$?" -ne 0 ] && [[ "$out" == *"$work/$invalid.tsv"* ]]; then ok
+    else bad "compare refuses $invalid evidence and names the file"; fi
+done
 
 printf 'test outcomes: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

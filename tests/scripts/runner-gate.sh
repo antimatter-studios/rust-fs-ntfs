@@ -24,6 +24,35 @@ GATE_LABEL = "antimatter-vps-gate"
 EXPR = re.compile(r"\$\{\{\s*needs\.([A-Za-z0-9_-]+)\.outputs(?:\.runner|\[matrix\.os\])(?:\s*\|\|\s*'([^']+)')?\s*\}\}$")
 
 
+# The draft switch: a draft pull request takes no runner. The guard may stand
+# alone, as (guard) && always(), or as (guard) && (<the original condition>),
+# on a job or only on its gate (a skipped gate skips the job). It is false only
+# on a draft, so stripping it leaves the condition a ready pull request sees.
+READY_PR = "github.event_name != 'pull_request' || !github.event.pull_request.draft"
+
+
+def balanced(text):
+    depth = 0
+    for char in text:
+        depth += {"(": 1, ")": -1}.get(char, 0)
+        if depth < 0:
+            return False
+    return depth == 0
+
+
+def without_draft_guard(condition):
+    if condition == READY_PR:
+        return None
+    prefix = f"({READY_PR}) && "
+    if condition and condition.startswith(prefix):
+        rest = condition[len(prefix):]
+        if rest == "always()":
+            return rest
+        if rest.startswith("(") and rest.endswith(")") and balanced(rest[1:-1]):
+            return rest[1:-1]
+    return condition
+
+
 def listed(value):
     return [] if value is None else [value] if isinstance(value, str) else list(value)
 
@@ -46,7 +75,8 @@ for path in sorted((root / ".github/workflows").glob("*.yml")):
         runs_on = job.get("runs-on", "")
         if runs_on == GATE_LABEL:
             assert name.endswith("-gate") or name == "gate", f"{where}: a gate job must be named gate or <job>-gate"
-            assert job.get("timeout-minutes") == "1", f"{where}: a gate job takes 1 minute"
+            timeout = "5" if path.name == "slate-oracle.yml" and name == "windows-cases-gate" else "1"
+            assert job.get("timeout-minutes") == timeout, f"{where}: gate timeout must be {timeout} minute(s)"
             steps = job["steps"]
             assert steps, where
             for step in steps:
@@ -72,7 +102,8 @@ for path in sorted((root / ".github/workflows").glob("*.yml")):
         assert gate_name in listed(job.get("needs")), f"{where}: does not need its gate"
         assert [n for n in listed(job.get("needs")) if n != gate_name] == listed(gate.get("needs")), \
             f"{where}: its gate needs something else"
-        assert job.get("if") == gate.get("if"), f"{where}: its gate has another condition"
+        assert without_draft_guard(job.get("if")) == without_draft_guard(gate.get("if")), \
+            f"{where}: its gate has another condition"
         condition = job.get("if", "")
         if re.search(r"always\(\)|!cancelled\(\)", condition):
             assert fallback, f"{where}: a job that runs after a failure needs a fallback runner"
@@ -106,7 +137,8 @@ for job in ("changes", "interrupted-bootstrap", "python-abi", "readonly-file-nam
     assert picked(ci, f"{job}-gate") == ["linux-x64"], job
 # ci-ok and the Windows verdict run after everything, whatever happened to it.
 for job in ("ci-ok", "validate-mkfs-windows"):
-    assert ci[f"{job}-gate"]["if"] == "always()" and ci[job]["if"] == "always()", job
+    always = "(github.event_name != 'pull_request' || !github.event.pull_request.draft) && always()"
+    assert ci[f"{job}-gate"]["if"] == always and ci[job]["if"] == always, job
 assert "ci-ok-gate" in listed(ci["ci-ok"]["needs"]), "ci-ok takes its runner from ci-ok-gate"
 print(f"runner gate: {checked} of {jobs_total} jobs take their runner from a gate job, all built to one shape")
 PY
