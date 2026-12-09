@@ -1,8 +1,6 @@
 //! Compare both sides of directory linkage, including hard links with the
 //! same basename in different directories (#1506).
 
-mod common;
-
 use fs_ntfs::attr_io::AttrType;
 use fs_ntfs::attr_io::{iter_attributes, resident_value_start};
 use fs_ntfs::block_io::PathIo;
@@ -16,7 +14,7 @@ const VOL_SIZE: u64 = 16 * 1024 * 1024;
 
 #[test]
 fn a_rewritten_file_name_disagrees_with_its_directory_in_both_directions() {
-    let path = common::temp_image_path("name_index_drift");
+    let path = crate::common::temp_image_path("name_index_drift");
     let file = File::create(&path).unwrap();
     file.set_len(VOL_SIZE).unwrap();
     drop(file);
@@ -57,7 +55,7 @@ fn a_rewritten_file_name_disagrees_with_its_directory_in_both_directions() {
 fn check_repointed_index_entry(stale_sequence: bool) {
     use fs_ntfs::fsck::CheckFinding;
 
-    let path = common::temp_image_path(format!("name_index_repointed_{stale_sequence}"));
+    let path = crate::common::temp_image_path(format!("name_index_repointed_{stale_sequence}"));
     let file = File::create(&path).unwrap();
     file.set_len(VOL_SIZE).unwrap();
     drop(file);

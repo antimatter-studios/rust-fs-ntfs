@@ -1,5 +1,4 @@
 #![cfg(feature = "cli")]
-mod common;
 
 use std::process::{Command, Stdio};
 use std::thread;
@@ -11,7 +10,7 @@ const REFUSAL: &str = "--atomic: NTFS cannot replace a file in one step with thi
 
 #[test]
 fn write_atomic_refuses_without_reading_stdin_or_changing_the_image() {
-    let img = common::temp_image_path("cli_write_atomic");
+    let img = crate::common::temp_image_path("cli_write_atomic");
     let format = Command::new(EXE)
         .args(["mkfs", "--size", "16M", &img])
         .output()
@@ -23,8 +22,8 @@ fn write_atomic_refuses_without_reading_stdin_or_changing_the_image() {
         .output()
         .expect("create /existing");
     assert!(create.status.success(), "{create:?}");
-    let before = common::snapshot_image(&img).expect("snapshot image");
-    let digest = common::image_digest(&img).expect("hash image");
+    let before = crate::common::snapshot_image(&img).expect("snapshot image");
+    let digest = crate::common::image_digest(&img).expect("hash image");
 
     for args in [
         &["/existing"][..],
@@ -57,8 +56,11 @@ fn write_atomic_refuses_without_reading_stdin_or_changing_the_image() {
         assert!(out.stdout.is_empty(), "{args:?}: {out:?}");
         let error: serde_json::Value = serde_json::from_slice(&out.stderr).expect("parse refusal");
         assert_eq!(error["error"], REFUSAL, "{args:?}");
-        assert_eq!(common::image_digest(&img).expect("hash image"), digest);
-        common::assert_image_unchanged(&img, &before, "write --atomic");
+        assert_eq!(
+            crate::common::image_digest(&img).expect("hash image"),
+            digest
+        );
+        crate::common::assert_image_unchanged(&img, &before, "write --atomic");
     }
 }
 

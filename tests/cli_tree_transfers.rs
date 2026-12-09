@@ -11,8 +11,6 @@
 //! - A 64 MiB file goes each way with `--verify`, and the process's peak
 //!   resident memory stays far under the file's size (Linux, by `wait4`).
 
-mod common;
-
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::Read;
@@ -61,7 +59,7 @@ fn pattern(len: usize, seed: u32) -> Vec<u8> {
 
 /// A fresh sparse volume of `mib` MiB.
 fn volume(name: &str, mib: u64) -> String {
-    let img = common::temp_image_path(name);
+    let img = crate::common::temp_image_path(name);
     File::create(&img).unwrap().set_len(mib << 20).unwrap();
     let mut dev = fs_ntfs::block_io::PathIo::open_rw(Path::new(&img)).unwrap();
     fs_ntfs::mkfs::format_filesystem(&mut dev, mib << 20, 4096, 4096, None, Some(1)).unwrap();
@@ -122,7 +120,7 @@ fn ntfscat_sha(img: &str, path: &str) -> String {
 }
 
 fn file_sha(path: impl AsRef<Path>) -> String {
-    common::sha256_file(path).unwrap()
+    crate::common::sha256_file(path).unwrap()
 }
 
 /// Run fs.ntfs and return its exit status and its own peak resident set in
@@ -150,7 +148,7 @@ fn measured(img: &str, args: &[&str]) -> (i32, i64) {
 }
 
 fn local_dir(name: &str) -> String {
-    let dir = format!("{}.d", common::temp_image_path(name));
+    let dir = format!("{}.d", crate::common::temp_image_path(name));
     let _ = fs::remove_dir_all(&dir);
     dir
 }
@@ -206,7 +204,7 @@ fn export_recursive_stops_at_max_depth_and_keeps_what_came_before() {
     );
     assert!(!out.status.success(), "{}", said(&out));
     assert_eq!(
-        common::read_small_file(format!("{dest}/top.txt")).unwrap(),
+        crate::common::read_small_file(format!("{dest}/top.txt")).unwrap(),
         b"top"
     );
     assert!(!Path::new(&format!("{dest}/sub/deep.txt")).exists());
@@ -327,7 +325,7 @@ fn import_recursive_refuses_verify_and_stdin_by_name() {
     let src = local_dir("tree_import_refusals_src");
     fs::create_dir_all(&src).unwrap();
     fs::write(format!("{src}/f"), b"f").unwrap();
-    let before = common::image_digest(&img).unwrap();
+    let before = crate::common::image_digest(&img).unwrap();
     let out = fs_ntfs(&img, &["import", "--recursive", "--verify", &src, "/t"]);
     assert_eq!(out.status.code(), Some(3), "{}", said(&out));
     assert!(
@@ -338,7 +336,7 @@ fn import_recursive_refuses_verify_and_stdin_by_name() {
     let out = fs_ntfs(&img, &["import", "--recursive", "-", "/t"]);
     assert_eq!(out.status.code(), Some(2), "{}", said(&out));
     assert!(
-        common::image_digest(&img).unwrap() == before,
+        crate::common::image_digest(&img).unwrap() == before,
         "the image changed"
     );
     fs::remove_dir_all(&src).unwrap();

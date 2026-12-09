@@ -1,7 +1,5 @@
 //! Directory linkage across base and extension records and independently written volumes.
 
-mod common;
-
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::fsck::{self, CheckFinding};
@@ -28,7 +26,7 @@ fn findings(img: &str) -> Vec<CheckFinding> {
 /// `/same`, also `/d/same`; `/d` holds [`FILES`] more files when `indexed`,
 /// and the file [`LINKS`] more names when `listed`.
 fn volume(tag: &str, indexed: bool, listed: bool) -> (String, u64, u64) {
-    let img = common::temp_image_path(format!("checknames_{tag}_{indexed}_{listed}"));
+    let img = crate::common::temp_image_path(format!("checknames_{tag}_{indexed}_{listed}"));
     let f = File::create(&img).expect("create image");
     f.set_len(VOL_SIZE).expect("set_len");
     drop(f);
@@ -165,7 +163,7 @@ fn volumes_others_wrote_hold_every_name_in_its_folder() {
         "no test-disks/*.recovered.img.gz; they are committed with the repository"
     );
     for name in &recovered {
-        let img = common::temp_image_path(format!("checknames_{}", name.replace('.', "_")));
+        let img = crate::common::temp_image_path(format!("checknames_{}", name.replace('.', "_")));
         let out = File::create(&img).expect("create image copy");
         let status = Command::new("gzip")
             .args(["-dc", &format!("test-disks/{name}")])

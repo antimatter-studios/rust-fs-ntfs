@@ -6,8 +6,6 @@
 //! Each refusal is checked to leave the image byte for byte as it was, and
 //! the local file too where there is one.
 
-mod common;
-
 use std::fs::{self, File, FileTimes};
 use std::path::Path;
 use std::process::{Command, Output};
@@ -41,7 +39,7 @@ fn said(out: &Output) -> String {
 
 /// A fresh 64 MiB volume holding `/d/` and `/d/old.bin`.
 fn volume(name: &str) -> String {
-    let img = common::temp_image_path(name);
+    let img = crate::common::temp_image_path(name);
     File::create(&img).unwrap().set_len(64 << 20).unwrap();
     let mut dev = fs_ntfs::block_io::PathIo::open_rw(Path::new(&img)).unwrap();
     fs_ntfs::mkfs::format_filesystem(&mut dev, 64 << 20, 4096, 4096, None, Some(1)).unwrap();
@@ -145,7 +143,7 @@ fn import_without_preserve_does_not_copy_times() {
 fn import_refuses_each_preservation_it_cannot_keep() {
     let img = volume("xfer_meta_refuse");
     let (src, _, _) = source(&img, b"never written");
-    let before = common::image_digest(&img).unwrap();
+    let before = crate::common::image_digest(&img).unwrap();
     for what in ["links", "sparse", "xattrs", "times,xattrs"] {
         let out = fs_ntfs(
             &img,
@@ -165,7 +163,7 @@ fn import_refuses_each_preservation_it_cannot_keep() {
         );
         assert!(!exists(&img, "/d/new.bin"), "--preserve={what} wrote PATH");
         assert!(
-            common::image_digest(&img).unwrap() == before,
+            crate::common::image_digest(&img).unwrap() == before,
             "--preserve={what} changed the image"
         );
     }
@@ -175,11 +173,11 @@ fn import_refuses_each_preservation_it_cannot_keep() {
 #[test]
 fn import_from_stdin_cannot_preserve_times() {
     let img = volume("xfer_meta_stdin");
-    let before = common::image_digest(&img).unwrap();
+    let before = crate::common::image_digest(&img).unwrap();
     let out = fs_ntfs(&img, &["import", "--preserve=times", "-", "/d/new.bin"]);
     assert_eq!(out.status.code(), Some(2), "{}", said(&out));
     assert!(
-        common::image_digest(&img).unwrap() == before,
+        crate::common::image_digest(&img).unwrap() == before,
         "the image changed"
     );
     cleanup(&[&img]);
@@ -189,13 +187,13 @@ fn import_from_stdin_cannot_preserve_times() {
 fn import_never_overwrites_an_existing_name() {
     let img = volume("xfer_meta_no_overwrite");
     let (src, _, _) = source(&img, b"would overwrite");
-    let before = common::image_digest(&img).unwrap();
+    let before = crate::common::image_digest(&img).unwrap();
     let out = fs_ntfs(&img, &["import", &src, "/d/old.bin"]);
     assert_eq!(out.status.code(), Some(1), "{}", said(&out));
     let out = fs_ntfs(&img, &["import", "--replace", &src, "/d/old.bin"]);
     assert_eq!(out.status.code(), Some(3), "--replace: {}", said(&out));
     assert!(
-        common::image_digest(&img).unwrap() == before,
+        crate::common::image_digest(&img).unwrap() == before,
         "the image changed"
     );
     cleanup(&[&img, &src]);
@@ -206,12 +204,12 @@ fn import_refuses_the_image_as_its_source() {
     let img = volume("xfer_meta_import_alias");
     let link = format!("{img}.hardlink");
     fs::hard_link(&img, &link).unwrap();
-    let before = common::image_digest(&img).unwrap();
+    let before = crate::common::image_digest(&img).unwrap();
     for src in [&img, &link] {
         let out = fs_ntfs(&img, &["import", src, "/d/new.bin"]);
         assert_eq!(out.status.code(), Some(1), "{src}: {}", said(&out));
         assert!(
-            common::image_digest(&img).unwrap() == before,
+            crate::common::image_digest(&img).unwrap() == before,
             "{src}: the image changed"
         );
     }
@@ -226,7 +224,7 @@ fn export_refuses_the_image_as_its_destination() {
     let img = volume("xfer_meta_export_alias");
     let link = format!("{img}.hardlink");
     fs::hard_link(&img, &link).unwrap();
-    let before = common::image_digest(&img).unwrap();
+    let before = crate::common::image_digest(&img).unwrap();
     for dest in [&img, &link] {
         for replace in [false, true] {
             let mut args = vec!["export", "/d/old.bin", dest.as_str()];
@@ -246,7 +244,7 @@ fn export_refuses_the_image_as_its_destination() {
                 said(&out)
             );
             assert!(
-                common::image_digest(&img).unwrap() == before,
+                crate::common::image_digest(&img).unwrap() == before,
                 "{dest} {replace}: the image changed"
             );
         }
@@ -261,10 +259,13 @@ fn export_never_overwrites_an_existing_file_without_replace() {
     fs::write(&dest, b"keep me").unwrap();
     let out = fs_ntfs(&img, &["export", "/d/old.bin", &dest]);
     assert_eq!(out.status.code(), Some(1), "{}", said(&out));
-    assert_eq!(common::read_small_file(&dest).unwrap(), b"keep me");
+    assert_eq!(crate::common::read_small_file(&dest).unwrap(), b"keep me");
     let out = fs_ntfs(&img, &["export", "/d/old.bin", &dest, "--replace"]);
     assert!(out.status.success(), "{}", said(&out));
-    assert_eq!(common::read_small_file(&dest).unwrap(), b"the old contents");
+    assert_eq!(
+        crate::common::read_small_file(&dest).unwrap(),
+        b"the old contents"
+    );
     cleanup(&[&img, &dest]);
 }
 
