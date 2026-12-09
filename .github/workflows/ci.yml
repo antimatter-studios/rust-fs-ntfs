@@ -624,6 +624,13 @@ jobs:
       # `cmd | tee` reports a red suite as green -- so GitHub's `bash -e`
       # stops the step on a failure before the floor is read. Every log is
       # uploaded as the `test-logs-*` artifact at the end of the job.
+      # THE LOCKFILE IS THE ONLY PLACE A VERSION IS WRITTEN: rust-fs-core
+      # is required as \`0\`, so the manifest never says which release the
+      # tests ran against, and Cargo.lock can sit behind one for weeks with
+      # every test green against it. This fails, naming the crate and both
+      # versions, when it is behind.
+      - name: Dependencies are the newest published release
+        run: bash scripts/check-dependencies.sh
       - name: unit tests (test-opt) with an executed-test floor
         run: |
           bash ../rust-fs-core/scripts/tier.sh --refuse-skips unit -- cargo test --profile test-opt --locked --lib
