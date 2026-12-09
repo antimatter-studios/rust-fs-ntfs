@@ -42,11 +42,11 @@ jobs:
     runs-on: ${{ needs.capture-gate.outputs.runner }}
     timeout-minutes: 30
     steps:
+      - uses: actions/checkout@v4
       # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
       # step, and the report at the end stops it.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@v4
       - name: Capture three mounted Windows checkpoint candidates and a flushed probe
         timeout-minutes: 10
         shell: pwsh
@@ -85,11 +85,11 @@ jobs:
     env:
       LOGFILE_CHECKPOINTS: live
     steps:
+      - uses: actions/checkout@v4
       # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
       # step, and the report at the end stops it.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@v4
       - name: C toolchain for the gated runner
         # Only a self-hosted Linux runner lacks it; the hosted image has it.
         run: |

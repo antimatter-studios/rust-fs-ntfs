@@ -47,11 +47,11 @@ jobs:
     runs-on: ${{ needs.writer-cases-gate.outputs.runner }}
     timeout-minutes: 30
     steps:
+      - uses: actions/checkout@v4
       # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
       # step, and the report at the end stops it.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@v4
       - name: C toolchain for the gated runner
         if: runner.environment == 'self-hosted'
         run: bash scripts/apt-ubuntu.sh build-essential
@@ -137,11 +137,11 @@ jobs:
         shard: [0, 1, 2]
     timeout-minutes: 30
     steps:
+      - uses: actions/checkout@v4
       # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
       # step, and the report at the end stops it.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@v4
       - name: Sample initial guest disk write counters
         shell: pwsh
         run: ./test-disks/slate-guest-writes.ps1 -Start -Phase checkout
@@ -322,11 +322,11 @@ jobs:
     env:
       CARGO_BUILD_JOBS: 2
     steps:
+      - uses: actions/checkout@v4
       # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
       # step, and the report at the end stops it.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@v4
       - name: Install Linux build tools
         run: bash scripts/apt-ubuntu.sh build-essential
       - uses: dtolnay/rust-toolchain@master
@@ -451,11 +451,11 @@ jobs:
     # downloaded copies are moved into the evidence directory, not copied.
     timeout-minutes: 30
     steps:
+      - uses: actions/checkout@v4
       # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
       # step, and the report at the end stops it.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@v4
       # The artifact holds only writes/'s contents: slate-writes.tsv and images/.
       # The action can exit zero before it has written every file
       # (actions/download-artifact#454, run 47374281974), so the download is

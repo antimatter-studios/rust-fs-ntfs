@@ -34,11 +34,11 @@ jobs:
     runs-on: ${{ needs.descriptor-oracle-gate.outputs.runner }}
     timeout-minutes: 10
     steps:
+      - uses: actions/checkout@v4
       # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
       # step, and the report at the end stops it.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@v4
       - name: Check out rust-fs-core at the sibling pin
         shell: bash
         run: |
@@ -86,11 +86,11 @@ jobs:
     runs-on: ${{ needs.acl-show-oracle-gate.outputs.runner }}
     timeout-minutes: 30
     steps:
+      - uses: actions/checkout@v4
       # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
       # step, and the report at the end stops it.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.95.0
@@ -159,11 +159,11 @@ jobs:
     runs-on: ${{ needs.filename-fields-capture-gate.outputs.runner }}
     timeout-minutes: 20
     steps:
+      - uses: actions/checkout@v4
       # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
       # step, and the report at the end stops it.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.95.0

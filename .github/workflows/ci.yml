@@ -157,10 +157,10 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      # Every job has 4 GiB, guest included (#855): sampled from here on.
-      - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
@@ -225,10 +225,10 @@ jobs:
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
-      # Every job has 4 GiB, guest included (#855): sampled from here on.
-      - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
       # The antimatter-vps runner image has python3 and no PyYAML, which the
       # 4Kn lifecycle test imports (tests/scripts/workflow-python-modules.sh).
       - name: Install PowerShell and PyYAML
@@ -287,10 +287,10 @@ jobs:
       CARGO_BUILD_JOBS: 2
     steps:
       - uses: actions/checkout@v4
-      # Every job has 4 GiB, guest included (#855): sampled from here on.
-      - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
       - name: Install Linux build tools
         run: bash scripts/apt-ubuntu.sh build-essential
       - name: The aggregate gate requires every Python oracle job
@@ -367,11 +367,11 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_BUILD_JOBS: 2
     steps:
+      - uses: actions/checkout@v4
       # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
       # step, and the report at the end stops it.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@v4
       - name: Install Linux build tools
         run: bash scripts/apt-ubuntu.sh build-essential
       - uses: dtolnay/rust-toolchain@master
@@ -434,10 +434,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      # Every job has 4 GiB, guest included (#855): sampled from here on.
-      - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
       - name: Install Linux build tools
         run: bash scripts/apt-ubuntu.sh build-essential
       - name: Record and verify the exact source head
@@ -530,10 +530,10 @@ jobs:
     needs: [changes, test-linux-x64-gate]
     steps:
       - uses: actions/checkout@v4
-      # Every job has 4 GiB, guest included (#855): sampled from here on.
-      - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
       - name: Install Linux build tools
         run: bash scripts/apt-ubuntu.sh build-essential gh shellcheck python3-yaml
       # Tools come from scripts/install-user-tools.sh, the script developers
@@ -958,10 +958,10 @@ jobs:
     if: needs.changes.outputs.code == 'true'
     steps:
       - uses: actions/checkout@v4
-      # Every job has 4 GiB, guest included (#855): sampled from here on.
-      - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
       - name: Install Linux build tools
         run: bash scripts/apt-ubuntu.sh build-essential gh shellcheck python3-yaml
       # Tools come from scripts/install-user-tools.sh, the script developers
@@ -1172,11 +1172,11 @@ jobs:
     env:
       CARGO_BUILD_JOBS: 2
     steps:
+      - uses: actions/checkout@v4
       # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
       # step, and the report at the end stops it.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@v4
       - name: Install Linux build tools
         run: bash scripts/apt-ubuntu.sh build-essential
       - uses: dtolnay/rust-toolchain@master
@@ -1213,10 +1213,10 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      # Every job has 4 GiB, guest included (#855): sampled from here on.
-      - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
       - name: Download the retained operation samples
         uses: actions/download-artifact@v4
         with:
@@ -1323,11 +1323,11 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_BUILD_JOBS: '2'
     steps:
+      - uses: actions/checkout@v4
       # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
       # step, and the report at the end stops it.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@v4
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
         with:
@@ -1886,11 +1886,11 @@ jobs:
     # minutes.
     timeout-minutes: 20
     steps:
+      - uses: actions/checkout@v4
       # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
       # step, and the report at the end stops it.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@v4
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
         with:
@@ -2263,10 +2263,10 @@ jobs:
       CARGO_BUILD_JOBS: 2
     steps:
       - uses: actions/checkout@v4
-      # Every job has 4 GiB, guest included (#855): sampled from here on.
-      - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
       - name: Install Linux build tools
         run: bash scripts/apt-ubuntu.sh build-essential
       - name: Install chore
@@ -2561,10 +2561,10 @@ jobs:
       ASAN_TOOLCHAIN: nightly-2026-09-01
     steps:
       - uses: actions/checkout@v4
-      # Every job has 4 GiB, guest included (#855): sampled from here on.
-      - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
       - name: Install Linux build tools
         run: bash scripts/apt-ubuntu.sh build-essential
       - name: Install chore
@@ -2736,10 +2736,10 @@ jobs:
       code: ${{ steps.code.outputs.code }}
     steps:
       - uses: actions/checkout@v4
-      # Every job has 4 GiB, guest included (#855): sampled from here on.
-      - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
       - id: code
         env:
           EVENT: ${{ github.event_name }}
@@ -2795,11 +2795,11 @@ jobs:
     env:
       MATRIX_KEEP_DIAG: test-diagnostics/matrix-groups
     steps:
+      - uses: actions/checkout@v4
       # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
       # step, and the report at the end stops it.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@v4
       - name: Install chore
         uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
         if: runner.os != 'Windows'
@@ -3503,10 +3503,10 @@ jobs:
       CARGO_BUILD_JOBS: 2
     steps:
       - uses: actions/checkout@v4
-      # Every job has 4 GiB, guest included (#855): sampled from here on.
-      - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
       - name: Install Linux build tools
         run: bash scripts/apt-ubuntu.sh build-essential
       - name: Install chore
@@ -3626,10 +3626,10 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      # Every job has 4 GiB, guest included (#855): sampled from here on.
-      - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
       - name: C toolchain for the gated runner
         # Only a self-hosted Linux runner lacks it; the hosted image has it.
         run: |
@@ -3728,10 +3728,10 @@ jobs:
       CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v4
-      # Every job has 4 GiB, guest included (#855): sampled from here on.
-      - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
       - name: C toolchain for the gated runner
         if: runner.environment == 'self-hosted'
         run: bash scripts/apt-ubuntu.sh build-essential
@@ -3831,10 +3831,10 @@ jobs:
       OUTPUT_BUDGET_FAIL_TAIL: "200"
     steps:
       - uses: actions/checkout@v4
-      # Every job has 4 GiB, guest included (#855): sampled from here on.
-      - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
+      # Every job has 4 GiB, guest included (#855): sampled from here on.
+      - name: Sample the memory the job holds
       - name: Install Linux build tools
         run: bash scripts/apt-ubuntu.sh build-essential
       - name: Install chore
@@ -3900,11 +3900,11 @@ jobs:
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && always()
     needs: [changes, validate-mkfs-windows-run, validate-mkfs-windows-gate]
     steps:
+      - uses: actions/checkout@v4
       # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
       # step, and the report at the end stops it.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@v4
       - name: Check the Windows verdict
         env:
           EVENT: ${{ github.event_name }}
@@ -3939,11 +3939,11 @@ jobs:
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && always()
     needs: [readonly-file-name, test-linux-x64, test-linux-arm64, darwin-cross, windows-native-read-fixtures, windows-4kn-fixture, integration, changes, validate-mkfs-windows, cli, kernel, semver, interrupted-bootstrap, python-abi, python-volume-info-windows, op-sequence-chkdsk, interrupted-bootstrap-gate, python-abi-gate, python-volume-info-windows-gate, readonly-file-name-gate, test-linux-x64-gate, test-linux-arm64-gate, darwin-cross-gate, op-sequence-chkdsk-gate, windows-native-read-fixtures-gate, windows-4kn-fixture-gate, integration-gate, changes-gate, cli-gate, kernel-gate, semver-gate, validate-mkfs-windows-gate, ci-ok-gate, are-dependency-updated, are-dependency-updated-gate]
     steps:
+      - uses: actions/checkout@v4
       # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
       # step, and the report at the end stops it.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - uses: actions/checkout@v4
       - name: Check every gating job
         env:
           GATE_NEEDS_JSON: ${{ toJSON(needs) }}
