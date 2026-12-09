@@ -85,6 +85,25 @@ fn compare(capture: &str, restarted: &str) -> Result<usize, String> {
         }
         differ += 1;
         println!("index block at {at:#x} ({len} bytes) differs");
+        // WHAT DIFFERS, not just that something does: the entries print the
+        // same for a block whose bytes are not, and the fields print_entries
+        // does not show -- the parent reference, the entry flags, the slack
+        // past the entries -- are then the only candidates. On 2026-12-09 the
+        // two interrupted-replay tests failed on 11 and 26 identical entries
+        // with no way to say which of those it was.
+        let mut shown = 0;
+        for (i, (a, b)) in ours.iter().zip(&restart).enumerate() {
+            if a != b && shown < 16 {
+                println!("    byte {i:#x}: replay {a:#04x}, restart {b:#04x}");
+                shown += 1;
+            }
+        }
+        if shown == 0 {
+            println!(
+                "    the bytes are equal where this block was read: {}",
+                ours.len()
+            );
+        }
         print_entries("  uninterrupted replay", &ours);
         print_entries("  Windows' restart", &restart);
     }
