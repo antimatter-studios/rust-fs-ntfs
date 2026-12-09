@@ -35,13 +35,13 @@ Every crate linked into the `rust-fs-ntfs` command-line tools (`--features cli`)
 | proc-macro2 | 1.0.107 | MIT OR Apache-2.0 |
 | quote | 1.0.47 | MIT OR Apache-2.0 |
 | roff | 1.1.1 | MIT OR Apache-2.0 |
-| rust-fs-core | 0.5.0 | MIT |
+| rust-fs-core | 0.5.2 | MIT |
 | rustix | 1.1.5 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | same-file | 1.0.6 | Unlicense/MIT |
 | serde | 1.0.229 | MIT OR Apache-2.0 |
 | serde_core | 1.0.229 | MIT OR Apache-2.0 |
 | serde_derive | 1.0.229 | MIT OR Apache-2.0 |
-| serde_json | 1.0.151 | MIT OR Apache-2.0 |
+| serde_json | 1.0.157 | MIT OR Apache-2.0 |
 | sha2 | 0.10.9 | MIT OR Apache-2.0 |
 | signal-hook | 0.3.18 | Apache-2.0/MIT |
 | signal-hook-registry | 1.4.8 | MIT OR Apache-2.0 |
@@ -2053,7 +2053,7 @@ The same text, word for word, as anstream 1.0.0's LICENSE-APACHE.
 
 The same text, word for word, as anstream 1.0.0's LICENSE-MIT.
 
-## rust-fs-core 0.5.0
+## rust-fs-core 0.5.2
 
 Licence: MIT
 Repository: https://github.com/antimatter-studios/rust-fs-core
@@ -2213,7 +2213,7 @@ The same text, word for word, as itoa 1.0.18's LICENSE-APACHE.
 
 The same text, word for word, as itoa 1.0.18's LICENSE-MIT.
 
-## serde_json 1.0.151
+## serde_json 1.0.157
 
 Licence: MIT OR Apache-2.0
 Repository: https://github.com/serde-rs/json
