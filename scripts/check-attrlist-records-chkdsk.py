@@ -1,17 +1,29 @@
 #!/usr/bin/env python3
-"""Require all four #826 read-only Windows grades, retaining disagreements."""
+"""Require read-only Windows grades for attribute-list records or entries."""
 
+import argparse
 import json
 import re
 import sys
 from pathlib import Path
 
 CASES = ("clean", "base-reference", "sequence", "in-use")
+ENTRY_CASES = (
+    "clean",
+    "type",
+    "name",
+    "vcn",
+    "instance",
+    "unlisted-attribute",
+    "unlisted-record",
+    "self-entry",
+    "order-type",
+)
 
 
-def grade(root: Path) -> bool:
+def grade(root: Path, cases: tuple[str, ...] = CASES) -> bool:
     comparisons = []
-    for case in CASES:
+    for case in cases:
         expected = "clean" if case == "clean" else "damaged"
         result = {"case": case, "expected": expected, "actual": "ungraded"}
         try:
@@ -73,14 +85,16 @@ def grade(root: Path) -> bool:
     (root / "comparisons.json").write_text(json.dumps(comparisons, indent=2) + "\n")
     passed = all(item["agrees"] for item in comparisons)
     print(
-        f"attribute-list records: {sum(item['agrees'] for item in comparisons)} of 4 Windows grades agree"
+        f"attribute-list: {sum(item['agrees'] for item in comparisons)} of {len(cases)} Windows grades agree"
     )
     return passed
 
 
 if __name__ == "__main__":
-    sys.exit(
-        0
-        if grade(Path(sys.argv[1] if len(sys.argv) > 1 else "tmp/list-record-check"))
-        else 1
-    )
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", nargs="?", type=Path)
+    parser.add_argument("--entries", action="store_true", help="grade entry cases")
+    args = parser.parse_args()
+    cases = ENTRY_CASES if args.entries else CASES
+    root = args.root or Path("tmp/list-check" if args.entries else "tmp/list-record-check")
+    sys.exit(0 if grade(root, cases) else 1)

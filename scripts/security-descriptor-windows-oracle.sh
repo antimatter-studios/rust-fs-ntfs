@@ -34,12 +34,14 @@ case "$(field descriptor_hex)" in *"$(field stored_ace_hex)"*) ;; *) echo "store
 [ "$(field access_0x100)" = "granted=0x100 status=true" ] || { echo "allow verdict: $(field access_0x100)"; exit 1; }
 [ "$(field access_0x1)" = "granted=0x0 status=false" ] || { echo "deny verdict: $(field access_0x1)"; exit 1; }
 [ "$(field access_0x101)" = "granted=0x0 status=false" ] || { echo "deny verdict: $(field access_0x101)"; exit 1; }
-# Negative controls use the same hash checker and must both be refused.
+# Negative controls use the same hash checker and must both be refused. Their
+# expected refusals print "<file>: FAILED", which reads as a failed test in the
+# job log, so their output is discarded and only the verdict is kept.
 echo "$hash  $bin" | sha256sum --quiet -c -
-if printf '%064d  %s\n' 0 "$bin" | sha256sum --quiet -c - 2>/dev/null; then echo "wrong hash accepted"; exit 1; fi
+if printf '%064d  %s\n' 0 "$bin" | sha256sum --quiet -c - >/dev/null 2>&1; then echo "wrong hash accepted"; exit 1; fi
 cp "$bin" security-descriptor-zero-flag.tampered.bin
 last=$(( $(stat -c %s security-descriptor-zero-flag.tampered.bin) - 1 ))
 printf '\xff' | dd of=security-descriptor-zero-flag.tampered.bin bs=1 seek="$last" conv=notrunc status=none
 cmp -s "$bin" security-descriptor-zero-flag.tampered.bin && { echo "tamper did not change bytes"; exit 1; }
-if echo "$hash  security-descriptor-zero-flag.tampered.bin" | sha256sum --quiet -c - 2>/dev/null; then echo "tampered bytes accepted"; exit 1; fi
+if echo "$hash  security-descriptor-zero-flag.tampered.bin" | sha256sum --quiet -c - >/dev/null 2>&1; then echo "tampered bytes accepted"; exit 1; fi
 echo "descriptor evidence verified: $hash"

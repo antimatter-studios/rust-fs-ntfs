@@ -36,8 +36,9 @@ if ($KeepImage -and $KeepImage.Trim() -ne '') {
 New-Item -ItemType Directory -Path $Diag -Force | Out-Null
 $Vhd = Get-VhdPathFor -ImagePath $ImagePath
 
+$opFailed = $false
 try {
-    $state = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag
+    $state = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag -Disposable:(-not $KeepImageBool)
     $letter = Mount-VhdAndGetLetter -Vhd $state.Vhd
 
     Enable-QuotaTracking -Letter $letter
@@ -46,8 +47,9 @@ try {
     Write-Host ("win-quota-track: tracking on, scan finished (FileSystemControlFlags 0x{0:x})" -f $flags)
     exit 0
 } catch {
+    $opFailed = $true
     [Console]::Error.WriteLine("win-quota-track: $($_.Exception.Message)")
     exit 1
 } finally {
-    Dismount-VhdAndCleanup -Vhd $Vhd -ImagePath $ImagePath -KeepImage $KeepImageBool
+    Dismount-VhdAndCleanup -OperationFailed $opFailed -Vhd $Vhd -ImagePath $ImagePath -KeepImage $KeepImageBool
 }

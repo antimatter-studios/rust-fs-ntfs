@@ -162,8 +162,9 @@ public static class CliVerifyHandle {
 
 $Vhd = Get-VhdPathFor -ImagePath $ImagePath
 
+$opFailed = $false
 try {
-    $state = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag
+    $state = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag -Disposable:(-not $KeepImageBool)
     $letter = Mount-VhdAndGetLetter -Vhd $state.Vhd
 
     $report = @()
@@ -422,9 +423,12 @@ try {
     }
     ($report -join "`r`n") | Out-File "$Diag\cli-verify.txt" -Encoding UTF8
     $report | Where-Object { $_ -like 'FAIL*' } | ForEach-Object { [Console]::Error.WriteLine("win-cli-verify: $_") }
-    if ($failures -gt 0) { exit 1 }
+    if ($failures -gt 0) { $opFailed = $true; exit 1 }
     Write-Host "win-cli-verify: $($lines.Count) manifest lines hold on Windows"
     exit 0
+} catch {
+    $opFailed = $true
+    throw
 } finally {
-    Dismount-VhdAndCleanup -Vhd $Vhd -ImagePath $ImagePath -KeepImage $KeepImageBool
+    Dismount-VhdAndCleanup -OperationFailed $opFailed -Vhd $Vhd -ImagePath $ImagePath -KeepImage $KeepImageBool
 }

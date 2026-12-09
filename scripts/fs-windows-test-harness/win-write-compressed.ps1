@@ -102,9 +102,12 @@ function Assert-Tool([string]$Tool, [string[]]$ToolArgs) {
     }
 }
 
-# A native tool as evidence: what it said, or that it could not say.
+# A native tool as evidence: a failed query cannot establish the layout.
 function Show-Tool([string]$Tool, [string[]]$ToolArgs) {
     $r = Invoke-Tool $Tool $ToolArgs
+    if ($r.Exit -ne 0) {
+        throw "$Tool $($ToolArgs -join ' ') exited $($r.Exit): $($r.Text)"
+    }
     "--- $Tool $($ToolArgs -join ' ') (exit $($r.Exit))"
     $r.Text
 }
@@ -125,8 +128,9 @@ New-Item -ItemType Directory -Path $Diag -Force | Out-Null
 $Vhd = Get-VhdPathFor -ImagePath $ImagePath
 $report = @()
 
+$opFailed = $false
 try {
-    $state = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag
+    $state = Initialize-VhdFromImg -ImagePath $ImagePath -Diag $Diag -Disposable:(-not $KeepImageBool)
     $letter = Mount-VhdAndGetLetter -Vhd $state.Vhd
 
     try {
@@ -166,6 +170,9 @@ try {
     }
 
     exit 0
+} catch {
+    $opFailed = $true
+    throw
 } finally {
-    Dismount-VhdAndCleanup -Vhd $Vhd -ImagePath $ImagePath -KeepImage $KeepImageBool
+    Dismount-VhdAndCleanup -OperationFailed $opFailed -Vhd $Vhd -ImagePath $ImagePath -KeepImage $KeepImageBool
 }

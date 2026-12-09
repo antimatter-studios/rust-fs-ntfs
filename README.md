@@ -560,14 +560,13 @@ a sibling checkout at `../fs-windows-test-harness/` pinned in
 are in `fs-windows-test-harness.toml`; the Windows-side PowerShell they
 run is in `scripts/fs-windows-test-harness/`.
 
-**The Windows VM is the harness's persistent Windows ARM64 guest under
-QEMU**, and setting it up is the harness's documentation, not this crate's:
-follow
-[`docs/qemu-vm.md`](https://github.com/antimatter-studios/fs-windows-test-harness/blob/main/docs/qemu-vm.md)
-in the harness. It runs on Linux ARM64 with KVM (a Raspberry Pi 5 among
-them) and on Apple Silicon macOS with HVF: install the guest once, and every
-run after that reuses it. Then `chore vm:setup` provisions what this crate
-needs on it (`format.com` / `chkdsk` tooling and `rust-img-vhd`).
+**The Windows VM is the harness's QEMU guest.** Follow the harness's
+[Windows VM setup guide](https://github.com/antimatter-studios/fs-windows-test-harness/blob/v4.7.0/docs/qemu-vm.md)
+for Linux ARM64 with KVM or Apple Silicon macOS with HVF. After
+provisioning the ARM64 guest, run `chore vm:setup` to install this crate's tools
+(`format.com` / `chkdsk` tooling and `rust-img-vhd`). Then run
+`chore vm:down -- --save` to keep them in the reset point. Each cold boot
+starts from that reset point, and ordinary shutdown discards the boot's changes.
 
 This machine's VM settings go in a gitignored `.test-env` at the repo
 root. The harness reads it as shell, so **quote any value with a space**:
@@ -583,15 +582,18 @@ VM_STATE=/path/to/guest/state          # only if not the harness's default state
 The VM is started and stopped by chore, which runs the harness's
 `scripts/local-vm.py` in place from the sibling checkout. Every task that
 reaches the guest runs inside `scripts/vm.sh exec`, which puts the guest's
-`ssh` and `scp` first on `PATH` and keeps any other run off the guest
-until it finishes:
+`ssh` and `scp` first on `PATH`. NTFS commands using the same guest run
+one at a time because they share images and diagnostics. Save a boot only
+when the base guest is idle.
 
 ```sh
 chore matrix -- smoke            # build the CLI if it changed, start the VM, run, fetch evidence
 chore matrix -- <scenario filter>
 chore vm:status                  # what the guest is doing
-chore vm:up / vm:down            # start it (a running guest is reused) / clean shutdown
+chore vm:up                      # start the guest or reuse the current boot
+chore vm:down                    # shut it down and discard the current boot
 chore vm:setup                   # provision this crate's tools on the guest
+chore vm:down -- --save           # shut down and save the provisioned boot
 ```
 
 After a run, `test-diagnostics/matrix/<scenario>/vm/` holds what Windows

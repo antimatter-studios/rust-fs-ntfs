@@ -21,14 +21,16 @@ archive = scratch / "fixtures.zip"
 target = scratch / "restored"
 target.mkdir()
 workflow = yaml.safe_load((repo / ".github/workflows/ci.yml").read_text())
-upload = next(
-    step["with"]
+# The upload's path is the manifest step's output list, so read the list the
+# workflow itself publishes, not the expression naming it.
+manifest = next(
+    step
     for step in workflow["jobs"]["windows-native-read-fixtures"]["steps"]
-    if step.get("with", {}).get("name") == "ntfs-windows-native-read-fixtures"
+    if step.get("id") == "native-fixture-manifest"
 )
 roots = {
-    line.removeprefix("test-disks/").rstrip("/"): line.endswith("/")
-    for line in upload["path"].splitlines()
+    line.strip().removeprefix("test-disks/").rstrip("/"): line.strip().endswith("/")
+    for line in manifest["env"]["NATIVE_READ_FIXTURES"].splitlines()
 }
 stream_bytes = "05109006ab31427989849cd69d82edf1.bin"
 entries = {}

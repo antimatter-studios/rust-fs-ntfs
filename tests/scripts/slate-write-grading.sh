@@ -57,17 +57,21 @@ if not job:
     problems.append("the workflow has no slate-writes-windows job")
 for want, why in [
     (r"\n    needs: \[slate-check, slate-writes-windows-gate\]\n", "does not run after slate-check, which writes the copies"),
+    # The writer's own output, not slate-check's result: a disagreement fails
+    # slate-check after the copies are written, and they are still graded.
     # The draft guard may join the condition and change nothing for a ready PR.
-    (r"\n    if: (?:\$\{\{ !cancelled\(\) \}\}|\(github\.event_name != 'pull_request' \|\| "
-     r"!github\.event\.pull_request\.draft\) && \(!cancelled\(\)\))\n", "is skipped when the comparison disagreed"),
+    (r"\n    if: (?:\$\{\{ !cancelled\(\) \}\}|"
+     r"(?:\(github\.event_name != 'pull_request' \|\| !github\.event\.pull_request\.draft\) && )?"
+     r"\(!cancelled\(\)\)(?: && needs\.slate-check\.outputs\.writes == 'true')?)\n",
+     "is skipped when the comparison disagreed, or runs when Slate wrote no copies"),
     (r"\n    runs-on: \$\{\{ needs\.slate-writes-windows-gate\.outputs\.runner \|\| 'windows-latest' \}\}\n", "does not run on Windows"),
     (r"\n    timeout-minutes: \d+\n", "has no timeout"),
-    (r"name: slate-oracle-writes-\$\{\{ github\.sha \}\}\n\s+path: tmp/slate-writes-input\n",
-     "does not download the slate-oracle-writes artifact"),
+    (r"name: slate-oracle-writes-\$\{\{ github\.sha \}\}\n\s+path: tmp/slate-writes-input/writes\n",
+     "does not download the slate-oracle-writes artifact into tmp/slate-writes-input/writes"),
     (r"build-slate-oracle-cases\.ps1\s+-OutDir tmp/slate-write-grades\s+"
      r"-SlateWrites tmp/slate-writes-input/writes/slate-writes\.tsv\s+"
-     r"-SlateWriteImages tmp/slate-writes-input/writes/images\n",
-     "does not grade the writer table's copies with build-slate-oracle-cases.ps1 -SlateWrites"),
+     r"-SlateWriteImages tmp/slate-writes-input/writes/images\s+-MoveWriterInputs\n",
+     "does not grade the writer table's copies with build-slate-oracle-cases.ps1 -SlateWrites, moving the downloaded copies"),
 ]:
     if not re.search(want, job):
         problems.append(f"the slate-writes-windows job {why}")
