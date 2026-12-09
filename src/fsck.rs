@@ -848,10 +848,7 @@ fn check_record_places<T: FsckIo>(
     records: impl Iterator<Item = (u64, u64)>,
 ) -> Result<(), Error> {
     for (record, at) in records {
-        let mut replayed = Replayed {
-            io: &mut *io,
-            writes,
-        };
+        let mut replayed = Replayed::new(&mut *io, writes);
         let here = crate::mft_io::mft_record_offset_io(&mut replayed, params, record)?;
         if here != at {
             return Err(Error::io(format!(
@@ -893,6 +890,10 @@ pub(crate) fn replay_logfile_in_memory_io<T: FsckIo>(io: &mut T) -> Result<Repla
 /// A replay of `$LogFile`, planned in full and not yet written.
 struct PlannedReplay {
     plan: crate::logfile_replay::Plan,
+    params: crate::mft_io::BootParams,
+    /// The records the log names and finds already written, which only the
+    /// mirror copy below uses.
+    unchanged: Vec<(u64, u64)>,
     log: Vec<u8>,
     log_offset: u64,
     cluster_size: u64,
@@ -947,9 +948,11 @@ fn plan_replay_io<T: FsckIo>(io: &mut T) -> Result<PlannedReplay, Error> {
     keep_dirty_through_replay(io, &mut plan.writes)?;
     Ok(PlannedReplay {
         plan,
+        cluster_size: params.cluster_size,
+        unchanged,
+        params,
         log,
         log_offset,
-        cluster_size: params.cluster_size,
     })
 }
 
@@ -957,6 +960,8 @@ fn plan_replay_io<T: FsckIo>(io: &mut T) -> Result<PlannedReplay, Error> {
 fn write_replay_io<T: FsckIo>(io: &mut T, planned: PlannedReplay) -> Result<ReplayReport, Error> {
     let PlannedReplay {
         plan,
+        params,
+        unchanged,
         log,
         log_offset,
         cluster_size,

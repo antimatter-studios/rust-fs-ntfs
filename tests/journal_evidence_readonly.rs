@@ -626,8 +626,8 @@ fn a_cursor_the_windows_journal_cannot_answer_is_refused_not_empty() {
 
 #[test]
 fn inspecting_a_log_neither_clears_its_work_nor_admits_a_writer() {
-    for capture in CAPTURES {
-        let path = unpack(&format!("windows-interrupted-{capture}"));
+    for (index, capture) in CAPTURES.into_iter().enumerate() {
+        let path = interrupted_capture(index);
         let before = common::image_digest(&path).unwrap();
 
         let device = Image::open(&path).unwrap();
@@ -653,6 +653,5 @@ fn inspecting_a_log_neither_clears_its_work_nor_admits_a_writer() {
             before,
             "{capture}: the device changed"
         );
-        std::fs::remove_file(&path).unwrap();
     }
 }
