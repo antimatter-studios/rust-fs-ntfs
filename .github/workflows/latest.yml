@@ -1,0 +1,52 @@
+# `latest` follows the highest stable release, and converges to it: whichever
+# vX.Y.Z is the highest gets the tag, so a run that missed a release catches
+# up on the next tag, on the schedule, or by hand. It is idempotent: a run
+# with `latest` already at the top changes nothing, and since the tag is always
+# the highest stable one, no run can move it backwards.
+#
+# A repo with no stable release yet does nothing and says so, so its first
+# vX.Y.Z is the one that creates the tag.
+name: latest
+
+on:
+  push:
+    tags: ['v*']
+  schedule:
+    - cron: '41 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  latest:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Move latest to the highest stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          stable='v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+          newest="$(git tag -l 'v*' | grep -Ex "$stable" | sort -V | tail -1)"
+          if [ -z "$newest" ]; then
+              echo "latest: no stable vX.Y.Z release exists yet; nothing to point at"
+              exit 0
+          fi
+          want="$(git rev-list -n 1 "$newest")"
+          have="$(git rev-list -n 1 refs/tags/latest 2>/dev/null || true)"
+          if [ "$have" = "$want" ]; then
+              echo "latest already points at $newest ($want)"
+              exit 0
+          fi
+          gh auth setup-git
+          git tag -f latest "$want"
+          git push --force origin refs/tags/latest ||
+              { git push origin :refs/tags/latest && git push origin refs/tags/latest; }
+          echo "latest now points at $newest ($want), was ${have:-nothing}"
