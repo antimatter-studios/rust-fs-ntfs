@@ -1,8 +1,8 @@
-# `latest` follows the highest stable release, and converges to it: whichever
-# vX.Y.Z is the highest gets the tag, so a run that missed a release catches
-# up on the next tag, on the schedule, or by hand. It is idempotent: a run
-# with `latest` already at the top changes nothing, and since the tag is always
-# the highest stable one, no run can move it backwards.
+# A release moves `latest` by the tag it creates, so the tag is a function of
+# the release and nothing else: no schedule, no dispatch, no second decision.
+# Whichever vX.Y.Z is the highest gets the tag, and a release that is not the
+# highest (a hotfix on an older minor) leaves it where it is, so it can only
+# ever move forwards. A run with `latest` already at the top changes nothing.
 #
 # A repo with no stable release yet does nothing and says so, so its first
 # vX.Y.Z is the one that creates the tag.
@@ -11,9 +11,6 @@ name: latest
 on:
   push:
     tags: ['v*']
-  schedule:
-    - cron: '41 3 * * *'
-  workflow_dispatch:
 
 permissions:
   contents: read
