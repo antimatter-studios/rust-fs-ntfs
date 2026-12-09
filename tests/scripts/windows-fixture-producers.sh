@@ -67,7 +67,6 @@ import yaml
 CONTROL = 'FixtureProcess.test_blocked_dotnet_phase_and_its_descendant_end_at_the_phase_deadline'
 EXPECTED = {
     'ci.yml': {'build-windows-native-read-fixtures.ps1': 1},
-    'release.yml': {'build-windows-native-read-fixtures.ps1': 1},
     'security-descriptor-oracle.yml': {'capture-filename-fields.ps1': 1},
     'slate-oracle.yml': {'build-slate-oracle-cases.ps1': 2},
 }
@@ -103,6 +102,11 @@ for workflow, producers in EXPECTED.items():
                     problems.append(f'{where} does not retain {logs}/ when it fails')
         if found != count:
             problems.append(f'{workflow}: expected {count} run(s) of {producer}, found {found}')
+# A tag runs the branch gate on main, which is ci.yml itself: release.yml
+# keeps no copy of the producer, and its gate must point at that one.
+release = yaml.safe_load(pathlib.Path('.github/workflows/release.yml').read_text())['jobs']
+if release.get('gate', {}).get('uses') != './.github/workflows/ci.yml':
+    problems.append('release.yml: gate does not run ci.yml, so a tag checks no fixture producer')
 print('\n'.join(problems))
 raise SystemExit(bool(problems))
 PY
