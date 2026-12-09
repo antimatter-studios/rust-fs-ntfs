@@ -3322,7 +3322,8 @@ jobs:
         uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
         if: runner.os != 'Windows'
       - name: chore siblings
-        run: chore siblings
+        run: |
+          chore siblings
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
         with:
@@ -3443,7 +3444,8 @@ jobs:
         uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
         if: runner.os != 'Windows'
       - name: chore siblings
-        run: chore siblings
+        run: |
+          chore siblings
       - name: Pinned box cache key
         id: vm-host
         run: echo "box-cache-key=$(bash ../fs-linux-test-harness/scripts/ci-setup-linux.sh --box-cache-key)" >> "$GITHUB_OUTPUT"
@@ -3536,7 +3538,8 @@ jobs:
         uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
         if: runner.os != 'Windows'
       - name: chore siblings
-        run: chore siblings
+        run: |
+          chore siblings
       - name: Upstream virtiofsd 1.14.0
         # Ubuntu 24.04 packages virtiofsd 1.10.0, which never answers a
         # non-UTF-8 xattr name (fs-linux-test-harness #274), and the harness's
@@ -3632,7 +3635,8 @@ jobs:
         uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
         if: runner.os != 'Windows'
       - name: chore siblings
-        run: chore siblings
+        run: |
+          chore siblings
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
         with:
