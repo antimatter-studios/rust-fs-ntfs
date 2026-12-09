@@ -628,19 +628,19 @@ fn a_cursor_the_windows_journal_cannot_answer_is_refused_not_empty() {
 fn inspecting_a_log_neither_clears_its_work_nor_admits_a_writer() {
     for (index, capture) in CAPTURES.into_iter().enumerate() {
         let path = interrupted_capture(index);
-        let before = common::image_digest(&path).unwrap();
+        let before = common::image_digest(path).unwrap();
 
-        let device = Image::open(&path).unwrap();
+        let device = Image::open(path).unwrap();
         walk_logfile(&device, None, 1, 1024 * 1024).unwrap();
         drop(replay_logfile_in_memory(device).unwrap());
 
         assert!(
-            logfile_state(&Image::open(&path).unwrap())
+            logfile_state(&Image::open(path).unwrap())
                 .unwrap()
                 .needs_replay(),
             "{capture}: inspection cleared the log's work"
         );
-        let refused = match Filesystem::mount_rw(&path) {
+        let refused = match Filesystem::mount_rw(path) {
             Ok(_) => panic!("{capture}: a read-write mount was admitted after inspection"),
             Err(error) => error.0,
         };
@@ -649,7 +649,7 @@ fn inspecting_a_log_neither_clears_its_work_nor_admits_a_writer() {
             "{capture}: {refused}"
         );
         assert_eq!(
-            common::image_digest(&path).unwrap(),
+            common::image_digest(path).unwrap(),
             before,
             "{capture}: the device changed"
         );
