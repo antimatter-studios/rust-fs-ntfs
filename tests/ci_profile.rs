@@ -915,7 +915,9 @@ fn ci_ok_covers_every_gating_job_and_preserves_windows_filter() {
             "kernel-gate",
             "semver-gate",
             "validate-mkfs-windows-gate",
-            "ci-ok-gate"
+            "ci-ok-gate",
+            "are-dependency-updated",
+            "are-dependency-updated-gate"
         ]
     );
     assert_eq!(
