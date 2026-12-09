@@ -25,8 +25,17 @@ jobs:
     outputs:
       runner: ${{ steps.pick.outputs.runner }}
     steps:
+      # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
+      # step, and the report at the end stops it.
+      - name: Sample the memory the job holds
+        run: scripts/job-memory.sh start
       - id: pick
         run: runner-gate pick windows-x64
+      # WHAT THE JOB HELD, memory and disk, even when a step failed: the
+      # reading worth having is the one from the run that went wrong.
+      - name: Report what the job held
+        if: ${{ !cancelled() }}
+        run: bash scripts/report-peak-memory.sh
 
   geometry-capture:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
@@ -34,6 +43,10 @@ jobs:
     runs-on: ${{ needs.geometry-capture-gate.outputs.runner }}
     timeout-minutes: 20
     steps:
+      # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
+      # step, and the report at the end stops it.
+      - name: Sample the memory the job holds
+        run: scripts/job-memory.sh start
       - uses: actions/checkout@v4
       - name: Fixture-free decoding and coverage contracts (76 checks)
         shell: pwsh
@@ -73,3 +86,8 @@ jobs:
             tmp/format-geometry/*.json
             tmp/format-geometry/*.txt
           if-no-files-found: error
+      # WHAT THE JOB HELD, memory and disk, even when a step failed: the
+      # reading worth having is the one from the run that went wrong.
+      - name: Report what the job held
+        if: ${{ !cancelled() }}
+        run: bash scripts/report-peak-memory.sh

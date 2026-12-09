@@ -49,18 +49,31 @@ jobs:
     outputs:
       runner: ${{ steps.pick.outputs.runner }}
     steps:
+      # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
+      # step, and the report at the end stops it.
+      - name: Sample the memory the job holds
+        run: scripts/job-memory.sh start
       - id: pick
         run: runner-gate pick linux-x64
 
   # Cheap and release-specific: a tag that disagrees with Cargo.toml would
   # publish a version nobody asked for, and a version number taken by
   # mistake cannot be reclaimed.
+      # WHAT THE JOB HELD, memory and disk, even when a step failed: the
+      # reading worth having is the one from the run that went wrong.
+      - name: Report what the job held
+        if: ${{ !cancelled() }}
+        run: bash scripts/report-peak-memory.sh
   verify-tag:
     needs: verify-tag-gate
     name: verify tag matches Cargo.toml
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ${{ needs.verify-tag-gate.outputs.runner }}
     steps:
+      # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
+      # step, and the report at the end stops it.
+      - name: Sample the memory the job holds
+        run: scripts/job-memory.sh start
       - uses: actions/checkout@v4
       - name: C toolchain for the gated runner
         if: runner.environment == 'self-hosted'
@@ -83,6 +96,12 @@ jobs:
   # free to drift from ci.yml's. On a tag the tree has already passed ci.yml
   # on main, so the re-test is the one definition, and it runs every one of
   # those jobs including the Windows legs.
+      # WHAT THE JOB HELD, memory and disk, even when a step failed: the
+      # reading worth having is the one from the run that went wrong.
+      - name: Report what the job held
+        if: ${{ !cancelled() }}
+        run: bash scripts/report-peak-memory.sh
+
   ci:
     name: branch CI
     needs: verify-tag
@@ -97,6 +116,10 @@ jobs:
     outputs:
       runner: ${{ steps.pick.outputs.runner }}
     steps:
+      # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
+      # step, and the report at the end stops it.
+      - name: Sample the memory the job holds
+        run: scripts/job-memory.sh start
       - id: pick
         run: runner-gate pick linux-x64
 
@@ -106,6 +129,11 @@ jobs:
   # Runs only on version-tag pushes; the `release` environment's protection
   # gates the actual publish step.
   # ---------------------------------------------------------------------------
+      # WHAT THE JOB HELD, memory and disk, even when a step failed: the
+      # reading worth having is the one from the run that went wrong.
+      - name: Report what the job held
+        if: ${{ !cancelled() }}
+        run: bash scripts/report-peak-memory.sh
   crates-publish:
     name: publish to crates.io
     needs: [ci, crates-publish-gate]
@@ -121,6 +149,10 @@ jobs:
       attestations: write
       contents: read
     steps:
+      # WHAT THIS JOB HELD, from its own cgroup: the sampler outlives every
+      # step, and the report at the end stops it.
+      - name: Sample the memory the job holds
+        run: scripts/job-memory.sh start
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
@@ -289,6 +321,11 @@ jobs:
   #     --signer-workflow antimatter-studios/rust-fs-core/.github/workflows/release-cli.yml
   # where releases up to 0.7.0 were signed by this repository's release.yml.
   # ---------------------------------------------------------------------------
+      # WHAT THE JOB HELD, memory and disk, even when a step failed: the
+      # reading worth having is the one from the run that went wrong.
+      - name: Report what the job held
+        if: ${{ !cancelled() }}
+        run: bash scripts/report-peak-memory.sh
   cli:
     name: the command-line tools
     needs: ci
