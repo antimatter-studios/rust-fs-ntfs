@@ -114,13 +114,6 @@ impl IndexAllocation {
         Ok(reached.into_iter().collect())
     }
 
-    /// Returns VCNs of allocated INDX blocks.
-    pub fn allocated_block_vcns(&self) -> Vec<u64> {
-        self.allocated_block_indices()
-            .map(|block| block * self.block_size / self.vcn_unit())
-            .collect()
-    }
-
     /// The bitmap addresses blocks by ordinal, including blocks sharing a cluster.
     pub(crate) fn allocated_block_indices(&self) -> impl Iterator<Item = u64> + '_ {
         self.bitmap.iter().enumerate().flat_map(|(index, &byte)| {
@@ -128,6 +121,24 @@ impl IndexAllocation {
                 .filter(move |bit| byte & (1 << bit) != 0)
                 .map(move |bit| index as u64 * 8 + bit)
         })
+    }
+
+    /// Returns VCNs of allocated INDX blocks.
+    pub fn allocated_block_vcns(&self) -> Vec<u64> {
+        let mut out = Vec::new();
+        let blocks_per_byte = 8;
+        for (byte_idx, byte) in self.bitmap.iter().enumerate() {
+            for bit in 0..8u32 {
+                if byte & (1 << bit) != 0 {
+                    // Each INDX block starts at `block_index * block_size`.
+                    let vcn = (byte_idx as u64 * blocks_per_byte as u64 + bit as u64)
+                        * self.block_size
+                        / self.vcn_unit();
+                    out.push(vcn);
+                }
+            }
+        }
+        out
     }
 }
 
@@ -149,6 +160,132 @@ pub fn load_for_directory_io<T: BlockIo + ?Sized>(
     load_index_io(io, parent_record_number, stream::I30)
 }
 
+/// Load an index for a read-only linkage check. The attribute reader joins
+/// split allocation runs without reading the allocation's value.
+pub(crate) fn load_for_directory_check_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    parent: u64,
+    root: &[u8],
+) -> Result<IndexAllocation, Error> {
+    let (params, _, record, loc) =
+        crate::read::locate_attribute(io, parent, AttrType::IndexAllocation, Some(stream::I30))?
+            .ok_or_else(|| Error::io("$INDEX_ALLOCATION:$I30 not found"))?;
+    let block_size = index_block_size(root, stream::I30, params.bytes_per_sector)?;
+    let (runs, data_length) = index_allocation_runs(&record, &loc)?;
+    // There is one bit per index block with the value padded to eight
+    // bytes. Bound the declared value before the attribute reader allocates.
+    if data_length > io.size() {
+        return Err(Error::io(
+            "$INDEX_ALLOCATION:$I30 is larger than the device",
+        ));
+    }
+    let max_bitmap_size = data_length.div_ceil(block_size).div_ceil(64) * 8;
+    let (_, _, bitmap_record, bitmap_loc) =
+        crate::read::locate_attribute(io, parent, AttrType::Bitmap, Some(stream::I30))?
+            .ok_or_else(|| Error::io("$Bitmap:$I30 not found"))?;
+    let size = bitmap_loc
+        .resident_value_length
+        .map(u64::from)
+        .or(bitmap_loc.non_resident_value_length)
+        .ok_or_else(|| Error::io("$Bitmap:$I30 has no value length"))?;
+    if size == 0 || size > max_bitmap_size {
+        return Err(Error::io(format!(
+            "$Bitmap:$I30 declares {size} bytes for an index whose bitmap holds at most \
+             {max_bitmap_size}"
+        )));
+    }
+    if !bitmap_loc.is_resident {
+        let at = bitmap_loc.attr_offset + attr_io::attr_off::NONRES_INITIALIZED_LENGTH;
+        let initialized = u64::from_le_bytes(bitmap_record[at..at + 8].try_into().unwrap());
+        if initialized != size {
+            return Err(Error::io(format!(
+                "$Bitmap:$I30 initializes {initialized} bytes for a {size}-byte bitmap"
+            )));
+        }
+    }
+    let bitmap = crate::read::read_value_from_record(
+        io,
+        &params,
+        &bitmap_record,
+        &bitmap_loc,
+        crate::read::Holes::AreAnError,
+    )
+    .map_err(|error| error.context("$Bitmap:$I30"))?;
+    let node_keys = crate::index_io::NodeKeys::FileNames;
+    let root_children = crate::index_io::parse_index_root_node_of(root, stream::I30, node_keys)
+        .ok()
+        .map(|node| {
+            node.entries
+                .iter()
+                .filter_map(|e| e.child)
+                .chain(node.last_child)
+                .collect()
+        });
+    Ok(IndexAllocation {
+        params,
+        block_size,
+        runs,
+        bitmap,
+        data_length,
+        root_children,
+        node_keys,
+    })
+}
+
+/// The runs of an `$INDEX_ALLOCATION` attribute, joined when it is split
+/// across records, and its declared length.
+fn index_allocation_runs(
+    record: &[u8],
+    ia: &attr_io::AttrLocation,
+) -> Result<(Vec<DataRun>, u64), Error> {
+    if ia.is_resident {
+        return Err(Error::io("$INDEX_ALLOCATION unexpectedly resident"));
+    }
+    let mpo = ia
+        .non_resident_mapping_pairs_offset
+        .ok_or(Error::io("no mapping_pairs_offset"))? as usize;
+    let runs =
+        data_runs::decode_runs(&record[ia.attr_offset + mpo..ia.attr_offset + ia.attr_length])?;
+    let data_length = ia
+        .non_resident_value_length
+        .ok_or(Error::io("no value_length"))?;
+
+    Ok((runs, data_length))
+}
+
+fn index_block_size(record: &[u8], index_name: &str, bytes_per_sector: u16) -> Result<u64, Error> {
+    let ir = attr_io::find_attribute(record, AttrType::IndexRoot, Some(index_name))
+        .ok_or_else(|| Error::io(format!("$INDEX_ROOT:{index_name} not found on parent")))?;
+    let ir_val_off = ir
+        .resident_value_offset
+        .ok_or(Error::io("no value_offset"))? as usize;
+    let ir_val_len = ir
+        .resident_value_length
+        .ok_or(Error::io("no value_length"))? as usize;
+    if ir_val_len < 0x10 {
+        return Err(Error::io(format!(
+            "$INDEX_ROOT:{index_name} value is {ir_val_len} bytes, too short to hold an index header"
+        )));
+    }
+    let ir_data_start = ir.attr_offset + ir_val_off;
+    let block_size = u32::from_le_bytes([
+        record[ir_data_start + 0x08],
+        record[ir_data_start + 0x09],
+        record[ir_data_start + 0x0A],
+        record[ir_data_start + 0x0B],
+    ]) as u64;
+    if !(u64::from(bytes_per_sector)..=MAX_INDEX_BLOCK_SIZE).contains(&block_size)
+        || !block_size.is_power_of_two()
+    {
+        return Err(Error::io(format!(
+            "$INDEX_ROOT:{index_name} says its blocks are {block_size} bytes, which is not an \
+             index block size"
+        )));
+    }
+
+    Ok(block_size)
+}
+
 /// [`load_for_directory_io`] for the index named `index_name` -- `$I30`
 /// for a directory, or a view index such as `$Secure`'s `$SII`.
 pub(crate) fn load_index_io<T: BlockIo + ?Sized>(
@@ -160,10 +297,57 @@ pub(crate) fn load_index_io<T: BlockIo + ?Sized>(
     // of them into an extension record (#471).
     let (params, record) = crate::read::read_index_record_io(io, parent_record_number, index_name)?;
 
-    let block_size = index_block_size(&record, index_name, params.bytes_per_sector)?;
+    // Get block_size from $INDEX_ROOT:$I30.
+    let ir = attr_io::find_attribute(&record, AttrType::IndexRoot, Some(index_name))
+        .ok_or_else(|| Error::io(format!("$INDEX_ROOT:{index_name} not found on parent")))?;
+    let ir_val_off = ir
+        .resident_value_offset
+        .ok_or(Error::io("no value_offset"))? as usize;
+    let ir_val_len = ir
+        .resident_value_length
+        .ok_or(Error::io("no value_length"))? as usize;
+    // The block size sits at 0x08..0x0C of the $INDEX_ROOT value, so
+    // there has to be that much value to read it from.
+    if ir_val_len < 0x10 {
+        return Err(Error::io(format!(
+            "$INDEX_ROOT:{index_name} value is {ir_val_len} bytes, too short to hold an index header"
+        )));
+    }
+    let ir_data_start = ir.attr_offset + ir_val_off;
+    let block_size = u32::from_le_bytes([
+        record[ir_data_start + 0x08],
+        record[ir_data_start + 0x09],
+        record[ir_data_start + 0x0A],
+        record[ir_data_start + 0x0B],
+    ]) as u64;
+    // An index block is read whole into a buffer sized from this, and
+    // it was checked only against zero: 0xFFFFFFFF is a 4 GiB
+    // allocation per block, and anything below four bytes panics on
+    // `&buf[0..4]` before the magic can be checked. NTFS index blocks
+    // are between one sector and 64 KiB, in powers of two.
+    if !(u64::from(params.bytes_per_sector)..=MAX_INDEX_BLOCK_SIZE).contains(&block_size)
+        || !block_size.is_power_of_two()
+    {
+        return Err(Error::io(format!(
+            "$INDEX_ROOT:{index_name} says its blocks are {block_size} bytes, which is not an \
+             index block size"
+        )));
+    }
+
+    // Get $INDEX_ALLOCATION:$I30 data runs.
     let ia = attr_io::find_attribute(&record, AttrType::IndexAllocation, Some(index_name))
         .ok_or_else(|| Error::io(format!("$INDEX_ALLOCATION:{index_name} not found")))?;
-    let (runs, data_length) = index_allocation_runs(&record, &ia)?;
+    if ia.is_resident {
+        return Err(Error::io("$INDEX_ALLOCATION unexpectedly resident"));
+    }
+    let mpo = ia
+        .non_resident_mapping_pairs_offset
+        .ok_or(Error::io("no mapping_pairs_offset"))? as usize;
+    let runs =
+        data_runs::decode_runs(&record[ia.attr_offset + mpo..ia.attr_offset + ia.attr_length])?;
+    let data_length = ia
+        .non_resident_value_length
+        .ok_or(Error::io("no value_length"))?;
 
     // Get $Bitmap:$I30.
     let bm_attr = attr_io::find_attribute(&record, AttrType::Bitmap, Some(index_name))
@@ -223,126 +407,6 @@ pub(crate) fn load_index_io<T: BlockIo + ?Sized>(
     })
 }
 
-/// Load an index for a read-only linkage check. The attribute reader joins
-/// split allocation runs without reading the allocation's value.
-pub(crate) fn load_for_directory_check_io<T: BlockIo + ?Sized>(
-    io: &mut T,
-    parent: u64,
-    root: &[u8],
-) -> Result<IndexAllocation, Error> {
-    let (params, _, record, loc) =
-        crate::read::locate_attribute(io, parent, AttrType::IndexAllocation, Some(stream::I30))?
-            .ok_or_else(|| Error::io("$INDEX_ALLOCATION:$I30 not found"))?;
-    let block_size = index_block_size(root, stream::I30, params.bytes_per_sector)?;
-    let (runs, data_length) = index_allocation_runs(&record, &loc)?;
-    // There is one bit per index block with the value padded to eight
-    // bytes. Bound the declared value before the attribute reader allocates.
-    if data_length > io.size() {
-        return Err(Error::io(
-            "$INDEX_ALLOCATION:$I30 is larger than the device",
-        ));
-    }
-    let max_bitmap_size = data_length.div_ceil(block_size).div_ceil(64) * 8;
-    let (_, _, bitmap_record, bitmap_loc) =
-        crate::read::locate_attribute(io, parent, AttrType::Bitmap, Some(stream::I30))?
-            .ok_or_else(|| Error::io("$Bitmap:$I30 not found"))?;
-    let size = bitmap_loc
-        .resident_value_length
-        .map(u64::from)
-        .or(bitmap_loc.non_resident_value_length)
-        .ok_or_else(|| Error::io("$Bitmap:$I30 has no value length"))?;
-    if size == 0 || size > max_bitmap_size {
-        return Err(Error::io(format!(
-            "$Bitmap:$I30 declares {size} bytes for an index whose bitmap holds at most \
-             {max_bitmap_size}"
-        )));
-    }
-    if !bitmap_loc.is_resident {
-        let at = bitmap_loc.attr_offset + attr_io::attr_off::NONRES_INITIALIZED_LENGTH;
-        let initialized = u64::from_le_bytes(bitmap_record[at..at + 8].try_into().unwrap());
-        if initialized != size {
-            return Err(Error::io(format!(
-                "$Bitmap:$I30 initializes {initialized} bytes for a {size}-byte bitmap"
-            )));
-        }
-    }
-    let bitmap = crate::read::read_value_from_record(
-        io,
-        &params,
-        &bitmap_record,
-        &bitmap_loc,
-        crate::read::Holes::AreAnError,
-    )
-    .map_err(|error| error.context("$Bitmap:$I30"))?;
-    Ok(IndexAllocation {
-        params,
-        block_size,
-        runs,
-        bitmap,
-        data_length,
-    })
-}
-
-fn index_block_size(record: &[u8], index_name: &str, bytes_per_sector: u16) -> Result<u64, Error> {
-    // Get block_size from $INDEX_ROOT:$I30.
-    let ir = attr_io::find_attribute(record, AttrType::IndexRoot, Some(index_name))
-        .ok_or_else(|| Error::io(format!("$INDEX_ROOT:{index_name} not found on parent")))?;
-    let ir_val_off = ir
-        .resident_value_offset
-        .ok_or(Error::io("no value_offset"))? as usize;
-    let ir_val_len = ir
-        .resident_value_length
-        .ok_or(Error::io("no value_length"))? as usize;
-    // The block size sits at 0x08..0x0C of the $INDEX_ROOT value, so
-    // there has to be that much value to read it from.
-    if ir_val_len < 0x10 {
-        return Err(Error::io(format!(
-            "$INDEX_ROOT:{index_name} value is {ir_val_len} bytes, too short to hold an index header"
-        )));
-    }
-    let ir_data_start = ir.attr_offset + ir_val_off;
-    let block_size = u32::from_le_bytes([
-        record[ir_data_start + 0x08],
-        record[ir_data_start + 0x09],
-        record[ir_data_start + 0x0A],
-        record[ir_data_start + 0x0B],
-    ]) as u64;
-    // An index block is read whole into a buffer sized from this, and
-    // it was checked only against zero: 0xFFFFFFFF is a 4 GiB
-    // allocation per block, and anything below four bytes panics on
-    // `&buf[0..4]` before the magic can be checked. NTFS index blocks
-    // are between one sector and 64 KiB, in powers of two.
-    if !(u64::from(bytes_per_sector)..=MAX_INDEX_BLOCK_SIZE).contains(&block_size)
-        || !block_size.is_power_of_two()
-    {
-        return Err(Error::io(format!(
-            "$INDEX_ROOT:{index_name} says its blocks are {block_size} bytes, which is not an \
-             index block size"
-        )));
-    }
-
-    Ok(block_size)
-}
-
-fn index_allocation_runs(
-    record: &[u8],
-    ia: &attr_io::AttrLocation,
-) -> Result<(Vec<DataRun>, u64), Error> {
-    if ia.is_resident {
-        return Err(Error::io("$INDEX_ALLOCATION unexpectedly resident"));
-    }
-    let mpo = ia
-        .non_resident_mapping_pairs_offset
-        .ok_or(Error::io("no mapping_pairs_offset"))? as usize;
-    let runs =
-        data_runs::decode_runs(&record[ia.attr_offset + mpo..ia.attr_offset + ia.attr_length])?;
-    let data_length = ia
-        .non_resident_value_length
-        .ok_or(Error::io("no value_length"))?;
-
-    Ok((runs, data_length))
-}
-
 /// Translate a VCN (relative to the start of `$INDEX_ALLOCATION`) to
 /// the on-disk byte offset of a whole index block that starts there.
 /// This helper returns an offset only when the entire block occupies one
@@ -374,8 +438,7 @@ fn index_allocation_runs(
 /// this used to pass `u64::MAX`, which left `cluster_span` bounding
 /// against the volume alone -- the weaker of the two limits it applies.
 pub fn vcn_to_disk_offset(ia: &IndexAllocation, vcn: u64, device_bytes: u64) -> Result<u64, Error> {
-    check_declared_block_extent(ia, vcn)
-        .map_err(|error| error.context(format!("index block at VCN {vcn}")))?;
+    check_declared_block_extent(ia, vcn)?;
     let start = vcn * ia.vcn_unit();
     let (vcn, byte_in_cluster) = (
         start / ia.params.cluster_size,
@@ -565,6 +628,20 @@ pub fn read_indx_block_io<T: BlockIo + ?Sized>(
     vcn: u64,
 ) -> Result<Vec<u8>, Error> {
     read_indx_block_mapped_io(io, ia, vcn).map(|(block, _)| block)
+}
+
+/// Read the INDX block a bitmap ordinal names, applying fixup. An ordinal
+/// addresses a block, so blocks sharing a cluster are each read whole.
+pub(crate) fn read_allocated_indx_block_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    ia: &IndexAllocation,
+    block: u64,
+) -> Result<Vec<u8>, Error> {
+    let vcn = block
+        .checked_mul(ia.block_size)
+        .and_then(|at| at.checked_div(ia.vcn_unit()))
+        .ok_or_else(|| Error::io(format!("index block {block} has no VCN")))?;
+    read_indx_block_io(io, ia, vcn)
 }
 
 /// One contiguous piece of an INDX block on the device.

@@ -3035,7 +3035,7 @@ mod tests {
         dev
     }
 
-    fn populated_index(io: &mut MemDev, path: &str) {
+    fn populated_index<T: crate::block_io::BlockIo + ?Sized>(io: &mut T, path: &str) {
         for n in 0..90 {
             crate::write::create_file_io(
                 io,
@@ -3046,7 +3046,7 @@ mod tests {
         }
     }
 
-    fn split_index_allocation(io: &mut MemDev, parent: u64) {
+    fn split_index_allocation<T: crate::block_io::BlockIo + ?Sized>(io: &mut T, parent: u64) {
         use crate::attr_list::ListedFile;
         use crate::data_runs::{encode_runs, DataRun};
         use crate::mkfs::stream::I30;
@@ -3176,7 +3176,7 @@ mod tests {
         let parent = crate::write::mkdir_io(&mut io, "/", "d").unwrap();
         populated_index(&mut io, "/d");
         split_index_allocation(&mut io, parent);
-        let read = |io: &mut MemDev| {
+        let read = |io: &mut crate::test_image::ScratchVolume| {
             crate::read::attribute_allocation_io(io, parent, AttrType::IndexAllocation, Some(I30))
         };
         assert!(read(&mut io).unwrap().is_some());
