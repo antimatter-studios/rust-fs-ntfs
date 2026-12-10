@@ -2942,7 +2942,7 @@ jobs:
         shell: bash
         run: |
           bash scripts/run-matrix.sh win-format-win-quota-compressed-win-chkdsk \
-            --vm-host=runneradmin@localhost \
+            --vm-host="${USERNAME}@localhost" \
             --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
             --vm-workdir=C:/rust-fs-ntfs-matrix
       # Windows hard-linking one file past what its base record holds: which

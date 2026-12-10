@@ -66,7 +66,13 @@ vars:
   # QEMU guest, scripts/local-vm.py, arrived in v4.4.0; the vm:* tasks below
   # run it in place). Anything that caches on this ref keys on the commit
   # `latest` resolves to, never on the word.
-  HARNESS_REF: latest
+  # latest is fs-windows-test-harness v4.8.0, whose sshd_config says
+  # `AllowUsers fswth`, and every matrix step here connects as ${USERNAME}
+  # (runneradmin) -- so the LAST of the 21 scenarios fails its SSH
+  # preflight with "Permission denied (publickey)" after the other 20 have
+  # passed (ntfs main, run 48391338993). v4.3.0 is the tag this repository
+  # is meant to run, as the comment above it says (#403).
+  HARNESS_REF: v4.3.0
 
   # The Linux test VM (fs-linux-test-harness): where Linux's own ntfs3
   # mounts what this crate writes, `chore test:kernel` (#486). Not a cargo
