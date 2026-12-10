@@ -9,7 +9,8 @@
 //!   name in another spelling) leaves its siblings imported and nothing of
 //!   its own, no staging name included.
 //! - A 64 MiB file goes each way with `--verify`, and the process's peak
-//!   resident memory stays far under the file's size (Linux, by `wait4`).
+//!   resident memory stays far under the file's size (Linux, from the run's
+//!   own `VmHWM`).
 
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -123,11 +124,28 @@ fn file_sha(path: impl AsRef<Path>) -> String {
     crate::common::sha256_file(path).unwrap()
 }
 
+/// The peak resident set `pid` itself reached, in KiB, from its `VmHWM`.
+///
+/// `wait4`'s `ru_maxrss` is not this figure: it carries the *spawning*
+/// process's high-water mark across `fork` and `exec`, so a test running
+/// beside this one that holds 64 MiB becomes the number (run 48426055362
+/// read 85548 KiB for both transfers, whose own peaks here are 8036 and
+/// 9024 KiB). `exec` gives the child a new mm, whose high-water starts
+/// empty, so its `VmHWM` is its own.
+#[cfg(target_os = "linux")]
+fn peak_kib(pid: u32) -> Option<i64> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let line = status.lines().find(|line| line.starts_with("VmHWM:"))?;
+    line.split_whitespace().nth(1)?.parse().ok()
+}
+
 /// Run fs.ntfs and return its exit status and its own peak resident set in
-/// KiB, from `wait4` on that child alone.
+/// KiB, sampled from `VmHWM` while it runs. A copy that held the file
+/// would keep it resident for the whole transfer, far longer than the 2 ms
+/// between samples, so such a peak cannot pass unseen.
 #[cfg(target_os = "linux")]
 fn measured(img: &str, args: &[&str]) -> (i32, i64) {
-    let child = Command::new(bin())
+    let mut child = Command::new(bin())
         .arg("fs")
         .arg(img)
         .args(args)
@@ -135,16 +153,29 @@ fn measured(img: &str, args: &[&str]) -> (i32, i64) {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn fs.ntfs");
-    let pid = child.id() as libc::pid_t;
-    let mut status = 0;
-    // SAFETY: an all-zero rusage is valid, and wait4 fills it for `pid`.
-    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-    // SAFETY: `pid` is our child, not yet waited for; both pointers are live.
-    let reaped = unsafe { libc::wait4(pid, &mut status, 0, &mut usage) };
-    assert_eq!(reaped, pid, "wait4");
-    std::mem::forget(child); // reaped above
-    assert!(libc::WIFEXITED(status), "fs.ntfs {args:?} did not exit");
-    (libc::WEXITSTATUS(status), usage.ru_maxrss)
+    let mut peak = 0;
+    let mut samples = 0;
+    loop {
+        match child.try_wait().expect("wait for fs.ntfs") {
+            Some(status) => {
+                assert!(
+                    samples > 0,
+                    "fs.ntfs {args:?} ended before its peak was read"
+                );
+                let code = status
+                    .code()
+                    .unwrap_or_else(|| panic!("fs.ntfs {args:?} did not exit"));
+                return (code, peak);
+            }
+            None => {
+                if let Some(kib) = peak_kib(child.id()) {
+                    peak = peak.max(kib);
+                    samples += 1;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+    }
 }
 
 fn local_dir(name: &str) -> String {

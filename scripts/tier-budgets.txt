@@ -295,7 +295,17 @@ asan         1100   84500
 # 12,361 bytes against 285 / 10,900, past even the 10% grace (313 / 11,990).
 # The output is the job-memory test's, so add 1,123 bytes and 15 lines to cover
 # the measurement rather than drop a test's output to fit.
-scripts       300   12400
+#
+# THE SCRIPTS ROW MOVED ON 2026-12-10, from 300/12,400 to 340/14,600.
+# Run 48426055362 (job 148773663981) ran every script and printed 325 lines /
+# 13,904 bytes; its only failure was this row. main at 178628d3 printed
+# 310 / 13,115 (run 48509755850), so the 15 lines and 789 bytes are this
+# branch's two new scripts, whose verdicts are the evidence that they ran:
+# package-preflight's 14 and shared-listing-bounds' one. The lines alone sat
+# inside the 10% grace (fails above 330); the bytes did not (fails above
+# 13,640). The row is raised to cover them rather than either script silenced
+# to fit.
+scripts       340   14600
 semver         40    4000
 matrix       1850  135000
 cli            62    2040
