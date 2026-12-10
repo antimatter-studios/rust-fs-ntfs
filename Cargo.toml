@@ -131,7 +131,7 @@ libc = "0.2"
 # rust-fs-core#453), which `fs_ntfs::layers` implements. By version only;
 # building against an unreleased core is a local `[patch]` in an
 # uncommitted `.cargo/config.toml`.
-rust-fs-core = { version = "0.5", features = ["layers"] }
+rust-fs-core = { version = "0", features = ["layers"] }
 # The layers' evidence is serde data, so the candidate detail and geometry
 # hypothesis this crate defines derive it too. MIT/Apache-2.0, already in
 # the tree through rust-fs-core's `layers` feature.

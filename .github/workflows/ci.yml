@@ -78,6 +78,58 @@ env:
   CI_GATE_NON_GATING: "asan-gate validate-mkfs-windows-gate validate-mkfs-windows ci-ok-gate"
 
 jobs:
+  # THE DEPENDENCIES ARE THE NEWEST RELEASE, always (owner policy): a
+  # dependency here is a range, so Cargo.lock is the only place a version is
+  # written, and it can sit behind a published release for weeks with every
+  # test green against it. This job fails, naming each package and both
+  # versions, so the agent reads the log and runs cargo update.
+  are-dependency-updated-gate:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: antimatter-vps-gate
+    timeout-minutes: 1
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+    steps:
+      - id: pick
+        run: runner-gate pick linux-x64
+
+  are-dependency-updated:
+    name: are-dependency-updated
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: are-dependency-updated-gate
+    runs-on: ${{ needs.are-dependency-updated-gate.outputs.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      # WHAT THIS JOB HELD, memory and disk: the sampler outlives every
+      # step, and the report at the end stops it.
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
+      - name: C toolchain for the gated runner
+        if: runner.environment == 'self-hosted'
+        run: bash scripts/apt-ubuntu.sh build-essential
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+      - name: Every dependency is the newest published release
+        run: bash scripts/check-dependencies.sh
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p tmp/logs
+          status=0
+          scripts/job-memory.sh report 4096 2>&1 | tee tmp/logs/job-memory.txt || status=$?
+          # The same two lines go on the run's summary page, so the peak is
+          # read there without opening the job.
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo '### Memory the job held'; echo; echo '```'; cat tmp/logs/job-memory.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
+
   cargo-cache-gate:
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: antimatter-vps-gate
@@ -661,6 +713,13 @@ jobs:
       # `cmd | tee` reports a red suite as green -- so GitHub's `bash -e`
       # stops the step on a failure before the floor is read. Every log is
       # uploaded as the `test-logs-*` artifact at the end of the job.
+      # THE LOCKFILE IS THE ONLY PLACE A VERSION IS WRITTEN: rust-fs-core
+      # is required as \`0\`, so the manifest never says which release the
+      # tests ran against, and Cargo.lock can sit behind one for weeks with
+      # every test green against it. This fails, naming the crate and both
+      # versions, when it is behind.
+      - name: Dependencies are the newest published release
+        run: bash scripts/check-dependencies.sh
       - name: unit tests (test-opt) with an executed-test floor
         run: |
           bash ../rust-fs-core/scripts/tier.sh --refuse-skips unit -- cargo test --profile test-opt --locked --lib
@@ -3763,7 +3822,7 @@ jobs:
         run: bash scripts/ci-verdict.sh windows
 
   ci-ok-gate:
-    needs: [readonly-file-name, test-linux-x64, test-linux-arm64, darwin-cross, windows-native-read-fixtures, windows-4kn-fixture, integration, changes, validate-mkfs-windows, cli, kernel, semver, interrupted-bootstrap, python-abi, python-volume-info-windows, op-sequence-chkdsk, interrupted-bootstrap-gate, python-abi-gate, python-volume-info-windows-gate, readonly-file-name-gate, test-linux-x64-gate, test-linux-arm64-gate, darwin-cross-gate, op-sequence-chkdsk-gate, windows-native-read-fixtures-gate, windows-4kn-fixture-gate, integration-gate, changes-gate, cli-gate, kernel-gate, semver-gate, validate-mkfs-windows-gate]
+    needs: [readonly-file-name, test-linux-x64, test-linux-arm64, darwin-cross, windows-native-read-fixtures, windows-4kn-fixture, integration, changes, validate-mkfs-windows, cli, kernel, semver, interrupted-bootstrap, python-abi, python-volume-info-windows, op-sequence-chkdsk, interrupted-bootstrap-gate, python-abi-gate, python-volume-info-windows-gate, readonly-file-name-gate, test-linux-x64-gate, test-linux-arm64-gate, darwin-cross-gate, op-sequence-chkdsk-gate, windows-native-read-fixtures-gate, windows-4kn-fixture-gate, integration-gate, changes-gate, cli-gate, kernel-gate, semver-gate, validate-mkfs-windows-gate, are-dependency-updated, are-dependency-updated-gate]
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && always()
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
@@ -3782,7 +3841,7 @@ jobs:
     name: ci-ok
     runs-on: ${{ needs.ci-ok-gate.outputs.runner || 'ubuntu-latest' }}
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && always()
-    needs: [readonly-file-name, test-linux-x64, test-linux-arm64, darwin-cross, windows-native-read-fixtures, windows-4kn-fixture, integration, changes, validate-mkfs-windows, cli, kernel, semver, interrupted-bootstrap, python-abi, python-volume-info-windows, op-sequence-chkdsk, interrupted-bootstrap-gate, python-abi-gate, python-volume-info-windows-gate, readonly-file-name-gate, test-linux-x64-gate, test-linux-arm64-gate, darwin-cross-gate, op-sequence-chkdsk-gate, windows-native-read-fixtures-gate, windows-4kn-fixture-gate, integration-gate, changes-gate, cli-gate, kernel-gate, semver-gate, validate-mkfs-windows-gate, ci-ok-gate]
+    needs: [readonly-file-name, test-linux-x64, test-linux-arm64, darwin-cross, windows-native-read-fixtures, windows-4kn-fixture, integration, changes, validate-mkfs-windows, cli, kernel, semver, interrupted-bootstrap, python-abi, python-volume-info-windows, op-sequence-chkdsk, interrupted-bootstrap-gate, python-abi-gate, python-volume-info-windows-gate, readonly-file-name-gate, test-linux-x64-gate, test-linux-arm64-gate, darwin-cross-gate, op-sequence-chkdsk-gate, windows-native-read-fixtures-gate, windows-4kn-fixture-gate, integration-gate, changes-gate, cli-gate, kernel-gate, semver-gate, validate-mkfs-windows-gate, ci-ok-gate, are-dependency-updated, are-dependency-updated-gate]
     steps:
       - uses: actions/checkout@v4
       - name: Check every gating job

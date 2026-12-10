@@ -181,12 +181,17 @@ tasks:
         --not-covered "windows-4kn-fixture: Windows 4Kn fixtures require Windows"
         --not-covered "validate-mkfs-windows-run: the Windows matrix requires Windows"
         --not-covered "cargo-cache: GitHub cache seeding, which builds but runs no test"
-        lint clippy test:logfile-oracle test:scripts test:pwsh-scripts test:unit
+        dependencies lint clippy test:logfile-oracle test:scripts test:pwsh-scripts test:unit
         test:repair-journal test:mkfs test:repair-plan-copy test:op-sequence-models
         test:op-sequence-oracle check:op-sequence-samples test:unit:debug build:darwin-cross
         test:readonly-file-name test:python-abi test:python-volume-info-windows
         test:interrupted-bootstrap test:ignored test:suite test:integration-oracles test:asan
         test:kernel test:staged-cli test:cli:host test:cli:oracle check:semver
+
+  dependencies:
+    desc: 'Cargo.lock holds the newest published release of each internal dependency, as are-dependency-updated checks'
+    cmds:
+      - bash scripts/check-dependencies.sh
 
   test:staged-cli:
     desc: Build and test the command-line tools from this checkout
