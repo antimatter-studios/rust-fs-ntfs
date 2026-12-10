@@ -297,7 +297,11 @@ jobs:
       contents: write
       id-token: write
       attestations: write
-    uses: antimatter-studios/rust-fs-core/.github/workflows/release-cli.yml@latest # a tag a release moves
+    uses: antimatter-studios/rust-fs-core/.github/workflows/release-cli.yml@01be7ff08f513a783fbf57040805ceca891e26de # latest + the commits after it
+      # PINNED TO A COMMIT, not a tag: this job holds id-token and attestations, and a job
+      # holding a token must not run whatever a tag points at today (tests/scripts/
+      # release-cli-from-core.sh refuses a tag or a moving ref here). The sibling
+      # scripts follow FS_CORE_REF (main); this pin is the workflow, not the checkout.
     with:
       core-ref: main
       toolchain: 1.95.0
