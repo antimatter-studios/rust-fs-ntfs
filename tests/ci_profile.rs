@@ -3065,14 +3065,18 @@ fn retries_a_transient_error(command: &str) -> bool {
 /// with no retry turns that one answer into a red job before any of the
 /// change under test has run. The checksum check that follows the download
 /// still guards what was fetched, so retrying is safe. This covers the
-/// installer script and any workflow that downloads a chore release itself.
+/// the user-space installer and any workflow that downloads a chore
+/// release itself.
 #[test]
 fn the_chore_download_retries_a_transient_server_error() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut sources = Vec::new();
-    let installer = root.join("scripts/ci-install-chore.sh");
-    if installer.exists() {
-        sources.push(installer);
+    // The workflow installer is rust-fs-core's action now. The user-space
+    // installer for a self-hosted runner still fetches the release itself,
+    // so it is what this guard reads here.
+    let user_tools = root.join("scripts/install-user-tools.sh");
+    if user_tools.exists() {
+        sources.push(user_tools);
     }
     for entry in std::fs::read_dir(root.join(".github/workflows")).expect("read .github/workflows")
     {
@@ -3082,7 +3086,8 @@ fn the_chore_download_retries_a_transient_server_error() {
     let mut bare = Vec::new();
     for path in &sources {
         let text = std::fs::read_to_string(path).expect("read a chore download source");
-        let is_installer = path.ends_with("scripts/ci-install-chore.sh");
+        let is_installer = path.ends_with("scripts/install-user-tools.sh")
+            || path.ends_with("scripts/ci-install-chore.sh");
         for command in curl_commands(&text) {
             if !is_installer && !command.contains("chore/releases/download") {
                 continue;
