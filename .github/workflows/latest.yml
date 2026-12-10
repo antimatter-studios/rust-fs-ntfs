@@ -16,22 +16,32 @@ permissions:
   contents: read
 
 jobs:
+  latest-gate:
+    runs-on: antimatter-vps-gate
+    timeout-minutes: 1
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+    steps:
+      - id: pick
+        run: runner-gate pick linux-x64
+
   latest:
-    runs-on: ubuntu-latest
+    needs: latest-gate
+    runs-on: ${{ needs.latest-gate.outputs.runner }}
     permissions:
       contents: write
     steps:
+      # The checkout comes first: it is the step that provides both scripts,
+      # and a job that pushes a ref runs only code fixed by commit, so the
+      # checkout is pinned and does not keep the token on disk.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       # WHAT THIS JOB HELD, memory and disk: the sampler outlives every
       # step, and the report at the end stops it.
       - name: Sample the memory the job holds
         run: scripts/job-memory.sh start
-      - name: Report what the job held
-        if: ${{ !cancelled() }}
-        run: bash scripts/report-peak-memory.sh
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-          persist-credentials: false
       - name: Move latest to the highest stable release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -54,3 +64,6 @@ jobs:
           git push --force origin refs/tags/latest ||
               { git push origin :refs/tags/latest && git push origin refs/tags/latest; }
           echo "latest now points at $newest ($want), was ${have:-nothing}"
+      - name: Report what the job held
+        if: ${{ !cancelled() }}
+        run: bash scripts/report-peak-memory.sh
