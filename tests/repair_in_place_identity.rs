@@ -47,6 +47,61 @@ fn device(size: usize, serial: u64) -> Memory {
     Memory(bytes)
 }
 
+/// A device that reads as NTFS with an empty root folder, so the look for
+/// hibernation shows there is no `hiberfil.sys` (#137): one 512-byte
+/// sector per cluster, 512-byte MFT records at cluster 1, and record 5,
+/// the root folder, holding an empty `$I30`.
+///
+/// It is no repaired volume: the audit that follows the last unit cannot
+/// read it as one. A repair that must reach that audit needs this, and a
+/// device no look can be made on is refused before anything is written.
+fn readable_device(size: usize, serial: u64) -> Memory {
+    let mut bytes = device(size, serial).0;
+    bytes[0x03..0x0B].copy_from_slice(b"NTFS    ");
+    bytes[0x0B..0x0D].copy_from_slice(&512u16.to_le_bytes());
+    bytes[0x0D] = 1;
+    bytes[0x28..0x30].copy_from_slice(&(size as u64 / 512).to_le_bytes());
+    bytes[0x30..0x38].copy_from_slice(&1u64.to_le_bytes());
+    bytes[0x38..0x40].copy_from_slice(&2u64.to_le_bytes());
+    bytes[0x40] = 0xF7; // -9: 512-byte MFT records
+    bytes[0x44] = 1; // one cluster per index block
+    let mut root = vec![0u8; 512];
+    root[0..4].copy_from_slice(b"FILE");
+    root[4..6].copy_from_slice(&0x30u16.to_le_bytes());
+    root[6..8].copy_from_slice(&2u16.to_le_bytes());
+    root[0x10..0x12].copy_from_slice(&1u16.to_le_bytes());
+    root[0x12..0x14].copy_from_slice(&1u16.to_le_bytes());
+    root[0x14..0x16].copy_from_slice(&0x38u16.to_le_bytes());
+    root[0x16..0x18].copy_from_slice(&3u16.to_le_bytes()); // in use, folder
+    root[0x18..0x1C].copy_from_slice(&0x8Cu32.to_le_bytes());
+    root[0x1C..0x20].copy_from_slice(&512u32.to_le_bytes());
+    let attr = 0x38;
+    root[attr..attr + 4].copy_from_slice(&0x90u32.to_le_bytes());
+    root[attr + 4..attr + 8].copy_from_slice(&0x50u32.to_le_bytes());
+    root[attr + 9] = 4; // "$I30"
+    root[attr + 0x0A..attr + 0x0C].copy_from_slice(&0x18u16.to_le_bytes());
+    root[attr + 0x0E..attr + 0x10].copy_from_slice(&1u16.to_le_bytes());
+    root[attr + 0x10..attr + 0x14].copy_from_slice(&0x30u32.to_le_bytes());
+    root[attr + 0x14..attr + 0x16].copy_from_slice(&0x20u16.to_le_bytes());
+    for (i, unit) in "$I30".encode_utf16().enumerate() {
+        root[attr + 0x18 + 2 * i..attr + 0x1A + 2 * i].copy_from_slice(&unit.to_le_bytes());
+    }
+    let value = attr + 0x20;
+    root[value + 4..value + 8].copy_from_slice(&512u32.to_le_bytes());
+    root[value + 8] = 1;
+    root[value + 0x10..value + 0x14].copy_from_slice(&0x10u32.to_le_bytes());
+    root[value + 0x14..value + 0x18].copy_from_slice(&0x20u32.to_le_bytes());
+    root[value + 0x18..value + 0x1C].copy_from_slice(&0x20u32.to_le_bytes());
+    let last = value + 0x20;
+    root[last + 8..last + 0x0A].copy_from_slice(&0x10u16.to_le_bytes());
+    root[last + 0x0C..last + 0x0E].copy_from_slice(&0x02u16.to_le_bytes());
+    root[attr + 0x50..attr + 0x54].copy_from_slice(&u32::MAX.to_le_bytes());
+    fs_ntfs::mft_io::apply_fixup_on_write(&mut root, 512).unwrap();
+    // Record 5, at cluster 1's MFT and five records on.
+    bytes[512 + 5 * 512..512 + 6 * 512].copy_from_slice(&root);
+    Memory(bytes)
+}
+
 fn write(offset: u64, before: &[u8], after: &[u8]) -> PlanUnit {
     PlanUnit {
         writes: vec![PlannedWrite {
@@ -101,6 +156,10 @@ fn is_identity_refusal(error: &InPlaceError) -> bool {
 
 #[test]
 fn an_apply_refuses_a_foreign_device_before_writing_the_device_or_the_journal() {
+    // The stand-in is not a volume any look for hibernation could read, and
+    // the plan's volume is checked before that look is made: a foreign
+    // device is refused as foreign, not as one Windows may be hibernated
+    // on, and the C ABI returns EINVAL for it.
     for (what, mut foreign) in foreign_devices() {
         let before = foreign.0.clone();
         let mut journal = Memory(Vec::new());
@@ -114,6 +173,8 @@ fn an_apply_refuses_a_foreign_device_before_writing_the_device_or_the_journal() 
 
 #[test]
 fn a_resume_refuses_a_foreign_device_wherever_the_journal_stopped() {
+    // As the apply: the stand-in is no volume a look for hibernation could
+    // read, and the plan's volume is checked before that look is refused.
     let plan = two_units();
     let header = header_record(&binding(&plan));
     let first = intent_record(0, &plan.units[0]);
@@ -161,11 +222,13 @@ fn a_resume_accepts_the_serial_the_plan_itself_left_on_the_device() {
         ("open, written", open, new.to_vec()),
         ("applied", applied, new.to_vec()),
     ] {
-        let mut device = device(SIZE, SERIAL);
+        // The look for hibernation reads this stand-in as NTFS and finds
+        // no `hiberfil.sys`, so the resume reaches the last unit; the
+        // audit that follows cannot read the stand-in as a repaired
+        // volume, so reaching it is what shows every unit was applied.
+        let mut device = readable_device(SIZE, SERIAL);
         device.0[SERIAL_AT..SERIAL_AT + 8].copy_from_slice(&held);
         let mut journal = Memory(journal);
-        // The audit that follows the last unit cannot read this stand-in
-        // as NTFS, so reaching it is what shows every unit was applied.
         match resume_in_place(&plan, SHA, &mut device, &mut journal) {
             Err(InPlaceError::Io(message)) => assert!(
                 message.starts_with("every unit applied"),
@@ -270,6 +333,10 @@ mod c_abi {
 
     #[test]
     fn a_c_abi_resume_refuses_a_foreign_device_as_einval() {
+        // The device is refused by its serial before the look for
+        // hibernation is made, as the C ABI's apply refuses the plan's
+        // source before that look: EINVAL, not the EIO a refused look
+        // gives.
         let files = files("foreign", SERIAL + 1);
         let before = held(&files);
         assert_eq!(resume(&files), -1);

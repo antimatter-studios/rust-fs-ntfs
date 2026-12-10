@@ -677,9 +677,11 @@ impl ApplyObserver for Unwatched {}
 /// file's SHA-256 `plan_sha256` and the plan's source bind the journal's
 /// header, which is appended, flushed and read back first.
 ///
-/// Before the header, a journal that already holds any byte is refused
-/// with [`InPlaceError::JournalNotEmpty`], and `device` is checked with
-/// [`check_device_identity`]; either refusal writes nothing.
+/// Before the header, `device` is checked with [`check_device_identity`]
+/// and refused with [`InPlaceError::Device`] if it is not the plan's
+/// volume, before the look for hibernation reads its root folder; and a
+/// journal that already holds any byte is refused with
+/// [`InPlaceError::JournalNotEmpty`]. Either refusal writes nothing.
 ///
 /// Then, for each unit in order:
 ///
@@ -749,6 +751,13 @@ pub fn apply_in_place_observed<D: BlockIo + ?Sized, J: BlockIo + ?Sized>(
     journal: &mut J,
     observer: &mut dyn ApplyObserver,
 ) -> Result<CheckReport, InPlaceError> {
+    // The plan's volume first. Another device is refused by its size or
+    // serial before the look for hibernation reads its root folder, as the
+    // C ABI's apply refuses it before that look (the check of the
+    // plan's source in `fs_ntfs_repair_apply_in_place`), so a foreign
+    // volume is refused as foreign rather than as one Windows may be
+    // hibernated on.
+    check_device_identity(plan, device).map_err(InPlaceError::Device)?;
     refuse_hibernated(plan, device)?;
     let binding = JournalBinding {
         plan_sha256,
@@ -759,7 +768,6 @@ pub fn apply_in_place_observed<D: BlockIo + ?Sized, J: BlockIo + ?Sized>(
     if length != 0 {
         return Err(InPlaceError::JournalNotEmpty { length });
     }
-    check_device_identity(plan, device).map_err(InPlaceError::Device)?;
     let mut at = 0u64;
     append_durably(journal, &mut at, &header_record(&binding), None)?;
     let mut done = ApplyProgress::of(plan);
@@ -813,7 +821,10 @@ pub fn apply_in_place_observed<D: BlockIo + ?Sized, J: BlockIo + ?Sized>(
 /// must be the plan's, so another volume holding the same bytes in the
 /// plan's ranges is refused. Where the plan itself writes the serial, the
 /// device may hold what the applied units left there, and for each byte
-/// the open unit writes, its preimage or redo.
+/// the open unit writes, its preimage or redo. That check is made
+/// before the look for hibernation is acted on, as the apply makes it
+/// before that look, so a foreign device is refused as foreign even
+/// where its root folder cannot be read.
 ///
 /// A journal holding no whole record is started again from its header.
 /// The record appended over a torn one is always the record that was torn,
@@ -886,12 +897,16 @@ pub fn resume_in_place_observed<D: BlockIo + ?Sized, J: BlockIo + ?Sized>(
             }));
         }
     }
+    let applied = stopped.applied as usize;
+    let open = stopped.open.map(|o| o as usize);
+    // The plan's volume before this refusal is acted on, as the apply
+    // checks it before the look: another device is refused by its size or
+    // serial, so that a foreign volume is refused as foreign rather than
+    // as one Windows may be hibernated on.
+    check_resumed_identity(plan, device, applied, open).map_err(InPlaceError::Device)?;
     if let (Some(refusal), None, 0) = (&unreadable, stopped.open, stopped.applied) {
         return Err(InPlaceError::Io(refusal.to_string()));
     }
-    let applied = stopped.applied as usize;
-    let open = stopped.open.map(|o| o as usize);
-    check_resumed_identity(plan, device, applied, open).map_err(InPlaceError::Device)?;
     let mut at = read.torn.map_or(length as u64, |t| t.offset);
     if read.records.is_empty() {
         at = 0;
