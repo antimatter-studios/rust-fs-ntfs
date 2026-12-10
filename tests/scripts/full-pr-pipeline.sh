@@ -169,7 +169,10 @@ for mutation in ("missing-trigger", "path-filter", "branch-filter", "job-gate", 
     elif mutation == "missing-darwin":
         jobs.pop("darwin-cross")
     elif mutation == "missing-darwin-build":
-        jobs["darwin-cross"]["steps"][-1]["run"] = "echo no build"
+        # The build step by what it runs: the memory report, not the build, is last.
+        build = next(step for step in jobs["darwin-cross"]["steps"]
+                     if step.get("run") == "cargo build --locked --release --lib --target aarch64-apple-darwin")
+        build["run"] = "echo no build"
     elif mutation == "ungated-darwin":
         jobs["ci-ok"]["needs"].remove("darwin-cross")
     try:

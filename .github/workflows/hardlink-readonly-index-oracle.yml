@@ -35,6 +35,9 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       - name: Reproduce the completed capture red and check native lifecycle controls
         shell: pwsh
         run: ./tests/scripts/hardlink-capture-lifecycle-controls.ps1
@@ -73,3 +76,7 @@ jobs:
             test ! -e "tmp/hardlink-oracle/$s.img"
           done
           test ! -e tmp/hardlink-oracle/hardlink-oracle.vhd
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: scripts/job-memory.sh report 4096

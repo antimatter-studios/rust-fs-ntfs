@@ -59,6 +59,9 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       - name: C toolchain for the gated runner
         if: runner.environment == 'self-hosted'
         run: bash scripts/apt-ubuntu.sh build-essential
@@ -123,3 +126,7 @@ jobs:
             tmp/logs/op-sequence-explorer.log
           if-no-files-found: error
           retention-days: 90
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: scripts/job-memory.sh report 4096

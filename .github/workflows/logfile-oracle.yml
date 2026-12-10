@@ -70,6 +70,9 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       - name: Capture
         shell: pwsh
         run: >-
@@ -89,6 +92,10 @@ jobs:
           path: logfile-oracle/
           if-no-files-found: error
           retention-days: 30
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: scripts/job-memory.sh report 4096
 
   classify-gate:
     needs: capture
@@ -107,6 +114,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       - name: C toolchain for the gated runner
         if: runner.environment == 'self-hosted'
         run: bash scripts/apt-ubuntu.sh build-essential
@@ -129,3 +139,7 @@ jobs:
           path: logfile-oracle/classification.tsv
           if-no-files-found: error
           retention-days: 30
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: scripts/job-memory.sh report 4096

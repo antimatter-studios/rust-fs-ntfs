@@ -62,6 +62,9 @@ jobs:
     runs-on: ${{ needs.verify-tag-gate.outputs.runner }}
     steps:
       - uses: actions/checkout@v4
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       - name: C toolchain for the gated runner
         if: runner.environment == 'self-hosted'
         run: bash scripts/apt-ubuntu.sh build-essential
@@ -76,6 +79,10 @@ jobs:
             exit 1
           fi
           echo "tag and Cargo.toml agree on $crate_ver"
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: scripts/job-memory.sh report 4096
 
   # THE BRANCH GATE, UNMODIFIED. What stood here was a copy of it: the
   # Windows-authored fixture build and its artifact, the full Rust suite, and
@@ -124,6 +131,9 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       # jq reads the checksum crates.io serves for this version, below.
       - name: C toolchain for the gated runner
         if: runner.environment == 'self-hosted'
@@ -261,6 +271,10 @@ jobs:
         if: steps.published.outputs.already != 'true'
         with:
           subject-path: target/package/*.crate
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: scripts/job-memory.sh report 4096
 
   # ---------------------------------------------------------------------------
   # The command-line tools as a downloadable tarball, so they can be

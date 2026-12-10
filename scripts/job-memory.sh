@@ -10,6 +10,13 @@
 #
 #   memory: limit 4096 MiB; held at most 2104 MiB (anon 1980, shmem 12, kernel 112), sampled every 2 s
 #   memory: cgroup peak 4096 MiB including reclaimable page cache; 0 OOM kills, 3 times at the limit
+#   disk: read 812 MiB (851443712 bytes); wrote 3104 MiB (3254779904 bytes); workspace 2950 MiB (3093299200 bytes)
+#
+# The disk line is the job's I/O from its cgroup's io.stat, summed over every
+# device (#642, #700). cgroup v2 keeps no peak for I/O: io.stat counts every
+# byte since the cgroup was made, which for a job's own cgroup is the job, so
+# it is a total, not a peak. The workspace is GITHUB_WORKSPACE's size at the
+# end. Either one reads "unknown" where it cannot be measured, never a failure.
 #
 # "Held" is what the kernel cannot give back by dropping cache: anonymous
 # memory, shmem and the kernel's own. QEMU's guest RAM is anonymous, so it
@@ -37,7 +44,7 @@ cgroup_dir() {
         return
     fi
     local path
-    path="$(awk -F: '$1 == "0" { print $3; exit }' /proc/self/cgroup 2>/dev/null)"
+    path="$(awk -F: '$1 == "0" { print $3; exit }' /proc/self/cgroup 2>/dev/null || true)"
     printf '/sys/fs/cgroup%s\n' "$path"
 }
 
@@ -58,6 +65,31 @@ held() {
 }
 
 mib() { echo $((($1 + 1023) / 1024)); }
+
+# "N MiB (N bytes)", or "unknown" when $1 is not a number.
+bytes_shown() {
+    case "$1" in '' | *[!0-9]*) echo unknown ;; *) echo "$(($1 / 1048576)) MiB ($1 bytes)" ;; esac
+}
+
+# One line: what cgroup $1 read and wrote, and the workspace's size.
+disk_line() {
+    local dir="$1" io field read="" written="" workspace="" kib
+    if io="$(cat "$dir/io.stat" 2>/dev/null)"; then
+        read=0 written=0
+        for field in $io; do
+            case "$field" in
+            rbytes=*) read=$((read + ${field#rbytes=})) ;;
+            wbytes=*) written=$((written + ${field#wbytes=})) ;;
+            esac
+        done
+    fi
+    if [ -n "${GITHUB_WORKSPACE:-}" ] && [ -d "$GITHUB_WORKSPACE" ]; then
+        # -k, not GNU's -b: macOS's du has no -b. KiB in both, times 1024.
+        kib="$(du -sk "$GITHUB_WORKSPACE" 2>/dev/null | cut -f1)" || kib=
+        case "$kib" in '' | *[!0-9]*) ;; *) workspace="$((kib * 1024))" ;; esac
+    fi
+    echo "disk: read $(bytes_shown "$read"); wrote $(bytes_shown "$written"); workspace $(bytes_shown "$workspace")"
+}
 
 case "${1:-}" in
 start)
@@ -113,8 +145,10 @@ report)
         fi
         kill -TERM "$pid" 2>/dev/null || true
     fi
+    disk="$(disk_line "$dir")"
     if [ ! -r "$dir/memory.stat" ]; then
         echo "memory: no cgroup v2 memory figures at $dir; the job's memory is unknown"
+        echo "$disk"
         exit 0
     fi
     # One last sample, so a job shorter than the interval is still measured.
@@ -139,10 +173,11 @@ report)
     peak_line="memory: cgroup peak $shown_peak including reclaimable page cache; ${oom_kills:-0} OOM kills, ${at_max:-0} times at the limit"
     echo "$held_line"
     echo "$peak_line"
-    # The run's summary page carries the same two lines, so the peak is read
+    echo "$disk"
+    # The run's summary page carries the same three lines, so the peak is read
     # there without opening the job.
     if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-        printf '### Memory the job held\n\n```\n%s\n%s\n```\n' "$held_line" "$peak_line" >>"$GITHUB_STEP_SUMMARY"
+        printf '### Memory the job held\n\n```\n%s\n%s\n%s\n```\n' "$held_line" "$peak_line" "$disk" >>"$GITHUB_STEP_SUMMARY"
     fi
     status=0
     if [ "${oom_kills:-0}" -gt 0 ]; then

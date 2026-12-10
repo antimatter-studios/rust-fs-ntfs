@@ -35,6 +35,9 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       - name: Check out rust-fs-core at the sibling pin
         shell: bash
         run: |
@@ -60,6 +63,10 @@ jobs:
             security-descriptor-zero-flag.bin
             tmp/logs/unit.log
           if-no-files-found: error
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: scripts/job-memory.sh report 4096
 
   acl-show-oracle-gate:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
@@ -78,6 +85,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.95.0
@@ -120,6 +130,10 @@ jobs:
             tmp/acl-oracle/*.json
             tmp/acl-catalog-oracle/*.json
           if-no-files-found: error
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: scripts/job-memory.sh report 4096
 
   filename-fields-capture-gate:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
@@ -142,6 +156,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.95.0
@@ -211,3 +228,7 @@ jobs:
             Remove-Item -LiteralPath "test-disks/ntfs-fn-fields-step$step.img" -Force -ErrorAction SilentlyContinue
             if (Test-Path -LiteralPath "test-disks/ntfs-fn-fields-step$step.img") { throw "step $step image survived cleanup" }
           }
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: scripts/job-memory.sh report 4096
