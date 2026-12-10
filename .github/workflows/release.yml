@@ -83,14 +83,14 @@ jobs:
   # free to drift from ci.yml's. On a tag the tree has already passed ci.yml
   # on main, so the re-test is the one definition, and it runs every one of
   # those jobs including the Windows legs.
-  gate:
-    name: branch gate
+  ci:
+    name: branch CI
     needs: verify-tag
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     uses: ./.github/workflows/ci.yml
 
   crates-publish-gate:
-    needs: gate
+    needs: ci
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
@@ -108,7 +108,7 @@ jobs:
   # ---------------------------------------------------------------------------
   crates-publish:
     name: publish to crates.io
-    needs: [gate, crates-publish-gate]
+    needs: [ci, crates-publish-gate]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ${{ needs.crates-publish-gate.outputs.runner }}
     environment: release
@@ -291,7 +291,7 @@ jobs:
   # ---------------------------------------------------------------------------
   cli:
     name: the command-line tools
-    needs: gate
+    needs: ci
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
