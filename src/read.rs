@@ -70,11 +70,9 @@ pub fn resolve_path<T: BlockIo + ?Sized>(io: &mut T, path: &str) -> Result<u64, 
             _ => {}
         }
 
-        if record_number == ROOT_RECORD_NUMBER && component == EXTEND_NAME {
-            if let Some(extend) = system_extend_record(io) {
-                record_number = extend;
-                continue;
-            }
+        if let Some(system) = system_record_in_root(io, record_number, component) {
+            record_number = system;
+            continue;
         }
 
         let (_, dir_bytes) = read_directory_record_io(io, record_number)?;
@@ -102,6 +100,24 @@ const EXTEND_NAME: &str = "$Extend";
 /// exactly so, goes to record 11 when that record is the in-use directory
 /// named `$Extend` in the root, and to the name lookup otherwise (a
 /// volume older than NTFS 3.0 has no `$Extend`).
+///
+/// Every reader that walks a path asks this before its name lookup: the
+/// writer's [`resolve_path`], and the checker's own directory walk in
+/// `fsck::check_quota_usage`, which reads the index blocks itself rather
+/// than through the writer.
+pub(crate) fn system_record_in_root<T: BlockIo + ?Sized>(
+    io: &mut T,
+    record_number: u64,
+    component: &str,
+) -> Option<u64> {
+    if record_number == ROOT_RECORD_NUMBER && component == EXTEND_NAME {
+        return system_extend_record(io);
+    }
+    None
+}
+
+/// [`system_record_in_root`] for `$Extend` itself: record 11 when that record
+/// is the in-use directory named `$Extend` in the root, and `None` otherwise.
 fn system_extend_record<T: BlockIo + ?Sized>(io: &mut T) -> Option<u64> {
     let record_number = u64::from(crate::mkfs::rec::EXTEND);
     let (_, record) = read_mft_record_io(io, record_number).ok()?;

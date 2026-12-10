@@ -1892,6 +1892,14 @@ fn check_quota_usage<T: FsckIo>(
     let upcase = crate::upcase::UpcaseTable::load_io(io)?;
     let mut quota_rec = crate::read::ROOT_RECORD_NUMBER;
     for component in QUOTA_PATH.trim_start_matches('/').split('/') {
+        // `$Extend` is record 11, not whatever the root's case-insensitive
+        // index lists first: a regular file named `$EXTEND` can sort ahead of
+        // it (#1509). The rest are looked up by name in the checker's own
+        // reader, which validates the index blocks the writer's does not.
+        if let Some(extend) = crate::read::system_record_in_root(io, quota_rec, component) {
+            quota_rec = extend;
+            continue;
+        }
         let wanted: Vec<_> = component.encode_utf16().collect();
         let mut child = None;
         visit_directory_index_for_check(io, quota_rec, |reference, name| {
