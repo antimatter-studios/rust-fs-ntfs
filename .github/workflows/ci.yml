@@ -2296,8 +2296,18 @@ jobs:
       # images stay on disk. Pin the worker count on runners with more CPUs.
       - name: Test scratch images on a tmpfs
         run: |
+          set -euo pipefail
+          # A MACHINE THAT IS STILL RUNNING STARTS EMPTY, and one that is not
+          # gets a fresh mount: the scratch is scratch, and a booted runner's
+          # leftovers are what filled it. 2 GiB, not 1: run 48543224685 ran
+          # out of space mid-suite in replay_mirror_second_cut with 1 GiB and
+          # four workers, and the copies there are the interrupted images
+          # beside the fixtures. It stays a tmpfs (the job has 4 GiB) so the
+          # data is dumped with the machine, and the worker count stays at 4.
           sudo mkdir -p /mnt/fs-ntfs-test-scratch
-          sudo mount -t tmpfs -o size=1g,mode=1777 fs-ntfs-test-scratch /mnt/fs-ntfs-test-scratch
+          mountpoint -q /mnt/fs-ntfs-test-scratch ||
+            sudo mount -t tmpfs -o size=2g,mode=1777 fs-ntfs-test-scratch /mnt/fs-ntfs-test-scratch
+          sudo find /mnt/fs-ntfs-test-scratch -mindepth 1 -delete
           echo "FS_NTFS_TEST_SCRATCH=/mnt/fs-ntfs-test-scratch" >> "$GITHUB_ENV"
           echo "RUST_TEST_THREADS=4" >> "$GITHUB_ENV"
       - name: known defects (the ignored tests)
