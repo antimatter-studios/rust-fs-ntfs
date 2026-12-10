@@ -66,7 +66,13 @@ vars:
   # QEMU guest, scripts/local-vm.py, arrived in v4.4.0; the vm:* tasks below
   # run it in place). Anything that caches on this ref keys on the commit
   # `latest` resolves to, never on the word.
-  HARNESS_REF: latest
+  # latest is fs-windows-test-harness v4.8.0, whose sshd_config says
+  # `AllowUsers fswth`, and every matrix step here connects as ${USERNAME}
+  # (runneradmin) -- so the LAST of the 21 scenarios fails its SSH
+  # preflight with "Permission denied (publickey)" after the other 20 have
+  # passed (ntfs main, run 48391338993). v4.3.0 is the tag this repository
+  # is meant to run, as the comment above it says (#403).
+  HARNESS_REF: v4.3.0
 
   # The Linux test VM (fs-linux-test-harness): where Linux's own ntfs3
   # mounts what this crate writes, `chore test:kernel` (#486). Not a cargo
@@ -767,22 +773,17 @@ tasks:
 
   check:ci-gate:
     desc: ci-ok needs every gating job in ci.yml, and .github-guard requires ci-ok alone
-    # rust-fs-core's ci-gate, run in place (#409). Three jobs are
-    # declared non-gating, and each has to carry `if:` or
-    # `continue-on-error:` for the declaration to be accepted:
-    #   asan                  advisory by decision, so not in ci-ok's needs;
-    #   box-cache             main-only cache maintenance, never a queue dependency;
-    #   validate-mkfs-windows `if: always()` so it can turn a skipped
-    #                         Windows run into a verdict; it IS in ci-ok's
-    #                         needs, and declaring it says that its condition
-    #                         is deliberate rather than a job quietly skipped.
-    # Each of them has a `<job>-gate` that picks its runner and carries the same
-    # condition, so each gate is declared too: asan-gate, box-cache-gate,
-    # validate-mkfs-windows-gate, and ci-ok-gate (`if: always()`, in ci-ok's needs
-    # because ci-ok takes its runner from it).
-    # A job added to ci.yml goes into ci-ok's needs, or here with a reason.
+    # rust-fs-core's ci-gate, run in place (#409).
+    #
+    # WHICH JOBS MAY BE SKIPPED IS DECLARED IN ci.yml, in its top-level
+    # `CI_GATE_NON_GATING` env, and NOT here. ci-gate reads that env as CI
+    # inherits it; a value on this task's command line is a process override
+    # that takes precedence over it, so a declaration living only here passes
+    # locally and fails every pull request -- which is what happened. The
+    # reasons for each name are beside that declaration; a job added to ci.yml
+    # goes into ci-ok's needs, or into that declaration with a reason.
     cmds:
-      - "CI_GATE_NON_GATING='asan asan-gate box-cache box-cache-gate validate-mkfs-windows validate-mkfs-windows-gate ci-ok-gate' bash scripts/check-ready-ci-gate.sh"
+      - bash scripts/check-ready-ci-gate.sh
 
   build:
     desc: Debug build
