@@ -4230,7 +4230,8 @@ fn an_in_place_repair_makes_each_unit_durable_in_the_journal_before_writing_it()
     // plan, one unit at a time, and must be exactly what reached the pair.
     // After the last unit's applied record, the audit (#941) reads the
     // device and does nothing else: no write and no sync on either side.
-    // Before the journal's header, the look for hibernation does the same.
+    // Before the journal's header, the device's identity check and the
+    // look for hibernation read the device, and do nothing else.
     use fs_ntfs::repair_journal::apply_in_place;
     use IoEvent::{Read, Sync, Write};
     const J: bool = true;
@@ -4242,8 +4243,7 @@ fn an_in_place_repair_makes_each_unit_durable_in_the_journal_before_writing_it()
         apply_in_place(&loaded, plan_sha256, &mut device, &mut journal)
             .unwrap_or_else(|e| panic!("{k}: in-place repair: {e}"));
 
-        // The device's identity is read before the journal is written.
-        let mut want = vec![(D, Read), (J, Write), (J, Sync), (J, Read)];
+        let mut want = vec![(J, Write), (J, Sync), (J, Read)];
         for unit in &loaded.units {
             let n = unit.writes.len();
             want.extend(std::iter::repeat_n((D, Read), n));
@@ -4254,15 +4254,25 @@ fn an_in_place_repair_makes_each_unit_durable_in_the_journal_before_writing_it()
             want.extend([(J, Write), (J, Sync)]);
         }
         let got = log.borrow().clone();
-        // The look for hibernation reads the device before anything is
-        // written, and does nothing else.
-        let look = got.iter().take_while(|&&e| e == (D, Read)).count();
-        let got = &got[look..];
+        // The device's identity is read and the look for hibernation reads
+        // it again before anything is written, and neither does anything
+        // else. Both are device reads, and the identity is the first of
+        // them.
+        let header = got
+            .iter()
+            .position(|&e| e == (J, Write))
+            .expect("the journal's header is written");
+        assert!(
+            header > 1 && got[..header].iter().all(|&e| e == (D, Read)),
+            "{k}: the {header} events before the journal's header are not the identity \
+             check's read and the look's"
+        );
+        let got = &got[header..];
         let first = got.iter().zip(&want).position(|(a, b)| a != b);
         assert!(
             got.len() > want.len() && got[..want.len()] == want[..],
-            "{k}: after the look for hibernation, {} events reached the device and journal, \
-             the units' {} expected first and \
+            "{k}: after the reads before the journal's header, {} events reached the device and \
+             journal, the units' {} expected first and \
              the audit's after them; first difference at event {first:?}",
             got.len(),
             want.len()
