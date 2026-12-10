@@ -40,6 +40,11 @@ on:
 permissions:
   contents: read
 
+# Every package install runs through core's one script, with the
+# escalation this runner needs.
+env:
+  CI_APT_WRAPPER: sudo
+
 jobs:
 
   verify-tag-gate:
@@ -65,9 +70,6 @@ jobs:
       - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
-      - name: C toolchain for the gated runner
-        if: runner.environment == 'self-hosted'
-        run: bash scripts/apt-ubuntu.sh build-essential
       - name: verify tag matches Cargo.toml version
         shell: bash
         run: |
@@ -134,10 +136,6 @@ jobs:
       - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
-      # jq reads the checksum crates.io serves for this version, below.
-      - name: C toolchain for the gated runner
-        if: runner.environment == 'self-hosted'
-        run: bash scripts/apt-ubuntu.sh build-essential jq
       - name: check out sibling repos
         # Replaces `submodules: recursive`. The pins live in chores.yml,
         # so CI and a developer's machine read the same declaration
@@ -183,6 +181,10 @@ jobs:
             git clone --quiet --depth 1 --branch "$harness_ref" \
               https://github.com/antimatter-studios/fs-windows-test-harness.git ../fs-windows-test-harness
           fi
+      # jq reads the checksum crates.io serves for this version, below.
+      - name: C toolchain for the gated runner
+        if: runner.environment == 'self-hosted'
+        run: bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential jq
       - name: Install Rust
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable, 2026-09-27
         with:
