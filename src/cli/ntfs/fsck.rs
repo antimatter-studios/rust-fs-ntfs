@@ -850,6 +850,11 @@ fn apply_in_place(
             "{name}: interrupted: stopped after {applied} of {units} units, each finished; \
              --apply '{plan_name}' --in-place --resume --journal '{journal_name}' finishes it"
         )),
+        InPlaceError::Device(
+            e @ (PlanSourceError::DeviceSize { .. } | PlanSourceError::DeviceSerial { .. }),
+        ) => failed(format!(
+            "{name}: refused for plan '{plan_name}', nothing written: {e}"
+        )),
         e => failed(format!(
             "{name}: in-place repair stopped: {e}; the journal '{journal_name}' holds how far \
              it got"

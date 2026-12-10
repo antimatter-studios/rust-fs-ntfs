@@ -750,11 +750,15 @@ fn read_error(path: &str, e: Error) -> CliError {
 /// A namespace verb's error: a refusal the volume's current state gives it
 /// -- a name that is not there, a name already taken, a part of the path
 /// that is not a directory, a directory that is not empty -- is the CLI
-/// contract's exit 4, `refused` (EXIT_REFUSED); every other error is
-/// [`ntfs_error`]'s exit 1.
+/// contract's exit 4, `refused` (EXIT_REFUSED), a missing name keeping the
+/// `not_found` kind; every other error is [`ntfs_error`]'s exit 1.
 fn state_error(path: &str, e: Error) -> CliError {
     match e.kind() {
-        Kind::NotFound | Kind::Exists | Kind::NotDirectory | Kind::NotEmpty => {
+        // Still the `not_found` kind, as rust-fs-core's contract asks of a
+        // verb that gives a missing path another status (#1462).
+        Kind::NotFound => CliError::not_found(format!("{path}: {e}"))
+            .with_code(fs_core::cli::output::EXIT_REFUSED),
+        Kind::Exists | Kind::NotDirectory | Kind::NotEmpty => {
             CliError::refused_by_state(format!("{path}: {e}"))
         }
         _ => ntfs_error(path, e),

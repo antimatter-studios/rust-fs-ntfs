@@ -128,6 +128,11 @@ pub enum ReadFailure {
 pub trait RescueSource {
     /// The source's length in bytes.
     fn size(&self) -> u64;
+    /// The logical sector size a block device reports, which the scan then
+    /// works in. `None` for a source that is not a device, an image file.
+    fn logical_sector_size(&self) -> Option<u32> {
+        None
+    }
     /// Fill `buf` from `offset`. On failure the contents of `buf` are not
     /// to be trusted, even where the source wrote some of it.
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), ReadFailure>;
@@ -137,6 +142,7 @@ pub trait RescueSource {
 pub struct FileSource {
     file: File,
     size: u64,
+    logical: Option<u32>,
 }
 
 impl FileSource {
@@ -148,8 +154,63 @@ impl FileSource {
         let size = file
             .seek(SeekFrom::End(0))
             .map_err(|e| format!("measure '{}': {e}", path.display()))?;
-        Ok(Self { file, size })
+        let logical = device_sector_size(&file)
+            .map_err(|e| format!("read the sector size of '{}': {e}", path.display()))?;
+        Ok(Self {
+            file,
+            size,
+            logical,
+        })
     }
+
+    /// Fill `buf` from `offset` with one positioned read of the file.
+    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.read_exact(buf)
+    }
+}
+
+/// The logical sector size the operating system reports for `file` when it is
+/// a block device (or, on macOS, a raw disk), else `None`. A block device
+/// that will not report one is an error: guessing 512 on a 4096-byte device
+/// would record healthy sectors as lost. Only Linux, Android and macOS are
+/// asked; elsewhere the answer is always `None`.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn device_sector_size(file: &File) -> io::Result<Option<u32>> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::FileTypeExt;
+
+    // Linux: BLKSSZGET, as the libc crate declares it, writes an int.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let request = libc::BLKSSZGET;
+    // macOS <sys/disk.h>: DKIOCGETBLOCKSIZE is _IOR('d', 24, uint32_t).
+    #[cfg(target_os = "macos")]
+    let request: libc::c_ulong = 0x4004_6418;
+
+    let kind = file.metadata()?.file_type();
+    // Linux's BLKSSZGET is a block device's; macOS answers for the raw
+    // character device (/dev/rdiskN) too.
+    let raw_disk = cfg!(target_os = "macos") && kind.is_char_device();
+    if !kind.is_block_device() && !raw_disk {
+        return Ok(None);
+    }
+    let mut size: u32 = 0;
+    // SAFETY: the descriptor is open for the call, and the request writes
+    // one 32-bit integer to the pointer given.
+    if unsafe { libc::ioctl(file.as_raw_fd(), request, &mut size as *mut u32) } != 0 {
+        let error = io::Error::last_os_error();
+        // A character device that is not a disk does not know the request.
+        if raw_disk && error.raw_os_error() == Some(libc::ENOTTY) {
+            return Ok(None);
+        }
+        return Err(error);
+    }
+    Ok(Some(size))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+fn device_sector_size(_file: &File) -> io::Result<Option<u32>> {
+    Ok(None)
 }
 
 impl RescueSource for FileSource {
@@ -157,11 +218,26 @@ impl RescueSource for FileSource {
         self.size
     }
 
+    fn logical_sector_size(&self) -> Option<u32> {
+        self.logical
+    }
+
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), ReadFailure> {
-        let read = self
-            .file
-            .seek(SeekFrom::Start(offset))
-            .and_then(|_| self.file.read_exact(buf));
+        // A raw device refuses a read that is not whole sectors, and the
+        // layout reads (an MFT record is 1024 bytes) need not be: read the
+        // sectors around such a span and copy the span out.
+        let sector = u64::from(self.logical.unwrap_or(1).max(1));
+        let end = offset + buf.len() as u64;
+        let first = offset - offset % sector;
+        let read = if first == offset && end.is_multiple_of(sector) {
+            self.read_exact_at(offset, buf)
+        } else {
+            let mut whole = vec![0u8; (end.next_multiple_of(sector) - first) as usize];
+            self.read_exact_at(first, &mut whole).map(|()| {
+                let from = (offset - first) as usize;
+                buf.copy_from_slice(&whole[from..from + buf.len()]);
+            })
+        };
         read.map_err(|e| {
             let what = format!("read {} bytes at {offset}: {e}", buf.len());
             if is_media_error(&e) {
@@ -198,8 +274,10 @@ fn is_media_error(e: &io::Error) -> bool {
 pub struct ScanOptions {
     /// The unit a failed bulk read is retried in, and the granularity of an
     /// unreadable span: a power of two from 512 to 4096. `None` follows the
-    /// source: an NTFS boot sector's bytes per sector, else 512. A size given
-    /// for a source whose boot sector names another is refused.
+    /// source: a block device's logical sector size, else an NTFS boot
+    /// sector's bytes per sector, else 512. A size given for a source whose
+    /// device or boot sector names another is refused, and so is a boot
+    /// sector that disagrees with the device.
     pub sector_size: Option<u32>,
     /// Bytes per bulk read: a whole number of sectors, at most 64 MiB.
     pub chunk_size: usize,
@@ -215,17 +293,36 @@ impl Default for ScanOptions {
 }
 
 impl ScanOptions {
-    /// The sector size a scan works in: `boot`, the bytes per sector the
-    /// source's boot sector names, which a given size must match; else the
-    /// given size; else `otherwise`. The chunk size is checked against it.
-    fn sector(&self, boot: Option<u32>, otherwise: u32) -> Result<u32, String> {
-        let sector = match (self.sector_size, boot) {
+    /// The sector size a scan works in: `device`, the logical sector size a
+    /// block device reports, which a boot sector and a given size must both
+    /// match; else `boot`, the bytes per sector the source's boot sector
+    /// names, which a given size must match; else the given size; else
+    /// `otherwise`. The chunk size is checked against it.
+    fn sector(
+        &self,
+        device: Option<u32>,
+        boot: Option<u32>,
+        otherwise: u32,
+    ) -> Result<u32, String> {
+        if let Some(device) = device {
+            if let Some(boot) = boot.filter(|&boot| boot != device) {
+                return Err(format!(
+                    "the boot sector names {boot} bytes per sector, but the device reports {device}"
+                ));
+            }
+            if let Some(given) = self.sector_size.filter(|&given| given != device) {
+                return Err(format!(
+                    "the sector size {given} is not the {device} bytes per sector the device reports"
+                ));
+            }
+        }
+        let sector = match (self.sector_size, boot.or(device)) {
             (Some(given), Some(boot)) if given != boot => {
                 return Err(format!(
                 "the sector size {given} is not the {boot} bytes per sector the boot sector names"
             ))
             }
-            (given, boot) => boot.or(given).unwrap_or(otherwise),
+            (given, named) => named.or(given).unwrap_or(otherwise),
         };
         self.validate(sector)?;
         Ok(sector)
@@ -305,7 +402,8 @@ pub fn scan_to_new_archive<S: RescueSource + ?Sized>(
     if size == 0 {
         return Err(EMPTY_SOURCE.into());
     }
-    options.sector(boot_sector_size(source, size), DEFAULT_SECTOR)?;
+    let device = source.logical_sector_size();
+    options.sector(device, boot_sector_size(source, size), DEFAULT_SECTOR)?;
     let mut out = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -340,6 +438,7 @@ fn scan_into<S: RescueSource + ?Sized>(
     }
     let boot = read_boot_sector(source, size);
     let sector = options.sector(
+        source.logical_sector_size(),
         boot.as_ref().and_then(|boot| sector_size_from_boot(boot)),
         DEFAULT_SECTOR,
     )?;
@@ -403,7 +502,14 @@ fn resume_into<S: RescueSource + ?Sized>(
             contents.source_size
         ));
     }
-    let sector = options.sector(None, contents.sector_size)?;
+    let device = source.logical_sector_size();
+    if let Some(device) = device.filter(|&device| device != contents.sector_size) {
+        return Err(format!(
+            "the archive was scanned in {}-byte sectors, but the device reports {device}",
+            contents.sector_size
+        ));
+    }
+    let sector = options.sector(device, None, contents.sector_size)?;
     if contents.sector_size != sector {
         return Err(format!(
             "the archive was scanned in {}-byte sectors, not {sector}",
@@ -424,6 +530,7 @@ fn resume_into<S: RescueSource + ?Sized>(
     };
     let boot = read_boot_sector(&mut retained, size);
     let source_sector = options.sector(
+        device,
         boot.as_ref().and_then(|boot| sector_size_from_boot(boot)),
         sector,
     )?;
@@ -559,6 +666,10 @@ impl<S: RescueSource + ?Sized> RescueSource for Archived<'_, S> {
         self.source.size()
     }
 
+    fn logical_sector_size(&self) -> Option<u32> {
+        self.source.logical_sector_size()
+    }
+
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), ReadFailure> {
         let end = offset + buf.len() as u64;
         let mut at = offset;
@@ -628,12 +739,14 @@ fn boot_sector_size<S: RescueSource + ?Sized>(source: &mut S, size: u64) -> Opti
 }
 
 fn read_boot_sector<S: RescueSource + ?Sized>(source: &mut S, size: u64) -> Option<[u8; 512]> {
-    let mut boot = [0u8; 512];
-    if size < boot.len() as u64 {
+    // A device is read a whole logical sector at a time.
+    let unit = source.logical_sector_size().unwrap_or(512).clamp(512, 4096);
+    if size < u64::from(unit) {
         return None;
     }
-    source.read_at(0, &mut boot).ok()?;
-    Some(boot)
+    let mut first = vec![0u8; unit as usize];
+    source.read_at(0, &mut first).ok()?;
+    first[..512].try_into().ok()
 }
 
 fn sector_size_from_boot(boot: &[u8]) -> Option<u32> {

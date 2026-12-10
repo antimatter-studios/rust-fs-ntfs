@@ -836,6 +836,31 @@ fn unordered<T: BlockIo + ?Sized>(io: &T, doing: &str) -> Option<Error> {
     })
 }
 
+/// Every MFT record the log names has to be where this volume's `$MFT` has it, as
+/// the replay leaves it (the log may grow `$MFT` and then fill the new records):
+/// the records it changes, and those it names and finds already written, whose
+/// `$MFTMirr` copy is then made from the volume's own copy. A log that is not this
+/// volume's must not be replayed onto it. Checked before anything is written.
+fn check_record_places<T: FsckIo>(
+    io: &mut T,
+    params: &crate::mft_io::BootParams,
+    writes: &std::collections::BTreeMap<u64, Vec<u8>>,
+    records: impl Iterator<Item = (u64, u64)>,
+) -> Result<(), Error> {
+    for (record, at) in records {
+        let mut replayed = Replayed::new(&mut *io, writes);
+        let here = crate::mft_io::mft_record_offset_io(&mut replayed, params, record)?;
+        if here != at {
+            return Err(Error::io(format!(
+                "$LogFile puts MFT record {record} at byte {at:#x}, where this volume's $MFT \
+                 has it at {here:#x}: the log is not this volume's, and nothing was written \
+                 (rust-fs-ntfs#137)"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Redo every change `$LogFile` holds that may not have reached the
 /// volume, then empty the log, which the volume no longer needs (#137).
 ///
@@ -865,6 +890,10 @@ pub(crate) fn replay_logfile_in_memory_io<T: FsckIo>(io: &mut T) -> Result<Repla
 /// A replay of `$LogFile`, planned in full and not yet written.
 struct PlannedReplay {
     plan: crate::logfile_replay::Plan,
+    params: crate::mft_io::BootParams,
+    /// The records the log names and finds already written, which only the
+    /// mirror copy below uses.
+    unchanged: Vec<(u64, u64)>,
     log: Vec<u8>,
     log_offset: u64,
     cluster_size: u64,
@@ -890,17 +919,23 @@ fn plan_replay_io<T: FsckIo>(io: &mut T) -> Result<PlannedReplay, Error> {
     // MFT record the log names has to be where this volume's $MFT has it,
     // as the replay leaves it -- the log may grow $MFT and then fill the new
     // records, and Windows' restart writes both.
-    let mut replayed = Replayed::new(&mut *io, &plan.writes);
-    for &(record, at) in &plan.mft_records {
-        let here = crate::mft_io::mft_record_offset_io(&mut replayed, &params, record)?;
-        if here != at {
-            return Err(Error::io(format!(
-                "$LogFile puts MFT record {record} at byte {at:#x}, where this volume's $MFT \
-                 has it at {here:#x}: the log is not this volume's, and nothing was written \
-                 (rust-fs-ntfs#137)"
-            )));
-        }
-    }
+    // The records the log names and finds already written matter only for the
+    // mirror copy made below, so only those `$MFTMirr` holds are checked.
+    let bound = crate::mft_io::mirror_records_bound(&params);
+    let changed: std::collections::BTreeSet<u64> =
+        plan.mft_records.iter().map(|&(record, _)| record).collect();
+    let unchanged: Vec<(u64, u64)> = plan
+        .mirror_records
+        .iter()
+        .copied()
+        .filter(|&(record, _)| record < bound && !changed.contains(&record))
+        .collect();
+    check_record_places(
+        io,
+        &params,
+        &plan.writes,
+        plan.mft_records.iter().chain(&unchanged).copied(),
+    )?;
     let log_end = log_offset + log_size;
     for (&at, bytes) in &plan.writes {
         if at < log_end && log_offset < at + bytes.len() as u64 {
@@ -913,9 +948,11 @@ fn plan_replay_io<T: FsckIo>(io: &mut T) -> Result<PlannedReplay, Error> {
     keep_dirty_through_replay(io, &mut plan.writes)?;
     Ok(PlannedReplay {
         plan,
+        cluster_size: params.cluster_size,
+        unchanged,
+        params,
         log,
         log_offset,
-        cluster_size: params.cluster_size,
     })
 }
 
@@ -923,6 +960,8 @@ fn plan_replay_io<T: FsckIo>(io: &mut T) -> Result<PlannedReplay, Error> {
 fn write_replay_io<T: FsckIo>(io: &mut T, planned: PlannedReplay) -> Result<ReplayReport, Error> {
     let PlannedReplay {
         plan,
+        params,
+        unchanged,
         log,
         log_offset,
         cluster_size,
@@ -933,6 +972,21 @@ fn write_replay_io<T: FsckIo>(io: &mut T, planned: PlannedReplay) -> Result<Repl
     }
     for &(record, _) in &plan.mft_records {
         crate::mft_io::sync_mftmirr_record_io(io, record)?;
+    }
+    // A record the log names and an earlier, stopped replay already wrote is
+    // copied to the mirror when its copy there differs, which it does when that
+    // replay stopped before copying it. Before this copy existed such a replay
+    // never touched the mirror and finished, so a mirror this one cannot find
+    // or write does not stop it either: the record itself is right, the log can
+    // still be emptied, and the check that follows a replay reports the mirror
+    // that disagrees.
+    for &(record, _) in &unchanged {
+        if let Err(e) = crate::mft_io::sync_stale_mftmirr_record_with_io(io, &params, record) {
+            log::warn!(
+                target: "fs_ntfs::fsck",
+                "$LogFile replay: $MFTMirr's copy of record {record} was not made: {e}"
+            );
+        }
     }
     io.sync()
         .map_err(|e| format!("replay $LogFile: sync: {e}"))?;
@@ -2544,6 +2598,50 @@ mod tests {
         fn size(&self) -> u64 {
             self.buf.len() as u64
         }
+    }
+
+    /// A record the log names in a block it finds already written has to be where
+    /// this volume has it too, or the log is not this volume's.
+    #[test]
+    fn a_named_record_at_the_wrong_place_refuses_the_replay_before_anything_is_written() {
+        const SIZE: u64 = 8 * 1024 * 1024;
+        let mut dev = ScratchVolume::new("fsck-named-record", SIZE);
+        format_filesystem(
+            &mut dev as &mut dyn BlockIo,
+            SIZE,
+            4096,
+            1024,
+            None,
+            Some(1),
+        )
+        .expect("format_filesystem");
+        let params = crate::mft_io::read_boot_params_io(&mut dev).expect("boot parameters");
+        let writes = std::collections::BTreeMap::new();
+        let here = crate::mft_io::mft_record_offset_io(&mut dev, &params, 3).expect("record 3");
+        check_record_places(&mut dev, &params, &writes, [(3, here)].into_iter())
+            .expect("the right place passes");
+        let err = check_record_places(&mut dev, &params, &writes, [(3, here + 4096)].into_iter())
+            .expect_err("a log that puts record 3 elsewhere is not this volume's");
+        assert!(
+            err.to_string().contains("the log is not this volume's"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn check_reads_quota_from_extend_beside_a_regular_file_named_extend() {
+        // #1509: a regular root file `$EXTEND` must not stand in for `$Extend`.
+        let mut dev = crate::test_extend_decoy::volume();
+        let report = check_io(&mut dev).unwrap();
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+    }
+
+    #[test]
+    fn retire_usn_journal_looks_in_extend_beside_a_regular_file_named_extend() {
+        // #1509: no journal in `$Extend`, so nothing to retire, not an error
+        // from looking inside the regular file `$EXTEND`.
+        let mut dev = crate::test_extend_decoy::volume();
+        assert!(!retire_usn_journal_io(&mut dev).unwrap());
     }
 
     #[test]
