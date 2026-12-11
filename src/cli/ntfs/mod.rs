@@ -10,6 +10,7 @@ mod import;
 pub mod inventory;
 pub mod mkfs;
 pub mod rescue;
+mod tree;
 
 // THE FORMATTER'S ONE IMPLEMENTATION, shared with `rust-ntfs format`, the
 // test matrix's driver. `mkfs.ntfs` parses its command line with clap and

@@ -7,10 +7,18 @@
 //! with exit 3 rather than deleting the old file first. The staging name is
 //! one per destination, so what an import killed before its rename leaves
 //! is removed by the next import of the same PATH (#1078).
+//!
+//! `--preserve=times` writes the source's modification and access times
+//! into the staged file's `$STANDARD_INFORMATION` before the rename, so
+//! PATH appears with them. `links`, `sparse` and `xattrs` are refused by
+//! name before the image is opened for writing (#1461): a single-file
+//! import has no tree to keep links in, writes every byte it reads, and
+//! does not yet carry host extended attributes into EAs or named streams.
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use fs_core::cli::{transfer, CliError, Json, Outcome};
 use fs_ntfs::attr_io::AttrType;
@@ -30,6 +38,35 @@ struct LocalSource {
     file: File,
     size: u64,
     temporary: Option<PathBuf>,
+}
+
+/// 100-ns intervals between 1601-01-01 and 1970-01-01.
+const NT_EPOCH_OFFSET: u64 = 116_444_736_000_000_000;
+
+/// A host time as an NTFS time. Times before 1970 are not representable
+/// through `SystemTime` arithmetic here and are refused, not clamped.
+fn nt_time(t: SystemTime) -> Result<u64, CliError> {
+    let since = t
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| error("--preserve=times: the source has a time before 1970"))?;
+    since
+        .as_secs()
+        .checked_mul(10_000_000)
+        .and_then(|n| n.checked_add(u64::from(since.subsec_nanos()) / 100))
+        .and_then(|n| n.checked_add(NT_EPOCH_OFFSET))
+        .ok_or_else(|| error("--preserve=times: the source's time is past NTFS's range"))
+}
+
+/// The source's modification and access times, as the staged file gets
+/// them. Creation and MFT-change times stay this import's own.
+fn source_times(file: &File) -> Result<fs_ntfs::write::FileTimes, CliError> {
+    let meta = file.metadata().map_err(error)?;
+    Ok(fs_ntfs::write::FileTimes {
+        creation: None,
+        modification: Some(nt_time(meta.modified().map_err(error)?)?),
+        mft_record_modification: None,
+        access: Some(nt_time(meta.accessed().map_err(error)?)?),
+    })
 }
 
 impl LocalSource {
@@ -211,9 +248,15 @@ impl Stage {
         source: &mut dyn transfer::FileSource,
     ) -> Result<transfer::Copied, CliError> {
         let copied = transfer::export_file(source, transfer::Destination::Writer(self))?;
-        let mut dev = self.dev.take().expect("live staging open");
-        BlockIo::sync(&mut dev).map_err(|e| ntfs_error(&self.staged, e.into()))?;
+        self.persist()?;
         Ok(copied)
+    }
+
+    /// Sync the staged file and retire the writable open before any
+    /// read-back or publication.
+    fn persist(&mut self) -> Result<(), CliError> {
+        let mut dev = self.dev.take().expect("live staging open");
+        BlockIo::sync(&mut dev).map_err(|e| ntfs_error(&self.staged, e.into()))
     }
 
     fn verify(&self, copied: &transfer::Copied) -> Result<(), CliError> {
@@ -237,6 +280,14 @@ impl Stage {
             return Err(error("staged import verification failed"));
         }
         Ok(())
+    }
+
+    fn set_times(&self, times: fs_ntfs::write::FileTimes) -> Result<(), CliError> {
+        let (mut dev, _) = device::mount(&self.target, self.offset, true)?;
+        prepared(&mut dev, &self.staged, |dev| {
+            fs_ntfs::write::set_times_io(dev, &self.staged, times)
+        })?;
+        BlockIo::sync(&mut dev).map_err(|e| ntfs_error(&self.staged, e.into()))
     }
 
     fn publish(&mut self) -> Result<(), CliError> {
@@ -323,18 +374,47 @@ impl transfer::FileSource for StagedSource<'_> {
     }
 }
 
-/// Whether `source` is the same host file as the backing image.
-#[cfg(unix)]
-fn aliases(source: &File, target: &OsStr) -> Result<bool, CliError> {
-    use std::os::unix::fs::MetadataExt;
-    let a = source.metadata().map_err(error)?;
-    let b = std::fs::metadata(target).map_err(error)?;
-    Ok(a.dev() == b.dev() && a.ino() == b.ino())
+/// Refuse each requested preservation a single-file import cannot keep,
+/// by name, and say whether times are to be kept.
+fn preserve_times(preserve: &[String], stdin: bool) -> Result<bool, CliError> {
+    let mut times = false;
+    for what in preserve {
+        match what.as_str() {
+            "times" => times = true,
+            "links" => {
+                return Err(CliError::not_implemented(
+                    "import --preserve=links: a single-file import has no tree to keep links in",
+                ))
+            }
+            "sparse" => {
+                return Err(CliError::not_implemented(
+                    "import --preserve=sparse: import writes every byte, holes included",
+                ))
+            }
+            "xattrs" => {
+                return Err(CliError::not_implemented(
+                    "import --preserve=xattrs: host extended attributes are not yet \
+                     carried into EAs or named streams",
+                ))
+            }
+            other => return Err(CliError::usage(format!("--preserve={other}: unknown"))),
+        }
+    }
+    if times && stdin {
+        return Err(CliError::usage(
+            "--preserve=times needs a file SRC: stdin has no times to keep",
+        ));
+    }
+    Ok(times)
 }
 
-#[cfg(not(unix))]
-fn aliases(_source: &File, _target: &OsStr) -> Result<bool, CliError> {
-    Ok(false)
+/// What `import` was asked to do besides SRC and PATH.
+pub(super) struct Options {
+    pub(super) replace: bool,
+    pub(super) verify: bool,
+    pub(super) preserve: Vec<String>,
+    /// `--recursive`, with its `--max-depth`.
+    pub(super) recursive: Option<usize>,
 }
 
 pub(super) fn run(
@@ -342,19 +422,34 @@ pub(super) fn run(
     offset: u64,
     path: &str,
     src: &OsString,
-    replace: bool,
-    verify: bool,
+    options: Options,
 ) -> Result<Outcome, CliError> {
+    let Options {
+        replace,
+        verify,
+        preserve,
+        recursive,
+    } = options;
+    let keep_times = preserve_times(&preserve, src == "-")?;
+    if let Some(max_depth) = recursive {
+        return run_tree(
+            target, offset, path, src, replace, verify, max_depth, keep_times,
+        );
+    }
     let mut source = if src == "-" {
         None
     } else {
         Some(LocalSource::open(src)?)
     };
-    if let Some(source) = &source {
-        if aliases(&source.file, target)? {
-            return Err(error("import source aliases the backing image"));
-        }
+    if source.is_some() {
+        // The shared check: the same inode, the same device node, or on
+        // Windows the same file by handle, before anything is staged.
+        transfer::refuse_image_alias(Path::new(target), Path::new(src))?;
     }
+    let times = match &source {
+        Some(source) if keep_times => Some(source_times(&source.file)?),
+        _ => None,
+    };
     let mut stage = Stage::create(target, offset, path, replace)?;
     let result: Result<Outcome, CliError> = (|| {
         if source.is_none() {
@@ -363,6 +458,9 @@ pub(super) fn run(
         let copied = stage.copy(source.as_mut().expect("opened source"))?;
         if verify {
             stage.verify(&copied)?;
+        }
+        if let Some(times) = times {
+            stage.set_times(times)?;
         }
         // A test kills the import here, after the staged file's sync and
         // before its rename, with no destructor run, as a SIGKILL or a
@@ -383,6 +481,14 @@ pub(super) fn run(
             ("sha256", Json::from(copied.sha256_hex())),
             ("replaced", Json::from(false)),
             ("verified", Json::from(verify)),
+            (
+                "preserved",
+                Json::Arr(if keep_times {
+                    vec![Json::from("times")]
+                } else {
+                    Vec::new()
+                }),
+            ),
         ]))
         .with_text(text))
     })();
@@ -397,4 +503,251 @@ pub(super) fn run(
         }
     }
     result
+}
+
+/// The volume as rust-fs-core's import sink, for `import --recursive`
+/// (#1460). Each file goes through the same [`Stage`] as a single-file
+/// import: a staging name beside the destination, bounded writes, a sync,
+/// and a same-directory rename that makes the name appear complete or not
+/// at all. The tree walk, the per-item report and the depth bound are
+/// core's; a failed item leaves its siblings running and no partial file
+/// visible.
+pub(super) struct Sink {
+    image: PathBuf,
+    target: OsString,
+    offset: u64,
+    stage: Option<Stage>,
+}
+
+impl Sink {
+    pub(super) fn new(target: &OsStr, offset: u64) -> Self {
+        Self {
+            image: PathBuf::from(target),
+            target: target.to_os_string(),
+            offset,
+            stage: None,
+        }
+    }
+
+    fn utf8(path: &Path) -> Result<&str, CliError> {
+        path.to_str().ok_or_else(|| {
+            CliError::refused(format!(
+                "{}: NTFS names are UTF-16; this path is not UTF-8",
+                path.display()
+            ))
+        })
+    }
+
+    fn staged(&mut self) -> Result<&mut Stage, CliError> {
+        self.stage
+            .as_mut()
+            .ok_or_else(|| error("no staged file: stage was not called"))
+    }
+}
+
+/// Characters a Win32 name may not hold (#1460); NTFS's POSIX namespace
+/// allows some of them, but Windows could neither open nor delete the file.
+const RESERVED: &[char] = &['"', '*', '/', ':', '<', '>', '?', '\\', '|'];
+
+impl transfer::FileSink for Sink {
+    fn image_path(&self) -> Option<&Path> {
+        Some(&self.image)
+    }
+
+    fn stage(&mut self, path: &Path, replace: bool) -> Result<(), CliError> {
+        let name = Self::utf8(path)?.to_owned();
+        self.stage = Some(Stage::create(&self.target, self.offset, &name, replace)?);
+        Ok(())
+    }
+
+    fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<(), CliError> {
+        let stage = self.staged()?;
+        if offset != stage.written {
+            return Err(error(format!(
+                "{}: a write at {offset} after {} bytes; this sink writes in order",
+                stage.staged, stage.written
+            )));
+        }
+        stage.write_all(bytes).map_err(error)
+    }
+
+    fn persist(&mut self) -> Result<(), CliError> {
+        self.staged()?.persist()
+    }
+
+    fn read_at(&mut self, offset: u64, bytes: &mut [u8]) -> Result<usize, CliError> {
+        let stage = self.staged()?;
+        let (mut dev, _) = device::mount(&stage.target, stage.offset, false)?;
+        let record = read::resolve_path(&mut dev, &stage.staged)
+            .map_err(|e| ntfs_error(&stage.staged, e))?;
+        let read =
+            read::read_attribute_range(&mut dev, record, AttrType::Data, None, offset, bytes.len())
+                .map_err(|e| ntfs_error(&stage.staged, e))?;
+        bytes[..read.len()].copy_from_slice(&read);
+        Ok(read.len())
+    }
+
+    fn publish(&mut self, _replace: bool) -> Result<bool, CliError> {
+        let mut stage = self
+            .stage
+            .take()
+            .ok_or_else(|| error("no staged file to publish"))?;
+        stage.publish()?;
+        Ok(false)
+    }
+
+    fn abort(&mut self) -> Result<(), CliError> {
+        match self.stage.take() {
+            Some(mut stage) if !stage.published => stage.abort(),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl transfer::TreeSink for Sink {
+    fn format_name(&self) -> &str {
+        "NTFS"
+    }
+
+    fn validate_name(&mut self, parent: &Path, name: &OsStr) -> Result<OsString, CliError> {
+        let parent = Self::utf8(parent)?.to_owned();
+        let name = name.to_str().ok_or_else(|| {
+            CliError::refused(format!(
+                "{}: NTFS names are UTF-16; this name is not UTF-8",
+                name.to_string_lossy()
+            ))
+        })?;
+        let units: Vec<u16> = name.encode_utf16().collect();
+        if units.is_empty() || units.len() > 255 {
+            return Err(CliError::refused(format!(
+                "{name}: the name is {} UTF-16 units; NTFS allows 1 to 255",
+                units.len()
+            )));
+        }
+        if let Some(c) = name
+            .chars()
+            .find(|c| RESERVED.contains(c) || (*c as u32) < 0x20)
+        {
+            return Err(CliError::refused(format!(
+                "{name}: {c:?} is not allowed in a Windows name"
+            )));
+        }
+        let (mut dev, _) = device::mount(&self.target, self.offset, false)?;
+        let upcase =
+            fs_ntfs::upcase::UpcaseTable::load_io(&mut dev).map_err(|e| ntfs_error(&parent, e))?;
+        let key: Vec<u16> = units.iter().map(|&u| upcase.upcase(u)).collect();
+        // A directory not created yet (its parent is being imported in this
+        // run and was refused) has no entries to collide with.
+        if let Ok(dir) = read::resolve_path(&mut dev, &parent) {
+            let entries =
+                read::read_dir_entries(&mut dev, dir).map_err(|e| ntfs_error(&parent, e))?;
+            for entry in entries {
+                let stored: Vec<u16> = entry.name.encode_utf16().collect();
+                if entry.name != name
+                    && upcase.cmp_names(&stored, &units) == std::cmp::Ordering::Equal
+                {
+                    return Err(CliError::refused(format!(
+                        "{name}: {parent} already holds {} -- the same name to NTFS, spelled differently",
+                        entry.name
+                    )));
+                }
+            }
+        }
+        Ok(OsString::from(String::from_utf16_lossy(&key)))
+    }
+
+    fn create_dir(&mut self, path: &Path) -> Result<bool, CliError> {
+        let path = Self::utf8(path)?.to_owned();
+        let (mut dev, _) = device::mount(&self.target, self.offset, false)?;
+        match read::resolve_path(&mut dev, &path) {
+            Ok(record) => {
+                let is_dir = read::read_stat(&mut dev, record)
+                    .map_err(|e| ntfs_error(&path, e))?
+                    .is_dir;
+                let reparse = read::read_attribute_value_if_present(
+                    &mut dev,
+                    record,
+                    AttrType::ReparsePoint,
+                    None,
+                )
+                .map_err(|e| ntfs_error(&path, e))?
+                .is_some();
+                if !is_dir || reparse {
+                    return Err(CliError::refused(format!(
+                        "{path}: exists and is not a plain directory; nothing is replaced"
+                    )));
+                }
+                return Ok(true);
+            }
+            Err(e) if e.kind() == Kind::NotFound => {}
+            Err(e) => return Err(ntfs_error(&path, e)),
+        }
+        drop(dev);
+        let (parent, base) = split_path(&path)?;
+        let (mut dev, _) = device::mount(&self.target, self.offset, true)?;
+        prepared(&mut dev, &path, |dev| {
+            fs_ntfs::write::mkdir_io(dev, &parent, base)
+        })?;
+        BlockIo::sync(&mut dev).map_err(|e| ntfs_error(&path, e.into()))?;
+        Ok(false)
+    }
+
+    fn set_times(
+        &mut self,
+        path: &Path,
+        accessed: Option<SystemTime>,
+        modified: Option<SystemTime>,
+    ) -> Result<(), CliError> {
+        let path = Self::utf8(path)?.to_owned();
+        let times = fs_ntfs::write::FileTimes {
+            creation: None,
+            modification: modified.map(nt_time).transpose()?,
+            mft_record_modification: None,
+            access: accessed.map(nt_time).transpose()?,
+        };
+        let (mut dev, _) = device::mount(&self.target, self.offset, true)?;
+        prepared(&mut dev, &path, |dev| {
+            fs_ntfs::write::set_times_io(dev, &path, times)
+        })?;
+        BlockIo::sync(&mut dev).map_err(|e| ntfs_error(&path, e.into()))
+    }
+}
+
+/// `import --recursive`: a local file or tree through the shared tree
+/// import. Every requested preservation the sink cannot keep is refused
+/// before this is reached; `--verify` is refused, because the shared tree
+/// import offers read-back only with a manifest.
+#[allow(clippy::too_many_arguments)] // run's options, unpacked once
+fn run_tree(
+    target: &OsString,
+    offset: u64,
+    path: &str,
+    src: &OsString,
+    replace: bool,
+    verify: bool,
+    max_depth: usize,
+    keep_times: bool,
+) -> Result<Outcome, CliError> {
+    if verify {
+        return Err(CliError::not_implemented(
+            "import --recursive --verify: the shared tree import reads staged files back only with a manifest",
+        ));
+    }
+    if src == "-" {
+        return Err(CliError::usage(
+            "import --recursive needs a local SRC, not stdin",
+        ));
+    }
+    let request = transfer::ImportRequest {
+        input: transfer::Input::File(PathBuf::from(src)),
+        path: PathBuf::from(path),
+        replace,
+    };
+    let options = transfer::ImportTreeOptions {
+        recursive: true,
+        max_depth,
+        preserve_links: false,
+        preserve_times: keep_times,
+    };
+    transfer::import_tree(&request, Some(&mut Sink::new(target, offset)), options)
 }

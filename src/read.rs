@@ -70,11 +70,9 @@ pub fn resolve_path<T: BlockIo + ?Sized>(io: &mut T, path: &str) -> Result<u64, 
             _ => {}
         }
 
-        if record_number == ROOT_RECORD_NUMBER && component == EXTEND_NAME {
-            if let Some(extend) = system_extend_record(io) {
-                record_number = extend;
-                continue;
-            }
+        if let Some(system) = system_record_in_root(io, record_number, component) {
+            record_number = system;
+            continue;
         }
 
         let (_, dir_bytes) = read_directory_record_io(io, record_number)?;
@@ -102,6 +100,24 @@ const EXTEND_NAME: &str = "$Extend";
 /// exactly so, goes to record 11 when that record is the in-use directory
 /// named `$Extend` in the root, and to the name lookup otherwise (a
 /// volume older than NTFS 3.0 has no `$Extend`).
+///
+/// Every reader that walks a path asks this before its name lookup: the
+/// writer's [`resolve_path`], and the checker's own directory walk in
+/// `fsck::check_quota_usage`, which reads the index blocks itself rather
+/// than through the writer.
+pub(crate) fn system_record_in_root<T: BlockIo + ?Sized>(
+    io: &mut T,
+    record_number: u64,
+    component: &str,
+) -> Option<u64> {
+    if record_number == ROOT_RECORD_NUMBER && component == EXTEND_NAME {
+        return system_extend_record(io);
+    }
+    None
+}
+
+/// [`system_record_in_root`] for `$Extend` itself: record 11 when that record
+/// is the in-use directory named `$Extend` in the root, and `None` otherwise.
 fn system_extend_record<T: BlockIo + ?Sized>(io: &mut T) -> Option<u64> {
     let record_number = u64::from(crate::mkfs::rec::EXTEND);
     let (_, record) = read_mft_record_io(io, record_number).ok()?;
@@ -234,7 +250,7 @@ pub(crate) fn read_index_record_io<T: BlockIo + ?Sized>(
 /// trade). A stale entry can therefore still appear in a listing and be
 /// refused when used, which is the visible failure rather than the silent
 /// one.
-fn refuse_if_stale(
+pub(crate) fn refuse_if_stale(
     record: &[u8],
     record_number: u64,
     reference_sequence: u16,
@@ -719,7 +735,7 @@ fn refuse_wof_compressed<T: BlockIo + ?Sized>(
 /// record's copy of an attribute is one segment among several, and
 /// finding it there says nothing about whether it is the whole thing.
 #[allow(clippy::type_complexity)]
-fn locate_attribute<T: BlockIo + ?Sized>(
+pub(crate) fn locate_attribute<T: BlockIo + ?Sized>(
     io: &mut T,
     record_number: u64,
     attr_type: AttrType,
@@ -930,6 +946,33 @@ fn stitch_segments<T: BlockIo + ?Sized>(
             data_runs::decode_runs(pairs)
         };
 
+    let end_of_segment = |entry: &AttrListEntry,
+                          record: &[u8],
+                          loc: &attr_io::AttrLocation,
+                          runs: &[data_runs::DataRun]|
+     -> Result<u64, Error> {
+        let start = vcn_field(record, loc, attr_off::NONRES_FIRST_VCN)?;
+        let last = vcn_field(record, loc, attr_off::NONRES_LAST_VCN)?;
+        let end = last
+            .checked_add(1)
+            .filter(|&end| start == entry.starting_vcn && end > start)
+            .ok_or_else(|| {
+                Error::io(format!(
+                    "{what}: the segment $ATTRIBUTE_LIST puts at VCN {} covers VCNs \
+                     {start}..={last}",
+                    entry.starting_vcn
+                ))
+            })?;
+        let covered = runs.last().map_or(0, |run| run.starting_vcn + run.length);
+        if covered != end - start {
+            return Err(Error::io(format!(
+                "{what}: the segment at VCN {start} maps {covered} clusters where its header \
+                 says VCNs {start}..={last}"
+            )));
+        }
+        Ok(end)
+    };
+
     let first = segments[0];
     if first.starting_vcn != 0 {
         return Err(Error::io(format!(
@@ -939,40 +982,22 @@ fn stitch_segments<T: BlockIo + ?Sized>(
     }
     let (params, mut record, loc) = segment(io, first)?;
     let mut runs = runs_of(&record, &loc)?;
-    let mut next_vcn = vcn_field(&record, &loc, attr_off::NONRES_LAST_VCN)?.wrapping_add(1);
+    let mut next_vcn = end_of_segment(first, &record, &loc, &runs)?;
     for entry in &segments[1..] {
-        if entry.starting_vcn != next_vcn {
+        let start = entry.starting_vcn;
+        if start != next_vcn {
             return Err(Error::io(format!(
-                "{what}: a segment starts at VCN {} where VCN {next_vcn} was expected",
-                entry.starting_vcn
+                "{what}: a segment starts at VCN {start} where VCN {next_vcn} was expected"
             )));
         }
         let (_, ext, ext_loc) = segment(io, entry)?;
-        let ext_first = vcn_field(&ext, &ext_loc, attr_off::NONRES_FIRST_VCN)?;
-        let ext_last = vcn_field(&ext, &ext_loc, attr_off::NONRES_LAST_VCN)?;
-        if ext_first != entry.starting_vcn || ext_last < ext_first {
-            return Err(Error::io(format!(
-                "{what}: the segment $ATTRIBUTE_LIST puts at VCN {} covers VCNs \
-                 {ext_first}..={ext_last}",
-                entry.starting_vcn
-            )));
+        let mut extension_runs = runs_of(&ext, &ext_loc)?;
+        next_vcn = end_of_segment(entry, &ext, &ext_loc, &extension_runs)?;
+        for run in &mut extension_runs {
+            // The validated segment end bounds every relative VCN.
+            run.starting_vcn += start;
         }
-        let mut covered = 0u64;
-        for mut run in runs_of(&ext, &ext_loc)? {
-            run.starting_vcn = run
-                .starting_vcn
-                .checked_add(ext_first)
-                .ok_or_else(|| Error::io(format!("{what}: a segment's VCNs overflow")))?;
-            covered = covered.saturating_add(run.length);
-            runs.push(run);
-        }
-        if covered != ext_last - ext_first + 1 {
-            return Err(Error::io(format!(
-                "{what}: the segment at VCN {ext_first} maps {covered} clusters where its header \
-                 says VCNs {ext_first}..={ext_last}"
-            )));
-        }
-        next_vcn = ext_last + 1;
+        runs.extend(extension_runs);
     }
     let allocated = vcn_field(&record, &loc, attr_off::NONRES_ALLOCATED_LENGTH)?;
     let cluster_size = params.cluster_size.max(1);
@@ -1016,7 +1041,7 @@ fn stitch_segments<T: BlockIo + ?Sized>(
 /// returned as a complete one. The caller says which kind it is asking
 /// for, because only the caller knows.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Holes {
+pub(crate) enum Holes {
     /// Sparse runs and the tail past `initialized_size` read as zeros.
     AreZeros,
     /// The runs must span `data_size` and `initialized_size` must reach
@@ -1024,7 +1049,7 @@ enum Holes {
     AreAnError,
 }
 
-fn read_value_from_record<T: BlockIo + ?Sized>(
+pub(crate) fn read_value_from_record<T: BlockIo + ?Sized>(
     io: &mut T,
     params: &crate::mft_io::BootParams,
     record: &[u8],

@@ -19,3 +19,7 @@ the MIT license or the Apache License 2.0 (vendor/ntfs/LICENSE-MIT,
 vendor/ntfs/LICENSE-APACHE), with the changes described in
 vendor/ntfs/PATCHED.md. It is used only as an independent reader in this
 crate's tests and is not part of the published crate.
+
+The licences and notices of the crates linked into the command-line tools
+are in THIRD-PARTY-LICENSES.md, which scripts/third-party-licenses.py writes
+and the release tarball ships beside this file.
