@@ -52,6 +52,11 @@ on:
 permissions:
   contents: read
 
+# Every package install runs through core's one script, with the
+# escalation this runner needs.
+env:
+  CI_APT_WRAPPER: sudo
+
 jobs:
 
   capture-gate:
@@ -117,9 +122,20 @@ jobs:
       - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
+      # CORE'S SCRIPTS, SO THE PACKAGE GUARD BELOW IS CORE'S ONE COPY, run in
+      # place from this checkout. The ref is chores.yml's, which is core's `main`
+      # branch: a sibling is a branch, never a tag and never a commit.
+      - name: clone rust-fs-core sibling
+        shell: bash
+        run: |
+          set -euo pipefail
+          core_ref="$(sed -n 's/^  FS_CORE_REF: *//p' chores.yml | tr -d '\r')"
+          test -n "$core_ref"
+          git clone --quiet --depth 1 --branch "$core_ref" \
+            https://github.com/antimatter-studios/rust-fs-core.git ../rust-fs-core
       - name: C toolchain for the gated runner
         if: runner.environment == 'self-hosted'
-        run: bash scripts/apt-ubuntu.sh build-essential
+        run: bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Build fsck.ntfs
         run: |
           cargo build --profile test-opt --locked --features cli --bin rust-fs-ntfs

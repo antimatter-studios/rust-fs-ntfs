@@ -28,8 +28,45 @@ PWSH_VERSION=7.6.9
 ZIG_VERSION=0.17.0
 CARGO_ZIGBUILD_VERSION=0.24.0
 
-# ubuntu_apt_options and ubuntu_apt_update, for user_apt.
-. "$(dirname "${BASH_SOURCE[0]}")/apt-ubuntu.sh"
+# THE NO-ROOT ROUTE'S OWN COPY OF TWO THINGS. A job that can escalate runs
+# rust-fs-core's scripts/ci-ensure-packages.sh, which owns the Ubuntu-only source
+# list and the update that outlives a failed mirror (#1427). This route cannot
+# escalate, and core's copy runs apt-get itself rather than lending its options,
+# so the two steps it needs are built here: apt reads Ubuntu's own list and no
+# other, over https on a self-hosted runner.
+#
+# ubuntu_apt_options DIR: set UBUNTU_APT_OPTIONS to the apt-get options that
+# read Ubuntu's list alone, through a copy written into DIR. Fails, naming the
+# file, where there is no such list.
+ubuntu_apt_options() {
+    local source_list="${APT_UBUNTU_SOURCES:-/etc/apt/sources.list.d/ubuntu.sources}"
+    # apt takes a source list's format from its suffix.
+    local copy="$1/ubuntu.sources"
+    if [ ! -f "$source_list" ]; then
+        echo "install-user-tools: $source_list is missing; there is no Ubuntu source list to read" >&2
+        return 1
+    fi
+    # The self-hosted runners reach Ubuntu's mirrors over https.
+    if [ "${RUNNER_ENVIRONMENT:-}" = self-hosted ]; then
+        sed -E 's@http://(archive|security|ports)[.]ubuntu[.]com/@https://\1.ubuntu.com/@g' \
+            "$source_list" > "$copy" || return 1
+    else
+        cp "$source_list" "$copy" || return 1
+    fi
+    UBUNTU_APT_OPTIONS=(
+        -o "Dir::Etc::sourcelist=$copy"
+        -o Dir::Etc::sourceparts=-
+        -o Acquire::Retries=3
+    )
+}
+
+# ubuntu_apt_update ARG...: `apt-get update` through the command given. One
+# unreachable mirror is not a failed tool install. The download decides: it fails
+# when a needed package cannot be had from the sources that answered.
+ubuntu_apt_update() {
+    "$@" update ||
+        echo "::warning::apt-get update failed; installing from the sources that answered" >&2
+}
 
 root="${USER_TOOLS_DIR:-$HOME/.local/user-tools}"
 bin="$root/bin"

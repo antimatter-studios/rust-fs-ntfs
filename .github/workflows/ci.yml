@@ -75,6 +75,9 @@ permissions:
 # and `box-cache-gate` are main-only and outside the merge path, so neither is
 # in ci-ok's needs and the checker does not ask for them to be named.
 env:
+  # Every package install runs through core's one script, with the
+  # escalation this runner needs.
+  CI_APT_WRAPPER: sudo
   CI_GATE_NON_GATING: "asan-gate validate-mkfs-windows-gate validate-mkfs-windows ci-ok-gate"
 
 jobs:
@@ -106,9 +109,6 @@ jobs:
       - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
-      - name: C toolchain for the gated runner
-        if: runner.environment == 'self-hosted'
-        run: bash scripts/apt-ubuntu.sh build-essential
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -261,8 +261,19 @@ jobs:
       - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
+      # CORE'S SCRIPTS, SO THE PACKAGE GUARD BELOW IS CORE'S ONE COPY, run in
+      # place from this checkout. The ref is chores.yml's, which is core's `main`
+      # branch: a sibling is a branch, never a tag and never a commit.
+      - name: clone rust-fs-core sibling
+        shell: bash
+        run: |
+          set -euo pipefail
+          core_ref="$(sed -n 's/^  FS_CORE_REF: *//p' chores.yml | tr -d '\r')"
+          test -n "$core_ref"
+          git clone --quiet --depth 1 --branch "$core_ref" \
+            https://github.com/antimatter-studios/rust-fs-core.git ../rust-fs-core
       - name: Install Linux build tools
-        run: bash scripts/apt-ubuntu.sh build-essential
+        run: bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: The aggregate gate requires every Python oracle job
         run: python3 -m unittest -v tests/python/test_ci_gate.py
       - name: The fsutil record binding refuses a wrong image or revision
@@ -286,7 +297,7 @@ jobs:
       - name: Compile the independent C directory-listing probe
         run: cc -std=c11 -Wall -Werror -Iinclude tests/python/abi_dir_listing.c -Ltarget/test-opt -lfs_ntfs -Wl,-rpath,"$PWD/target/test-opt" -o target/abi_dir_listing
       - name: Install the independent raw-directory reference
-        run: bash scripts/apt-ubuntu.sh ntfs-3g
+        run: bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" ntfs-3g
       - name: Python directory iterator agrees with the C ABI
         env:
           FS_NTFS_SHARED_LIB: ${{ github.workspace }}/target/test-opt/libfs_ntfs.so
@@ -326,8 +337,19 @@ jobs:
       - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
+      # CORE'S SCRIPTS, SO THE PACKAGE GUARD BELOW IS CORE'S ONE COPY, run in
+      # place from this checkout. The ref is chores.yml's, which is core's `main`
+      # branch: a sibling is a branch, never a tag and never a commit.
+      - name: clone rust-fs-core sibling
+        shell: bash
+        run: |
+          set -euo pipefail
+          core_ref="$(sed -n 's/^  FS_CORE_REF: *//p' chores.yml | tr -d '\r')"
+          test -n "$core_ref"
+          git clone --quiet --depth 1 --branch "$core_ref" \
+            https://github.com/antimatter-studios/rust-fs-core.git ../rust-fs-core
       - name: Install Linux build tools
-        run: bash scripts/apt-ubuntu.sh build-essential
+        run: bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
@@ -391,8 +413,6 @@ jobs:
       - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
-      - name: Install Linux build tools
-        run: bash scripts/apt-ubuntu.sh build-essential
       - name: Record and verify the exact source head
         run: |
           mkdir -p tmp/logs
@@ -405,6 +425,8 @@ jobs:
           test -n "$core_ref"
           git clone --quiet --depth 1 --branch "$core_ref" \
             https://github.com/antimatter-studios/rust-fs-core.git ../rust-fs-core
+      - name: Install Linux build tools
+        run: bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
@@ -472,8 +494,6 @@ jobs:
       - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
-      - name: Install Linux build tools
-        run: bash scripts/apt-ubuntu.sh build-essential gh shellcheck python3-yaml
       # Tools come from scripts/install-user-tools.sh, the script developers
       # run as `chore tools`, so CI and a developer's machine set up the same
       # way. PowerShell and chore use the existing cached user installation.
@@ -482,16 +502,18 @@ jobs:
         uses: ./.github/actions/user-tools
         with:
           tools: chore pwsh ntfs-3g pyyaml
-      # tests/scripts/linux-harness-profile.sh resolves the ntfs3 run profile
-      # with the harness's own scripts/run-profile.rb. Hosted runners ship
-      # Ruby; the antimatter-vps runner image does not, and allows sudo apt.
-      - name: ruby for the harness's run-profile resolver
-        run: command -v ruby >/dev/null || bash scripts/apt-ubuntu.sh ruby
       - name: check out sibling repos
         # Replaces `submodules: recursive`. The pins live in chores.yml,
         # so CI and a developer's machine read the same declaration
         # instead of restating it in YAML.
         run: chore siblings
+      # tests/scripts/linux-harness-profile.sh resolves the ntfs3 run profile
+      # with the harness's own scripts/run-profile.rb. Hosted runners ship
+      # Ruby; the antimatter-vps runner image does not, and allows sudo apt.
+      - name: ruby for the harness's run-profile resolver
+        run: command -v ruby >/dev/null || bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" ruby
+      - name: Install Linux build tools
+        run: bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential gh shellcheck python3-yaml
       - name: Install Rust
         # Keep in sync with rust-toolchain.toml. Explicit version here
         # guards against rust-toolchain.toml being deleted and silently
@@ -885,8 +907,6 @@ jobs:
       - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
-      - name: Install Linux build tools
-        run: bash scripts/apt-ubuntu.sh build-essential gh shellcheck python3-yaml
       # Tools come from scripts/install-user-tools.sh, the script developers
       # run as `chore tools`, so CI and a developer's machine set up the same
       # way. PowerShell and chore use the existing cached user installation.
@@ -903,6 +923,8 @@ jobs:
         # so CI and a developer's machine read the same declaration
         # instead of restating it in YAML.
         run: chore siblings
+      - name: Install Linux build tools
+        run: bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential gh shellcheck python3-yaml
       - name: Install Rust
         # Keep in sync with rust-toolchain.toml. Explicit version here
         # guards against rust-toolchain.toml being deleted and silently
@@ -1084,8 +1106,19 @@ jobs:
       - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
+      # CORE'S SCRIPTS, SO THE PACKAGE GUARD BELOW IS CORE'S ONE COPY, run in
+      # place from this checkout. The ref is chores.yml's, which is core's `main`
+      # branch: a sibling is a branch, never a tag and never a commit.
+      - name: clone rust-fs-core sibling
+        shell: bash
+        run: |
+          set -euo pipefail
+          core_ref="$(sed -n 's/^  FS_CORE_REF: *//p' chores.yml | tr -d '\r')"
+          test -n "$core_ref"
+          git clone --quiet --depth 1 --branch "$core_ref" \
+            https://github.com/antimatter-studios/rust-fs-core.git ../rust-fs-core
       - name: Install Linux build tools
-        run: bash scripts/apt-ubuntu.sh build-essential
+        run: bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
@@ -2155,8 +2188,6 @@ jobs:
       - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
-      - name: Install Linux build tools
-        run: bash scripts/apt-ubuntu.sh build-essential
       - name: Install chore
         uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
         if: runner.os != 'Windows'
@@ -2194,6 +2225,8 @@ jobs:
             git clone --quiet --depth 1 --branch "$harness_ref" \
               https://github.com/antimatter-studios/fs-windows-test-harness.git ../fs-windows-test-harness
           fi
+      - name: Install Linux build tools
+        run: bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
         with:
@@ -2211,7 +2244,7 @@ jobs:
       # raw through the crate's own reader.
       - name: Install fixture toolchain (mkntfs + ntfs-3g)
         run: |
-          bash scripts/apt-ubuntu.sh ntfs-3g attr
+          bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" ntfs-3g attr
       # Generate the read-path .img fixtures. With these present the
       # fixture-driven integration tests (tests/ads.rs, tests/unicode.rs,
       # …) run instead of self-skipping. The Windows-authored fixtures arrive
@@ -2448,8 +2481,6 @@ jobs:
       - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
-      - name: Install Linux build tools
-        run: bash scripts/apt-ubuntu.sh build-essential
       - name: Install chore
         uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
         if: runner.os != 'Windows'
@@ -2487,6 +2518,8 @@ jobs:
             git clone --quiet --depth 1 --branch "$harness_ref" \
               https://github.com/antimatter-studios/fs-windows-test-harness.git ../fs-windows-test-harness
           fi
+      - name: Install Linux build tools
+        run: bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - id: nightly
         continue-on-error: true
         uses: dtolnay/rust-toolchain@master
@@ -3358,14 +3391,14 @@ jobs:
       - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
-      - name: Install Linux build tools
-        run: bash scripts/apt-ubuntu.sh build-essential
       - name: Install chore
         uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
         if: runner.os != 'Windows'
       - name: chore siblings
         run: |
           chore siblings
+      - name: Install Linux build tools
+        run: bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
         with:
@@ -3383,7 +3416,7 @@ jobs:
       # reader beside Windows.
       - name: Install man-db and ntfs-3g
         run: |
-          bash scripts/apt-ubuntu.sh man-db ntfs-3g
+          bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" man-db ntfs-3g
       - name: chore cli:install
         run: chore cli:install
       # FIRST on PATH, so a distribution's mkfs.ntfs later on PATH is the one
@@ -3466,18 +3499,18 @@ jobs:
       - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
-      - name: C toolchain for the gated runner
-        # Only a self-hosted Linux runner lacks it; the hosted image has it.
-        run: |
-          if [ "$RUNNER_OS" = Linux ] && [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
-            bash scripts/apt-ubuntu.sh build-essential
-          fi
       - name: Install chore
         uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
         if: runner.os != 'Windows'
       - name: chore siblings
         run: |
           chore siblings
+      - name: C toolchain for the gated runner
+        # Only a self-hosted Linux runner lacks it; the hosted image has it.
+        run: |
+          if [ "$RUNNER_OS" = Linux ] && [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
+            bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
+          fi
       - name: Pinned box cache key
         id: vm-host
         run: echo "box-cache-key=$(bash ../fs-linux-test-harness/scripts/ci-setup-linux.sh --box-cache-key)" >> "$GITHUB_OUTPUT"
@@ -3553,15 +3586,15 @@ jobs:
       - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
-      - name: C toolchain for the gated runner
-        if: runner.environment == 'self-hosted'
-        run: bash scripts/apt-ubuntu.sh build-essential
       - name: Install chore
         uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
         if: runner.os != 'Windows'
       - name: chore siblings
         run: |
           chore siblings
+      - name: C toolchain for the gated runner
+        if: runner.environment == 'self-hosted'
+        run: bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Upstream virtiofsd 1.14.0
         # Ubuntu 24.04 packages virtiofsd 1.10.0, which never answers a
         # non-UTF-8 xattr name (fs-linux-test-harness #274), and the harness's
@@ -3641,14 +3674,14 @@ jobs:
       - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
-      - name: Install Linux build tools
-        run: bash scripts/apt-ubuntu.sh build-essential
       - name: Install chore
         uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
         if: runner.os != 'Windows'
       - name: chore siblings
         run: |
           chore siblings
+      - name: Install Linux build tools
+        run: bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
         with:
