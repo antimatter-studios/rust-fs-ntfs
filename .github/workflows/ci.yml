@@ -545,6 +545,12 @@ jobs:
         env:
           CARGO_BUILD_JOBS: 2
         run: nice -n 10 cargo test --locked --manifest-path scripts/logfile-record-oracle/Cargo.toml --test raw_location -- --nocapture
+      - name: The independent decoder reads the native writer's resident update and forget
+        if: always()
+        timeout-minutes: 8
+        env:
+          CARGO_BUILD_JOBS: 2
+        run: nice -n 10 cargo test --locked --manifest-path scripts/logfile-record-oracle/Cargo.toml --test native_writer -- --nocapture
       - name: Upload raw Windows record-position evidence
         if: always()
         uses: actions/upload-artifact@v4
