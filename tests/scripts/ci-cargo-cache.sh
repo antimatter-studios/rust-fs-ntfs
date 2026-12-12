@@ -7,7 +7,8 @@
 # raced for one key. So, in ci.yml:
 #
 #   - only the main-only `cargo-cache` job saves a Cargo cache;
-#   - every other job restores, with the same paths and the same key;
+#   - every other job restores, with the same paths and the same key, so no
+#     job restores a key nothing saves;
 #   - `cargo-cache` removes this crate's own artifacts before it saves;
 #   - the kernel job restores the Vagrant box that `box-cache` saves;
 #   - no job runs one identical step twice.
@@ -32,9 +33,11 @@ KEY = ("cargo-deps-${{ runner.os }}-${{ runner.arch }}-"
 PREFIX = "cargo-deps-${{ runner.os }}-${{ runner.arch }}-"
 MAIN_ONLY = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
 # These restore a cache; a job dropped from the list would build cold unnoticed.
+# integration, cli and kernel restored keys nothing saved until #1592, so they
+# always built cold.
 READERS = ("readonly-file-name", "test-linux-x64", "test-linux-arm64",
            "windows-native-read-fixtures", "windows-4kn-fixture", "asan",
-           "semver")
+           "semver", "integration", "cli", "kernel")
 
 
 def require(condition, message):
@@ -123,6 +126,8 @@ mutations = {
         s for s in j["cargo-cache"]["steps"] if "cargo clean" not in s.get("run", "")]),
     "lost reader": lambda j: j["semver"].update(steps=[
         s for s in j["semver"]["steps"] if "target" not in paths(s)]),
+    "unsaved key": lambda j: cache_step(j, "kernel", "actions/cache/restore")["with"].update(
+        key="Linux-X64-kernel-cargo-registry"),
     "repeated step": lambda j: j["test-linux-x64"]["steps"].extend(
         [{"name": "twice", "run": "cargo test"}] * 2),
 }
