@@ -10,6 +10,8 @@
 //! `sacl_state` distinguish absent, null, empty and non-empty ACLs from the raw
 //! present bit and offset, as GetSecurityDescriptorDacl/Sacl report them; no
 //! access decision is evaluated. `as_bytes` preserves all bytes for later decoders.
+//! `DescriptorParts` takes a parsed descriptor apart into owned parts and
+//! `encode` rebuilds it from them, byte for byte.
 
 use std::fmt;
 
@@ -512,6 +514,281 @@ impl<'a> AclState<'a> {
     }
 }
 
+/// One ACE taken apart. `Fields` holds a layout [`Ace::fields`] decodes;
+/// `Raw` holds every byte after the 4-byte ACE header of any other kind (or of
+/// a known kind whose layout does not decode), unmodified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AceBody {
+    Fields {
+        mask: u32,
+        /// `None` for a layout without the object Flags field.
+        object_flags: Option<u32>,
+        object_type: Option<[u8; 16]>,
+        inherited_object_type: Option<[u8; 16]>,
+        sid: Vec<u8>,
+        /// Callback application data or padding after the SID, kept raw.
+        trailing: Vec<u8>,
+    },
+    Raw(Vec<u8>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedAce {
+    pub ace_type: u8,
+    pub flags: u8,
+    pub body: AceBody,
+}
+
+impl OwnedAce {
+    pub fn from_ace(ace: Ace<'_>) -> Self {
+        let body = match ace.fields() {
+            Ok(Some(f)) => AceBody::Fields {
+                mask: f.mask,
+                object_flags: f.object_flags,
+                object_type: f.object_type,
+                inherited_object_type: f.inherited_object_type,
+                sid: f.sid.as_bytes().to_vec(),
+                trailing: f.trailing.to_vec(),
+            },
+            _ => AceBody::Raw(ace.as_bytes()[4..].to_vec()),
+        };
+        Self {
+            ace_type: ace.ace_type,
+            flags: ace.flags,
+            body,
+        }
+    }
+
+    /// The ACE's bytes; AceSize is the encoded length. Parts from a parsed
+    /// ACE always fit; an edit past 65535 bytes saturates AceSize and the
+    /// result does not parse.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = vec![self.ace_type, self.flags, 0, 0];
+        match &self.body {
+            AceBody::Fields {
+                mask,
+                object_flags,
+                object_type,
+                inherited_object_type,
+                sid,
+                trailing,
+            } => {
+                out.extend_from_slice(&mask.to_le_bytes());
+                if let Some(flags) = object_flags {
+                    out.extend_from_slice(&flags.to_le_bytes());
+                }
+                for guid in [object_type, inherited_object_type].into_iter().flatten() {
+                    out.extend_from_slice(guid);
+                }
+                out.extend_from_slice(sid);
+                out.extend_from_slice(trailing);
+            }
+            AceBody::Raw(payload) => out.extend_from_slice(payload),
+        }
+        let size = u16::try_from(out.len()).unwrap_or(u16::MAX);
+        out[2..4].copy_from_slice(&size.to_le_bytes());
+        out
+    }
+}
+
+/// One ACL taken apart: header bytes, ACEs in stored order, and the bytes
+/// between the last ACE and AclSize.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedAcl {
+    pub revision: u8,
+    pub sbz1: u8,
+    pub sbz2: u16,
+    pub aces: Vec<OwnedAce>,
+    pub padding: Vec<u8>,
+}
+
+impl OwnedAcl {
+    pub fn from_acl(acl: Acl<'_>) -> Self {
+        let b = acl.as_bytes();
+        let used: usize = 8 + acl.aces().map(|a| a.as_bytes().len()).sum::<usize>();
+        Self {
+            revision: b[0],
+            sbz1: b[1],
+            sbz2: u16::from_le_bytes([b[6], b[7]]),
+            aces: acl.aces().map(OwnedAce::from_ace).collect(),
+            padding: b[used..].to_vec(),
+        }
+    }
+
+    /// The ACL's bytes; AclSize and AceCount follow from the parts, and
+    /// saturate like [`OwnedAce::encode`].
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = vec![self.revision, self.sbz1, 0, 0, 0, 0];
+        out.extend_from_slice(&self.sbz2.to_le_bytes());
+        for ace in &self.aces {
+            out.extend_from_slice(&ace.encode());
+        }
+        out.extend_from_slice(&self.padding);
+        let size = u16::try_from(out.len()).unwrap_or(u16::MAX);
+        let count = u16::try_from(self.aces.len()).unwrap_or(u16::MAX);
+        out[2..4].copy_from_slice(&size.to_le_bytes());
+        out[4..6].copy_from_slice(&count.to_le_bytes());
+        out
+    }
+}
+
+/// Where stored components sat: the roles sharing one offset, in stored order,
+/// with the bytes between the previous component (or the header) and them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placement {
+    pub roles: Vec<Component>,
+    pub gap: Vec<u8>,
+}
+
+/// A descriptor taken apart into owned parts that rebuild it.
+///
+/// Absent, null and empty ACLs stay distinct: absent is a clear present bit in
+/// `control`, null is a set bit with `None`, empty is `Some` with no ACEs.
+/// `layout` keeps the stored order of the components, shared offsets and the
+/// bytes between them, and `tail` keeps every byte after the last component,
+/// so [`DescriptorParts::encode`] rebuilds a parsed descriptor byte for byte.
+/// Components whose stored bytes overlap another's (other than a shared start)
+/// are left out of `layout` and laid out after the others in SACL, DACL,
+/// owner, group order, so their rebuild is valid but not byte-identical.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DescriptorParts {
+    pub revision: u8,
+    pub resource_manager_control: u8,
+    pub control: u16,
+    pub owner: Option<Vec<u8>>,
+    pub group: Option<Vec<u8>>,
+    pub sacl: Option<OwnedAcl>,
+    pub dacl: Option<OwnedAcl>,
+    pub layout: Vec<Placement>,
+    pub tail: Vec<u8>,
+}
+
+impl DescriptorParts {
+    pub fn from_descriptor(sd: &SecurityDescriptor<'_>) -> Self {
+        let bytes = sd.as_bytes();
+        let h = sd.header;
+        let mut stored: Vec<(usize, usize, Component)> = [
+            (
+                h.owner_offset,
+                sd.owner.map(|s| s.as_bytes().len()),
+                Component::Owner,
+            ),
+            (
+                h.group_offset,
+                sd.group.map(|s| s.as_bytes().len()),
+                Component::Group,
+            ),
+            (
+                h.sacl_offset,
+                sd.sacl().map(|a| a.as_bytes().len()),
+                Component::Sacl,
+            ),
+            (
+                h.dacl_offset,
+                sd.dacl().map(|a| a.as_bytes().len()),
+                Component::Dacl,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(offset, len, role)| Some((offset as usize, len?, role)))
+        .collect();
+        stored.sort_by_key(|&(offset, len, _)| (offset, len));
+        let mut layout: Vec<Placement> = Vec::new();
+        let mut end = HEADER_BYTES;
+        let mut last: Option<(usize, usize)> = None;
+        for (offset, len, role) in stored {
+            if last == Some((offset, len)) {
+                if let Some(p) = layout.last_mut() {
+                    p.roles.push(role);
+                }
+                continue;
+            }
+            if offset < end {
+                continue; // overlaps: rebuilt canonically, see the type's docs
+            }
+            layout.push(Placement {
+                roles: vec![role],
+                gap: bytes[end..offset].to_vec(),
+            });
+            end = offset + len;
+            last = Some((offset, len));
+        }
+        Self {
+            revision: h.revision,
+            resource_manager_control: h.resource_manager_control,
+            control: h.control,
+            owner: sd.owner.map(|s| s.as_bytes().to_vec()),
+            group: sd.group.map(|s| s.as_bytes().to_vec()),
+            sacl: sd.sacl().map(OwnedAcl::from_acl),
+            dacl: sd.dacl().map(OwnedAcl::from_acl),
+            layout,
+            tail: bytes[end..].to_vec(),
+        }
+    }
+
+    fn component(&self, role: Component) -> Option<Vec<u8>> {
+        match role {
+            Component::Owner => self.owner.clone(),
+            Component::Group => self.group.clone(),
+            Component::Sacl => self.sacl.as_ref().map(OwnedAcl::encode),
+            Component::Dacl => self.dacl.as_ref().map(OwnedAcl::encode),
+            Component::Header | Component::Ace => None,
+        }
+    }
+
+    /// A self-relative descriptor built from the parts alone. Offsets follow
+    /// from `layout`; a role present in the parts but not in `layout` is placed
+    /// after it, and a role in `layout` with no part is skipped with its gap.
+    /// Roles that shared an offset and no longer hold equal bytes are split:
+    /// the first keeps the offset and the others are placed after `layout`.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = vec![0; HEADER_BYTES];
+        out[0] = self.revision;
+        out[1] = self.resource_manager_control;
+        out[2..4].copy_from_slice(&self.control.to_le_bytes());
+        let mut placed = Vec::new();
+        let put =
+            |out: &mut Vec<u8>, placed: &mut Vec<Component>, roles: &[Component], gap: &[u8]| {
+                let Some(bytes) = roles.iter().find_map(|&r| self.component(r)) else {
+                    return;
+                };
+                out.extend_from_slice(gap);
+                let offset = u32::try_from(out.len()).unwrap_or(u32::MAX);
+                for &role in roles {
+                    // A shared offset stays shared only while the parts agree.
+                    if self.component(role).as_ref() != Some(&bytes) {
+                        continue;
+                    }
+                    let slot = match role {
+                        Component::Owner => 4,
+                        Component::Group => 8,
+                        Component::Sacl => 12,
+                        Component::Dacl => 16,
+                        Component::Header | Component::Ace => continue,
+                    };
+                    out[slot..slot + 4].copy_from_slice(&offset.to_le_bytes());
+                    placed.push(role);
+                }
+                out.extend_from_slice(&bytes);
+            };
+        for p in &self.layout {
+            put(&mut out, &mut placed, &p.roles, &p.gap);
+        }
+        for role in [
+            Component::Sacl,
+            Component::Dacl,
+            Component::Owner,
+            Component::Group,
+        ] {
+            if !placed.contains(&role) {
+                put(&mut out, &mut placed, &[role], &[]);
+            }
+        }
+        out.extend_from_slice(&self.tail);
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -907,5 +1184,118 @@ mod tests {
         assert_eq!(o.object_type, Some(GUID_A));
         assert_eq!(o.inherited_object_type, None);
         assert_eq!(o.ace.as_bytes(), entry);
+    }
+
+    fn sid(rid: u8) -> Vec<u8> {
+        vec![1, 1, 0, 0, 0, 0, 0, 5, rid, 0, 0, 0]
+    }
+
+    /// A descriptor laid out unlike Windows: DACL after a gap, one SID shared
+    /// by owner and group, an unknown ACE kind, ACL padding and a tail.
+    fn unusual() -> Vec<u8> {
+        let mut b = vec![0; 20];
+        b[0] = 1;
+        b[1] = 0x5a;
+        b[2..4].copy_from_slice(&(0x8000u16 | 0x4 | 0x10).to_le_bytes());
+        // owner and group share one SID at 20; SACL null (present, offset 0).
+        b[4..8].copy_from_slice(&20u32.to_le_bytes());
+        b[8..12].copy_from_slice(&20u32.to_le_bytes());
+        b.extend_from_slice(&sid(18));
+        b.extend_from_slice(&[0xee; 4]); // gap
+        let dacl = b.len() as u32;
+        b[16..20].copy_from_slice(&dacl.to_le_bytes());
+        let mut allow = vec![0, 0x13, 0, 0];
+        allow.extend_from_slice(&0x0012_0089u32.to_le_bytes());
+        allow.extend_from_slice(&sid(32));
+        allow.extend_from_slice(&[7, 7, 7, 7]); // trailing bytes in AceSize
+        let size = allow.len() as u16;
+        allow[2..4].copy_from_slice(&size.to_le_bytes());
+        let unknown = [0x7f, 0x01, 8, 0, 0xca, 0xfe, 0xba, 0xbe];
+        let acl_size = 8 + allow.len() + unknown.len() + 4;
+        b.extend_from_slice(&[2, 0x11]);
+        b.extend_from_slice(&(acl_size as u16).to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&0x3344u16.to_le_bytes());
+        b.extend_from_slice(&allow);
+        b.extend_from_slice(&unknown);
+        b.extend_from_slice(&[0xaa; 4]); // ACL padding
+        b.extend_from_slice(&[0xd0, 0x0d]); // tail
+        b
+    }
+
+    #[test]
+    fn parts_rebuild_unusual_layouts_byte_for_byte() {
+        let b = unusual();
+        let d = SecurityDescriptor::parse(&b).unwrap();
+        let parts = DescriptorParts::from_descriptor(&d);
+        assert_eq!(parts.encode(), b);
+        assert_eq!(parts.layout[0].roles, [Component::Owner, Component::Group]);
+        assert_eq!(parts.layout[1].gap, [0xee; 4]);
+        assert_eq!(parts.tail, [0xd0, 0x0d]);
+        assert_eq!(d.sacl_state(), AclState::Null);
+        let dacl = parts.dacl.as_ref().unwrap();
+        assert_eq!(
+            (dacl.sbz1, dacl.sbz2, &dacl.padding[..]),
+            (0x11, 0x3344, &[0xaa; 4][..])
+        );
+        assert_eq!(
+            dacl.aces[1].body,
+            AceBody::Raw(vec![0xca, 0xfe, 0xba, 0xbe])
+        );
+        match &dacl.aces[0].body {
+            AceBody::Fields { mask, trailing, .. } => {
+                assert_eq!((*mask, &trailing[..]), (0x0012_0089, &[7u8; 4][..]))
+            }
+            AceBody::Raw(_) => panic!("allow ACE has fields"),
+        }
+    }
+
+    #[test]
+    fn parts_keep_absent_null_and_empty_apart() {
+        let mut b = vec![0; 20];
+        b[0] = 1;
+        b[2..4].copy_from_slice(&(0x8000u16 | 0x4).to_le_bytes());
+        let null = DescriptorParts::from_descriptor(&SecurityDescriptor::parse(&b).unwrap());
+        b[16..20].copy_from_slice(&20u32.to_le_bytes());
+        b.extend_from_slice(&[2, 0, 8, 0, 0, 0, 0, 0]);
+        let empty = DescriptorParts::from_descriptor(&SecurityDescriptor::parse(&b).unwrap());
+        assert_eq!(empty.encode(), b);
+        let mut absent = null.clone();
+        absent.control &= !0x4;
+        for parts in [&null, &empty, &absent] {
+            let rebuilt = parts.encode();
+            let d = SecurityDescriptor::parse(&rebuilt).unwrap();
+            let state = match d.dacl_state() {
+                AclState::Absent => "absent",
+                AclState::Null => "null",
+                AclState::Empty(_) => "empty",
+                AclState::NonEmpty(_) => "non-empty",
+            };
+            let want = if parts == &null {
+                "null"
+            } else if parts == &empty {
+                "empty"
+            } else {
+                "absent"
+            };
+            assert_eq!(state, want);
+        }
+    }
+
+    #[test]
+    fn edited_parts_rebuild_with_new_sizes_and_offsets() {
+        let mut parts =
+            DescriptorParts::from_descriptor(&SecurityDescriptor::parse(&unusual()).unwrap());
+        parts.owner = Some(vec![1, 2, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 9, 0, 0, 0]);
+        parts.dacl.as_mut().unwrap().aces.remove(1);
+        let rebuilt = parts.encode();
+        let d = SecurityDescriptor::parse(&rebuilt).unwrap();
+        assert_eq!(
+            d.owner.unwrap().subauthorities().collect::<Vec<_>>(),
+            [21, 9]
+        );
+        assert_eq!(d.group.unwrap().as_bytes(), sid(18));
+        assert_eq!(d.dacl().unwrap().ace_count(), 1);
+        assert_eq!(DescriptorParts::from_descriptor(&d).encode(), rebuilt);
     }
 }
