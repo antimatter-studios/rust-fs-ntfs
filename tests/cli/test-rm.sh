@@ -39,7 +39,8 @@ jq_check "rmdir of a directory with files in it says so" '.code == 4 and (.error
 check "rmdir of a directory with files in it left the image byte-identical" cmp -s "$img" "$SANDBOX/before.img"
 fs.ntfs "$img" rm /d/missing >/dev/null 2>"$SANDBOX/x.err"
 check "rm of a missing path exits 4" test $? -eq 4
-jq_check "rm of a missing path says so" '.code == 4 and (.error | test("not found"))' "$SANDBOX/x.err"
+jq_check "rm of a missing path reports the not_found kind" \
+    '.code == 4 and .kind == "not_found"' "$SANDBOX/x.err"
 
 # Every file, in an order fixed by a seed and by nothing about the index.
 awk 'BEGIN { srand(495) } { print rand() "\t" $0 }' "$names" | sort | cut -f2 >"$SANDBOX/order"
