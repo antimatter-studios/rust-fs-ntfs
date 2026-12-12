@@ -133,7 +133,23 @@ fn ntfs_3g_lists_a_directory_grown_past_sixty_four_index_blocks() {
         &extra[..extra.len().min(5)],
         &missing[..missing.len().min(5)]
     );
-    assert_eq!(listed, expected, "ntfs-3g lost or reordered names");
+    assert_eq!(
+        listed.len(),
+        expected.len(),
+        "ntfs-3g lost names past the count check"
+    );
+    // Name the first position that disagrees: a leaf split that put an entry
+    // on the wrong side of its neighbours, and a reader that prints in an
+    // order other than the collation, both look like a reordered list.
+    if let Some(at) = (0..expected.len()).find(|&i| listed[i] != expected[i]) {
+        let from = at.saturating_sub(2);
+        let to = (at + 3).min(expected.len());
+        panic!(
+            "the first name out of place is at {at}: ntfs-3g {:?}, wanted {:?}",
+            &listed[from..to],
+            &expected[from..to]
+        );
+    }
 
     for &i in &with_content {
         let file = format!("/d/{}", name(i));
