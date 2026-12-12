@@ -2,7 +2,9 @@
 # A new head cancels the obsolete runs of the same workflow and pull request.
 # Pushes to main, merge groups, scheduled and manual runs, and `red:`
 # evidence runs each get a group of their own, so nothing cancels or replaces
-# them (#1360, #1403).
+# them (#1360, #1403). A draft run joins the pull request's group only when
+# it is the conversion to draft, so a draft run that skips its own jobs can
+# never cancel the newest commit's real run (#1592, INFRA-06).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -18,7 +20,8 @@ except ImportError:
 SUPERSEDABLE = (
     "github.event_name == 'pull_request' && "
     "!startsWith(github.event.pull_request.title, 'red:') && "
-    "!startsWith(github.head_ref, 'red/')"
+    "!startsWith(github.head_ref, 'red/') && "
+    "(!github.event.pull_request.draft || github.event.action == 'converted_to_draft')"
 )
 EXPECTED = {
     "group": "${{ github.workflow }}-${{ " + SUPERSEDABLE
