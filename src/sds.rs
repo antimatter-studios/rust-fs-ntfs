@@ -421,6 +421,50 @@ pub fn find_descriptor(stream: &[u8], id: u32) -> Result<Option<&[u8]>, CatalogE
     Ok(mirror_only)
 }
 
+/// The value a `$Secure:$SII` entry carries: the 20-byte header of the
+/// `$SDS` entry it points at (hash, security id, offset, unpadded size).
+/// Windows resolves a security id through it, never by scanning `$SDS`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SiiEntry {
+    pub hash: u32,
+    pub security_id: u32,
+    /// Byte offset of the primary copy in `$SDS`.
+    pub offset: u64,
+    /// Unpadded size of the entry: header plus descriptor.
+    pub len: u32,
+}
+
+impl SiiEntry {
+    /// A `$SII` entry's data, which is exactly 20 bytes.
+    pub fn parse(value: &[u8]) -> Option<Self> {
+        if value.len() != SDS_HEADER_LEN as usize {
+            return None;
+        }
+        let u32_at = |o: usize| u32::from_le_bytes(value[o..o + 4].try_into().unwrap());
+        Some(SiiEntry {
+            hash: u32_at(SDS_HDR_HASH_OFF),
+            security_id: u32_at(SDS_HDR_SECURITY_ID_OFF),
+            offset: u64::from_le_bytes(
+                value[SDS_HDR_ENTRY_OFFSET_OFF..SDS_HDR_ENTRY_OFFSET_OFF + 8]
+                    .try_into()
+                    .unwrap(),
+            ),
+            len: u32_at(SDS_HDR_ENTRY_SIZE_OFF),
+        })
+    }
+}
+
+/// The descriptor a `$SII` entry points at.
+pub fn descriptor_for_sii<'a>(stream: &'a [u8], sii: &SiiEntry) -> Result<&'a [u8], CatalogError> {
+    match find_descriptor(stream, sii.security_id)? {
+        Some(d) => Ok(d),
+        None => Err(CatalogError {
+            kind: CatalogErrorKind::Unverified,
+            at: sii.offset,
+        }),
+    }
+}
+
 /// `$Secure` is MFT record 9 on every NTFS 3.x volume.
 const SECURE_RECORD: u64 = 9;
 
@@ -933,5 +977,94 @@ mod tests {
         let first = catalog(&moved).next().unwrap().unwrap();
         assert!(first.hash_verified());
         assert!(!first.offset_verified());
+    }
+
+    // --- resolving a security id through $SII (#1586, ACCESS-02) ----------
+
+    /// The 20-byte value a `$SII` entry carries for the entry at `at`.
+    fn sii_value(stream: &[u8], at: usize) -> Vec<u8> {
+        stream[at..at + 20].to_vec()
+    }
+
+    /// Two `$SDS` entries carry id 0x100. A scan by id takes the first;
+    /// Windows takes the one `$SII` points at, so the reader does too.
+    #[test]
+    fn a_security_id_is_read_where_sii_points_not_at_the_first_match() {
+        let first: Vec<u8> = (0..44u8).collect();
+        let second: Vec<u8> = vec![0x5Au8; 9];
+        let stream = build_sds(&[
+            SdEntry {
+                security_id: 0x100,
+                sd: &first,
+            },
+            SdEntry {
+                security_id: 0x100,
+                sd: &second,
+            },
+        ]);
+        assert_eq!(find_descriptor(&stream, 0x100).unwrap(), Some(&first[..]));
+        let at = sds_entry_total_len(first.len());
+        let sii = SiiEntry::parse(&sii_value(&stream, at)).expect("a 20-byte value");
+        assert_eq!(sii.security_id, 0x100);
+        assert_eq!(sii.offset, at as u64);
+        assert_eq!(descriptor_for_sii(&stream, &sii), Ok(&second[..]));
+    }
+
+    #[test]
+    fn a_sii_value_of_the_wrong_length_is_not_parsed() {
+        assert_eq!(SiiEntry::parse(&[0u8; 19]), None);
+        assert_eq!(SiiEntry::parse(&[0u8; 21]), None);
+    }
+
+    /// `$SII` points at a torn primary: its verified mirror is read.
+    /// Both torn: nothing is chosen, and the primary's offset is named.
+    #[test]
+    fn a_torn_primary_behind_sii_is_read_from_its_mirror_and_never_invented() {
+        let (bytes, sd0, _) = two_entry_stream();
+        let sii = SiiEntry::parse(&sii_value(&bytes, 0)).unwrap();
+        let mut torn = bytes.clone();
+        torn[20] ^= 0xff;
+        assert_eq!(descriptor_for_sii(&torn, &sii), Ok(&sd0[..]));
+        torn[SDS_MIRROR_GAP as usize + 20] ^= 0xff;
+        assert_eq!(
+            descriptor_for_sii(&torn, &sii),
+            Err(CatalogError {
+                kind: CatalogErrorKind::Unverified,
+                at: 0,
+            })
+        );
+    }
+
+    /// The entry `$SII` points at must be the one it describes: another
+    /// id, hash or length there is a conflict, refused and located.
+    #[test]
+    fn a_sii_value_that_disagrees_with_the_entry_it_points_at_is_refused() {
+        let (bytes, _, _) = two_entry_stream();
+        let good = sii_value(&bytes, 0);
+        for (field, at) in [("hash", 0usize), ("id", 4), ("length", 16)] {
+            let mut v = good.clone();
+            v[at] ^= 1;
+            let sii = SiiEntry::parse(&v).unwrap();
+            assert_eq!(
+                descriptor_for_sii(&bytes, &sii),
+                Err(CatalogError {
+                    kind: CatalogErrorKind::Unverified,
+                    at: 0,
+                }),
+                "a changed {field}"
+            );
+        }
+        // An offset past the stream, or into a mirror region, names
+        // the offset and reads nothing.
+        for off in [bytes.len() as u64 + 16, SDS_MIRROR_GAP] {
+            let mut v = good.clone();
+            v[8..16].copy_from_slice(&off.to_le_bytes());
+            let sii = SiiEntry::parse(&v).unwrap();
+            assert_eq!(
+                descriptor_for_sii(&bytes, &sii).map_err(|e| e.at),
+                Err(off),
+                "offset {off:#x}"
+            );
+        }
     }
 }
