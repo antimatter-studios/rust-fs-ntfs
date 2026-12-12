@@ -488,3 +488,110 @@ fn this_crate_reads_the_owner_group_and_mode_ntfs3_wrote() {
     }
     std::fs::remove_file(&img).unwrap();
 }
+
+#[test]
+fn ntfs3_reads_files_in_records_mft_grew_to_hold() {
+    // `$MFT` growth (#1602): `mft_bitmap::find_or_grow_free_record_io`
+    // appends an extent to `$MFT:$DATA`, lengthens `$MFT:$Bitmap` when it
+    // must, and hands out a record past the old end.
+    // `reserved_records_not_allocated` reads that back with this crate's own
+    // `MftBitmap`, which only proves the writer and the reader agree. Here
+    // the kernel grades it: every file, the ones in grown records included,
+    // must read back under ntfs3 with nothing logged, and ntfs3 must then
+    // allocate a record of its own in the grown `$MFT` and leave a tree this
+    // crate reads the same way.
+    let img = fresh_volume("kernel_mft_growth", 4096);
+    let mut want = Expected::default();
+    let (old_limit, grown_files) = {
+        let mut io = PathIo::open_rw(Path::new(&img)).expect("open");
+        let old_limit = fs_ntfs::mft_bitmap::locate_io(&mut io)
+            .expect("locate $MFT:$Bitmap")
+            .record_limit();
+        // Files until three of them sit in records past the old end, so
+        // the growth is crossed, not just reached.
+        let mut grown_files = Vec::new();
+        for i in 0u64..4096 {
+            if grown_files.len() == 3 {
+                break;
+            }
+            let name = format!("f{i:04}");
+            let at = format!("/{name}");
+            let data = payload(64 + (i as usize % 7) * 97, i);
+            let rec = write::create_file_io(&mut io, "/", &name)
+                .unwrap_or_else(|e| panic!("create {at}: {e:?}"));
+            write::write_file_contents_io(&mut io, &at, &data)
+                .unwrap_or_else(|e| panic!("write {at}: {e:?}"));
+            assert!(
+                !(16..fs_ntfs::mft_bitmap::FIRST_USER_RECORD).contains(&rec),
+                "{at} was given reserved record {rec}"
+            );
+            if rec >= old_limit {
+                grown_files.push((name.clone(), rec));
+            }
+            want.file(&name, &data);
+        }
+        (old_limit, grown_files)
+    };
+    assert_eq!(
+        grown_files.len(),
+        3,
+        "4096 files never took three records past $MFT's first {old_limit}"
+    );
+    let grown_limit = {
+        let mut io = PathIo::open_ro(Path::new(&img)).expect("open");
+        fs_ntfs::mft_bitmap::locate_io(&mut io)
+            .expect("locate the grown $MFT:$Bitmap")
+            .record_limit()
+    };
+    assert!(
+        grown_limit > old_limit,
+        "$MFT holds {grown_limit} records, no more than the {old_limit} it was formatted with"
+    );
+
+    let release = kernel_release();
+    let (got, dmesg) = kernel_report(&img);
+    let diff = differences(&want.0, &got);
+    assert!(
+        diff.is_empty(),
+        "ntfs3 ({release}) reads {img}, whose $MFT grew from {old_limit} to {grown_limit} \
+         records (files in grown records: {grown_files:?}), differently from what was \
+         written:\n{diff}"
+    );
+    assert_eq!(
+        dmesg,
+        Vec::<String>::new(),
+        "ntfs3 ({release}) complained about {img}, whose $MFT grew"
+    );
+
+    // ntfs3 allocates in the grown $MFT, and this crate reads its tree.
+    let (reported, dmesg) = kernel_write(
+        &img,
+        "cd \"$MNT\"\n\
+         mkdir by-ntfs3\n\
+         for i in $(seq 0 19); do printf 'ntfs3 wrote %04d\\n' \"$i\" > by-ntfs3/k$i; done",
+    );
+    assert_eq!(
+        dmesg,
+        Vec::<String>::new(),
+        "ntfs3 ({release}) complained while writing to {img}, whose $MFT grew"
+    );
+    for i in 0..20 {
+        want.file(
+            &format!("by-ntfs3/k{i}"),
+            format!("ntfs3 wrote {i:04}\n").as_bytes(),
+        );
+    }
+    want.dir("by-ntfs3");
+    let diff = differences(&want.0, &reported);
+    assert!(
+        diff.is_empty(),
+        "after writing, ntfs3 ({release}) reports {img} differently:\n{diff}"
+    );
+    let ours = read_back(&img, &reported);
+    let diff = differences(&reported, &ours);
+    assert!(
+        diff.is_empty(),
+        "this crate reads the tree ntfs3 ({release}) left in the grown $MFT differently:\n{diff}"
+    );
+    std::fs::remove_file(&img).unwrap();
+}
