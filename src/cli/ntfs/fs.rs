@@ -791,6 +791,8 @@ pub(super) fn ntfs_error(path: &str, e: Error) -> CliError {
 /// matches whatever the message says; every other error is
 /// [`ntfs_error`]'s. Only path resolution maps this way, so metadata that
 /// turns out missing part-way through a read is not taken for a missing path.
+/// [`write`] reports through it too, because a parent that is not there is
+/// the same missing path and keeps its exit 1.
 pub(super) fn read_error(path: &str, e: Error) -> CliError {
     match e.kind() {
         Kind::NotFound => CliError::not_found(format!("{path}: {e}")),
@@ -1926,13 +1928,14 @@ fn prepared_reporting<D: BlockIo, T>(
 /// input is read before the image is opened, so a failing producer
 /// (`false | fs.ntfs img write /f`) leaves the image as it was, and
 /// everything that can be refused (a missing parent, a directory at the
-/// path) is refused before anything is written.
+/// path) is refused before anything is written. A path whose parent is not
+/// there is the CLI contract's `not_found` kind, still exit 1.
 fn write(target: &OsString, offset: u64, path: &str) -> Result<Outcome, CliError> {
     let (parent, name) = split_path(path)?;
     let mut data = Vec::new();
     std::io::Read::read_to_end(&mut std::io::stdin().lock(), &mut data)
         .map_err(|e| CliError::failed(format!("read stdin: {e}")))?;
-    let (created, size) = edit(target, offset, path, |dev| {
+    let (created, size) = edit_reporting(target, offset, path, read_error, |dev| {
         let created = match read::resolve_path(dev, path) {
             Ok(record) => {
                 if read::read_stat(dev, record)?.is_dir {
