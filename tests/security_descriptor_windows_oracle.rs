@@ -3,7 +3,9 @@
 //! NTFS_SD_CAPTURE names the retained TSV capture (descriptor/control/SID bytes).
 #![cfg(windows)]
 
-use fs_ntfs::security_descriptor::{AclState, Component, ErrorKind, SecurityDescriptor, Sid};
+use fs_ntfs::security_descriptor::{
+    AceBody, AclState, Component, DescriptorParts, ErrorKind, SecurityDescriptor, Sid,
+};
 // Windows reads of the DACL: the presence flag, the ACL pointer, and per-ACE pointers.
 use std::ffi::c_void;
 use std::ptr;
@@ -1026,4 +1028,145 @@ fn windows_refuses_the_damaged_lengths_the_decoder_locates() {
         (e.offset, e.kind, e.component),
         (9, SidSubauthorityCount, Component::Ace)
     );
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+        sd: *const c_void,
+        revision: u32,
+        information: u32,
+        text: *mut *mut u16,
+        length: *mut u32,
+    ) -> i32;
+}
+
+/// Windows' own SDDL for a descriptor: owner, group, DACL, SACL and label.
+fn windows_sddl(bytes: &[u8]) -> String {
+    // OWNER | GROUP | DACL | SACL | LABEL | ATTRIBUTE | SCOPE
+    const EVERYTHING: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40;
+    let mut text = ptr::null_mut();
+    let mut len = 0;
+    unsafe {
+        assert_ne!(
+            IsValidSecurityDescriptor(bytes.as_ptr().cast()),
+            0,
+            "Windows refuses {}",
+            hex(bytes)
+        );
+        assert_ne!(
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                bytes.as_ptr().cast(),
+                1,
+                EVERYTHING,
+                &mut text,
+                &mut len
+            ),
+            0,
+            "Windows SDDL of {}: {}",
+            hex(bytes),
+            std::io::Error::last_os_error()
+        );
+        let wide = std::slice::from_raw_parts(text, len as usize);
+        let out = String::from_utf16_lossy(wide)
+            .trim_end_matches('\0')
+            .to_string();
+        LocalFree(text.cast());
+        out
+    }
+}
+
+/// ACCESS-01's round-trip half: every Windows-made descriptor is taken apart
+/// into owned parts (header, SIDs, ACLs, each ACE's mask, flags, GUIDs, SID and
+/// callback bytes, or the exact payload of a kind with no layout here) and
+/// rebuilt from those parts alone. Windows grades the rebuilt bytes: they are
+/// identical to its own, it accepts them, and it reads the same SDDL. One edit
+/// to a part changes what Windows reads, so the rebuild is not a byte copy.
+#[test]
+fn windows_authored_descriptors_round_trip_through_owned_parts() {
+    const OBJECT: &str = "00299570-246d-11d0-a768-00aa006e0529";
+    const INHERITED: &str = "bf967aba-0de6-11d0-a285-00aa003049e2";
+    const CONDITION: &str = "(@User.Title==\"PM\")";
+    let cases = [
+        "O:SYG:BA".to_string(),
+        "O:SY".to_string(),
+        "D:NO_ACCESS_CONTROL".to_string(),
+        "O:SYG:SYD:".to_string(),
+        "O:SYG:BAD:S:".to_string(),
+        "O:SYG:BAD:PAI(A;OICI;FA;;;SY)(D;ID;FR;;;WD)S:PAI(AU;SAFA;FR;;;WD)".to_string(),
+        format!("O:BAD:(OA;CI;CR;{OBJECT};{INHERITED};WD)(OD;;RP;;{INHERITED};AU)"),
+        format!("D:(XA;;FA;;;WD;{CONDITION})(ZA;;CR;{OBJECT};;WD;{CONDITION})"),
+        format!("S:(XU;SA;FA;;;WD;{CONDITION})(OU;SA;CR;{OBJECT};;WD)"),
+        // Kinds the parts keep as exact payload: mandatory label, resource attribute.
+        "S:(ML;OICI;NWNR;;;HI)".to_string(),
+        "S:(RA;;;;;WD;(\"Project\",TS,0,\"Alpha\",\"Beta\"))".to_string(),
+        "O:S-1-0x010000000005-21G:S-1-0xffffffffffff-4294967295".to_string(),
+    ];
+    let mut kinds = std::collections::BTreeSet::new();
+    for sddl in &cases {
+        let text = wide(sddl);
+        let mut address = ptr::null_mut();
+        let mut size = 0;
+        let bytes = unsafe {
+            assert_ne!(
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    text.as_ptr(),
+                    1,
+                    &mut address,
+                    &mut size
+                ),
+                0,
+                "Windows SDDL capture {sddl}: {}",
+                std::io::Error::last_os_error()
+            );
+            let sd = WindowsDescriptor(address);
+            std::slice::from_raw_parts(sd.0.cast::<u8>(), size as usize).to_vec()
+        };
+        let decoded = SecurityDescriptor::parse(&bytes).expect("decode Windows descriptor");
+        let parts = DescriptorParts::from_descriptor(&decoded);
+        for acl in [&parts.sacl, &parts.dacl].into_iter().flatten() {
+            for ace in &acl.aces {
+                kinds.insert(match ace.body {
+                    AceBody::Fields { .. } => "fields",
+                    AceBody::Raw(_) => "raw",
+                });
+            }
+        }
+        let rebuilt = parts.encode();
+        assert_eq!(hex(&rebuilt), hex(&bytes), "rebuilt bytes for {sddl}");
+        let reparsed = SecurityDescriptor::parse(&rebuilt).expect("decode rebuilt");
+        assert_eq!(DescriptorParts::from_descriptor(&reparsed), parts, "{sddl}");
+        assert_eq!(windows_sddl(&rebuilt), windows_sddl(&bytes), "{sddl}");
+    }
+    assert!(
+        kinds.contains("fields") && kinds.contains("raw"),
+        "{kinds:?}"
+    );
+
+    // Negative control: a changed mask is rebuilt, and Windows reads the change.
+    let text = wide("D:(A;;FR;;;WD)");
+    let mut address = ptr::null_mut();
+    let mut size = 0;
+    let bytes = unsafe {
+        assert_ne!(
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                text.as_ptr(),
+                1,
+                &mut address,
+                &mut size
+            ),
+            0
+        );
+        let sd = WindowsDescriptor(address);
+        std::slice::from_raw_parts(sd.0.cast::<u8>(), size as usize).to_vec()
+    };
+    let mut parts = DescriptorParts::from_descriptor(&SecurityDescriptor::parse(&bytes).unwrap());
+    let ace = &mut parts.dacl.as_mut().expect("DACL").aces[0];
+    match &mut ace.body {
+        AceBody::Fields { mask, .. } => *mask = 0x001f_01ff,
+        AceBody::Raw(_) => panic!("an allow ACE has fields"),
+    }
+    let edited = parts.encode();
+    assert_ne!(edited, bytes);
+    assert_eq!(windows_sddl(&edited), "D:(A;;FA;;;WD)");
 }
