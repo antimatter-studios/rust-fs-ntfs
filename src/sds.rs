@@ -651,7 +651,17 @@ impl SdsAppend {
     /// Write the entry and its mirror into `stream`, growing it with zero
     /// padding as needed. Bytes outside the two padded copies are not
     /// touched.
-    pub fn apply(&self, _stream: &mut Vec<u8>) {}
+    pub fn apply(&self, stream: &mut Vec<u8>) {
+        let padded = align_to_16(self.entry.len());
+        for at in [self.offset, self.mirror_offset()] {
+            let at = at as usize;
+            if stream.len() < at + padded {
+                stream.resize(at + padded, 0);
+            }
+            stream[at..at + self.entry.len()].copy_from_slice(&self.entry);
+            stream[at + self.entry.len()..at + padded].fill(0);
+        }
+    }
 }
 
 /// Why a descriptor cannot be added. Each refusal is decided before any
@@ -692,8 +702,71 @@ impl std::fmt::Display for SdsAddError {
 impl std::error::Error for SdsAddError {}
 
 /// Plan adding descriptor `sd` to the `$SDS` stream `stream`.
-pub fn plan_add(_stream: &[u8], _sd: &[u8]) -> Result<SdsAddPlan, SdsAddError> {
-    Err(SdsAddError::IdsExhausted)
+///
+/// `sd` must parse as a self-relative descriptor, and every primary entry
+/// in `stream` must verify: its hash, its offset field and its mirror. A
+/// verified primary holding exactly `sd` is reused. Otherwise the new entry
+/// takes the id after the highest one in use (0x100 on an empty stream) and
+/// starts at the 16-byte boundary after the last primary entry, or at the
+/// next primary region when it would cross the end of this one. Nothing is
+/// written: [`SdsAppend::apply`] does that, so a caller can stage `$SDS`,
+/// `$SII` and `$SDH` together and keep the volume unchanged on a refusal.
+pub fn plan_add(stream: &[u8], sd: &[u8]) -> Result<SdsAddPlan, SdsAddError> {
+    crate::security_descriptor::SecurityDescriptor::parse(sd).map_err(SdsAddError::Descriptor)?;
+    let gap = SDS_MIRROR_GAP;
+    let len = SDS_HEADER_LEN as usize + sd.len();
+    if len as u64 > gap {
+        return Err(SdsAddError::TooLarge { len });
+    }
+    let hash = sdh_hash(sd);
+    let mut existing = None;
+    let mut highest: Option<u32> = None;
+    let mut end = 0u64;
+    for entry in catalog(stream) {
+        let entry = entry.map_err(SdsAddError::Catalog)?;
+        if entry.copy != SdsCopy::Primary {
+            continue;
+        }
+        if !entry.hash_verified()
+            || !entry.offset_verified()
+            || mirror_state(stream, &entry) != MirrorState::Same
+        {
+            return Err(SdsAddError::Conflict { at: entry.physical });
+        }
+        if existing.is_none() && entry.stored_hash == hash && entry.descriptor == sd {
+            existing = Some(entry.security_id);
+        }
+        highest = Some(highest.map_or(entry.security_id, |h| h.max(entry.security_id)));
+        end = end.max(entry.physical + align_to_16(entry.declared_len as usize) as u64);
+    }
+    if let Some(security_id) = existing {
+        return Ok(SdsAddPlan::Existing { security_id });
+    }
+    let security_id = match highest {
+        None => 0x100,
+        Some(h) => h
+            .checked_add(1)
+            .ok_or(SdsAddError::IdsExhausted)?
+            .max(0x100),
+    };
+    let mut offset = end;
+    if !(offset / gap).is_multiple_of(2) {
+        offset = (offset / gap + 1) * gap;
+    }
+    if offset + len as u64 > (offset / gap + 1) * gap {
+        offset = (offset / gap + 2) * gap;
+    }
+    let mut entry = Vec::with_capacity(len);
+    entry.extend_from_slice(&hash.to_le_bytes());
+    entry.extend_from_slice(&security_id.to_le_bytes());
+    entry.extend_from_slice(&offset.to_le_bytes());
+    entry.extend_from_slice(&(len as u32).to_le_bytes());
+    entry.extend_from_slice(sd);
+    Ok(SdsAddPlan::Append(SdsAppend {
+        security_id,
+        offset,
+        entry,
+    }))
 }
 
 #[cfg(test)]
@@ -1305,7 +1378,8 @@ mod tests {
         assert_eq!(mirror_state(&stream, new), MirrorState::Same);
         // Only the two padded copies changed.
         for (i, (b, s)) in before.iter().zip(&stream).enumerate() {
-            let in_copy = |base: u64| (base..base + 112).contains(&(i as u64));
+            let padded = align_to_16(a.entry.len()) as u64;
+            let in_copy = |base: u64| (base..base + padded).contains(&(i as u64));
             if !in_copy(a.offset) && !in_copy(a.mirror_offset()) {
                 assert_eq!(b, s, "byte {i:#x} outside the new entry changed");
             }
@@ -1319,7 +1393,8 @@ mod tests {
         let SdsAddPlan::Append(b) = plan_add(&stream, &other_valid_sd()).unwrap() else {
             panic!("appended");
         };
-        assert_eq!((b.security_id, b.offset), (0x103, 96 + 112));
+        let padded = align_to_16(20 + sd.len()) as u64;
+        assert_eq!((b.security_id, b.offset), (0x103, 96 + padded));
     }
 
     #[test]
@@ -1352,7 +1427,10 @@ mod tests {
         };
         assert_eq!((a.security_id, a.offset), (0x101, 2 * SDS_MIRROR_GAP));
         a.apply(&mut stream);
-        assert_eq!(stream.len() as u64, 3 * SDS_MIRROR_GAP + 112);
+        assert_eq!(
+            stream.len() as u64,
+            3 * SDS_MIRROR_GAP + align_to_16(20 + sd.len()) as u64
+        );
         assert_eq!(find_descriptor(&stream, 0x101).unwrap(), Some(&sd[..]));
         assert_eq!(find_descriptor(&stream, 0x100).unwrap(), Some(&filler[..]));
     }
@@ -1388,13 +1466,27 @@ mod tests {
         let mut moved = stream.clone();
         moved[8..16].copy_from_slice(&999u64.to_le_bytes());
         assert_eq!(plan_add(&moved, &sd), Err(SdsAddError::Conflict { at: 0 }));
-        assert!(matches!(
-            plan_add(&stream[..64 + 24], &sd),
+        // A primary whose mirror the stream does not reach is a conflict.
+        assert_eq!(
+            plan_add(&stream[..64 + 32], &sd),
+            Err(SdsAddError::Conflict { at: 0 })
+        );
+        // A walk error is passed on with its location.
+        let mut crossing = Vec::new();
+        put_entry(
+            &mut crossing,
+            0,
+            0,
+            0x100,
+            &vec![0x11; SDS_MIRROR_GAP as usize - 12],
+        );
+        assert_eq!(
+            plan_add(&crossing, &sd),
             Err(SdsAddError::Catalog(CatalogError {
-                kind: CatalogErrorKind::Truncated,
-                ..
+                kind: CatalogErrorKind::CrossesRegion,
+                at: 0,
             }))
-        ));
+        );
     }
 
     #[test]
