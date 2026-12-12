@@ -116,6 +116,38 @@ else
     fail "$(cat "$scratch/out")"
 fi
 
+# 5. The negative control for the licence check (#1469, PLATFORM-10): the same
+# `problems` that check 4 runs, given a linked crate that must be refused.
+# Without these, a licence check that accepted everything would still pass.
+python3 -I - "$ROOT" >"$scratch/controls" 2>&1 <<'PY' || fail "the licence controls: $(cat "$scratch/controls")"
+import importlib.util, os, sys
+root = sys.argv[1]
+spec = importlib.util.spec_from_file_location("tpl", os.path.join(root, "scripts", "third-party-licenses.py"))
+tpl = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tpl)
+def pkg(lic):
+    p = {"name": "control", "version": "1.0.0"}
+    if lic is not None:
+        p["license"] = lic
+    return p
+refused = ["GPL-3.0-only", "LGPL-2.1-or-later", "AGPL-3.0-only", "MIT AND GPL-2.0-only",
+           None, "", "SEE LICENSE IN LICENSE.txt", "Proprietary", "MIT AND Proprietary"]
+accepted = ["MIT", "Apache-2.0", "MIT OR Apache-2.0", "Apache-2.0 WITH LLVM-exception",
+            "(MIT OR Apache-2.0) AND Unicode-3.0", "MIT OR GPL-3.0-only"]
+bad = []
+for lic in refused:
+    if not tpl.problems([pkg(lic)]):
+        bad.append(f"accepted {lic!r}, which must be refused")
+for lic in accepted:
+    if tpl.problems([pkg(lic)]):
+        bad.append(f"refused {lic!r}, which is permissive: {tpl.problems([pkg(lic)])}")
+for b in bad:
+    print(b, file=sys.stderr)
+sys.exit(1 if bad else 0)
+PY
+[ -s "$scratch/controls" ] \
+    || ok "the licence check refuses copyleft, undeclared and uncertain licences and accepts permissive ones"
+
 if [ "$fails" -ne 0 ]; then
     echo "FAIL package-preflight: $fails problem(s)" >&2
     exit 1

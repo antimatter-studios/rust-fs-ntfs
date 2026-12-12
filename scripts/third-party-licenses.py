@@ -110,14 +110,77 @@ def render(pkgs):
     return "\n".join(lines) + "\n"
 
 
+def allowed_licences():
+    """The permissive allow-list cargo-deny holds every dependency to (deny.toml)."""
+    import tomllib
+    with open(os.path.join(ROOT, "deny.toml"), "rb") as f:
+        return set(tomllib.load(f)["licenses"]["allow"])
+
+
+def permitted(expr, allow):
+    """Whether an SPDX expression can be satisfied by allowed licences alone.
+
+    `A OR B` needs one side, `A AND B` both, `X WITH Y` the whole phrase on the
+    list. Anything that is not on the list, including a licence the registry
+    cannot name ("SEE LICENSE IN ..."), is uncertain and not permitted.
+    """
+    tokens = re.findall(r"\(|\)|[^\s()]+", expr.replace("/", " OR "))
+    pos = 0
+
+    def peek():
+        return tokens[pos] if pos < len(tokens) else None
+
+    def take():
+        nonlocal pos
+        pos += 1
+        return tokens[pos - 1]
+
+    def parse_or():
+        ok = parse_and()
+        while peek() and peek().upper() == "OR":
+            take()
+            ok = parse_and() or ok
+        return ok
+
+    def parse_and():
+        ok = parse_atom()
+        while peek() and peek().upper() == "AND":
+            take()
+            ok = parse_atom() and ok
+        return ok
+
+    def parse_atom():
+        tok = peek()
+        if tok is None:
+            return False
+        if tok == "(":
+            take()
+            ok = parse_or()
+            if peek() == ")":
+                take()
+            return ok
+        take()
+        name = tok.rstrip("+")
+        if peek() and peek().upper() == "WITH" and pos + 1 < len(tokens):
+            take()
+            name = f"{name} WITH {take()}"
+        return name in allow or tok in allow
+
+    ok = parse_or()
+    return ok and pos == len(tokens)
+
+
 def problems(pkgs):
     out = []
+    allow = allowed_licences()
     for p in pkgs:
         expr = p.get("license") or ""
         if not expr:
             out.append(f"{p['name']} {p['version']}: declares no licence")
-        elif COPYLEFT.search(expr):
-            out.append(f"{p['name']} {p['version']}: {expr} is copyleft, which the shipped tools may not link")
+        elif not permitted(expr, allow):
+            why = ("copyleft, which the shipped tools may not link" if COPYLEFT.search(expr)
+                   else "not on the permissive allow-list in deny.toml, so uncertain")
+            out.append(f"{p['name']} {p['version']}: {expr} is {why}")
     return out
 
 
