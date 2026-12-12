@@ -127,3 +127,29 @@ fn an_id_from_windows_own_files_is_set_on_a_volume_windows_wrote() {
         write::set_security_id_io(&mut io, "/f", 0xffff_fff0),
     );
 }
+
+/// A file's descriptor is found as Windows finds it, through the id's
+/// `$Secure:$SII` entry (#1586): on a fresh volume that is the one entry
+/// the formatter wrote, at offset 0 of `$SDS`.
+#[test]
+fn a_files_descriptor_is_read_through_its_sii_entry() {
+    let (_img, mut io) = fresh_volume("read-through-sii");
+    let got = fs_ntfs::sds::file_descriptor_io(&mut io, "/f").expect("read /f's descriptor");
+    let parsed = fs_ntfs::security_descriptor::SecurityDescriptor::parse(&got)
+        .expect("the descriptor parses");
+    assert!(
+        parsed.owner.is_some(),
+        "the formatter's descriptor has an owner"
+    );
+    assert_eq!(fs_ntfs::sds::sdh_hash(&got), {
+        let sds = read::read_attribute_value_if_present(
+            &mut io,
+            9,
+            fs_ntfs::attr_io::AttrType::Data,
+            Some("$SDS"),
+        )
+        .expect("read $SDS")
+        .expect("$SDS present");
+        u32::from_le_bytes(sds[0..4].try_into().unwrap())
+    });
+}

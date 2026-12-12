@@ -392,29 +392,40 @@ fn si_security_id_offset(record: &[u8]) -> Result<usize, Error> {
 /// `$Secure` is MFT record 9 on every NTFS 3.x volume.
 const SECURE_RECORD: u64 = 9;
 
-/// Whether `$Secure:$SII` -- the view index Windows resolves a security
-/// id through -- holds an entry keyed by `security_id`. Every entry is
-/// read, in `$INDEX_ROOT` and in each allocated INDX block, as the
-/// directory reader does.
-fn security_id_is_defined_io<T: BlockIo + ?Sized>(
+/// The data of the `$Secure:$SII` entry keyed by `security_id` -- the
+/// view index Windows resolves a security id through -- or `None` when it
+/// has none. Every entry is read, in `$INDEX_ROOT` and in each allocated
+/// INDX block, as the directory reader does.
+pub(crate) fn sii_entry_io<T: BlockIo + ?Sized>(
     io: &mut T,
     security_id: u32,
-) -> Result<bool, Error> {
+) -> Result<Option<Vec<u8>>, Error> {
     let (_, record) =
         crate::read::read_index_record_io(io, SECURE_RECORD, crate::mkfs::stream::SII)?;
-    let mut keys = Vec::new();
+    let mut entries = Vec::new();
     let has_blocks =
-        index_io::collect_view_index_root_keys(&record, crate::mkfs::stream::SII, &mut keys)
+        index_io::collect_view_index_root_entries(&record, crate::mkfs::stream::SII, &mut entries)
             .map_err(|e| e.context("reading $Secure:$SII"))?;
     if has_blocks {
         let ia = idx_block::load_index_io(io, SECURE_RECORD, crate::mkfs::stream::SII)?;
         for vcn in ia.tree_block_vcns(io)? {
             let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
-            index_io::collect_view_indx_block_keys(&block, &mut keys)?;
+            index_io::collect_view_indx_block_entries(&block, &mut entries)?;
         }
     }
     let wanted = security_id.to_le_bytes();
-    Ok(keys.iter().any(|key| key[..] == wanted))
+    Ok(entries
+        .into_iter()
+        .find(|entry| entry.key[..] == wanted)
+        .map(|entry| entry.data))
+}
+
+/// Whether `$Secure:$SII` holds an entry keyed by `security_id`.
+fn security_id_is_defined_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    security_id: u32,
+) -> Result<bool, Error> {
+    Ok(sii_entry_io(io, security_id)?.is_some())
 }
 
 /// Pick a valid security descriptor for a newly created child. Files inherit
