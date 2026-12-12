@@ -79,6 +79,15 @@ env:
   # escalation this runner needs.
   CI_APT_WRAPPER: sudo
   CI_GATE_NON_GATING: "asan-gate validate-mkfs-windows-gate validate-mkfs-windows ci-ok-gate"
+  # A boot that finds the node's memory in use waits for it to come back. The
+  # jobs run on the shared self-hosted pool, whose runner pods have no memory
+  # limit of their own (fs-linux-test-harness, measured), so a guest plus a
+  # neighbour's can exhaust the node and the kernel kills the runner process.
+  # The btrfs, xfs, bcachefs and harness workflows met the refusal and now
+  # wait; scripts/vm.sh reads this, waits in 30 s steps and refuses the boot
+  # as before once the window is spent, so a node that is genuinely too small
+  # still fails; it says why after five bounded minutes.
+  FLTH_HOST_MEMORY_WAIT_SECONDS: "300"
 
 jobs:
   # THE DEPENDENCIES ARE THE NEWEST RELEASE, always (owner policy): a
