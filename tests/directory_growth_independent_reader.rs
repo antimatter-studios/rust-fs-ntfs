@@ -52,13 +52,16 @@ fn ntfs_3g(tool: &str, arguments: &[&str]) -> Output {
 }
 
 /// The names ntfs-3g lists for `directory`, in the order it lists them.
+///
+/// ntfs-3g prints the listed directory itself as `.` and its parent as
+/// `..`; they are not index entries and no name this test created.
 fn ntfsls(img: &str, directory: &str) -> Vec<String> {
     let result = ntfs_3g("ntfsls", &["-p", directory, img]);
     String::from_utf8(result.stdout)
         .expect("ntfsls lists UTF-8 names")
         .lines()
         .map(|line| line.trim().to_string())
-        .filter(|line| !line.is_empty())
+        .filter(|line| !line.is_empty() && line != "." && line != "..")
         .collect()
 }
 
