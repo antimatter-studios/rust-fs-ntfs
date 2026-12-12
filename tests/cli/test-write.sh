@@ -289,7 +289,8 @@ check "mkdir -p of a path not from the root prints nothing on stdout" test ! -s 
 # Plain mkdir is unchanged: its parent must exist.
 fs.ntfs "$pimg" mkdir /m1/m2 >"$SANDBOX/p.out" 2>"$SANDBOX/p.err"
 check "plain mkdir under a missing parent exits 4" test $? -eq 4
-jq_check "plain mkdir under a missing parent says so" '.code == 4 and (.error | test("not found"))' "$SANDBOX/p.err"
+jq_check "plain mkdir under a missing parent reports the not_found kind" \
+    '.code == 4 and .kind == "not_found"' "$SANDBOX/p.err"
 
 # --offset: the same volume 1 MiB into a whole-disk image, the first MiB
 # left alone.
