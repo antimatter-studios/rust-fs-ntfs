@@ -117,12 +117,18 @@ fn ntfs_3g_lists_a_directory_grown_past_sixty_four_index_blocks() {
     // bitmap bit left clear for a published block leaves names out.
     let listed = ntfsls(&img, "/d");
     let expected: Vec<String> = (0..NAMES).map(name).collect();
-    assert_eq!(
+    // Name the entries that disagree rather than only the counts: a name the
+    // reader lists twice, or one it lists and this test never created, is
+    // the difference between a duplicated key and a stale block.
+    let extra: Vec<&String> = listed.iter().filter(|n| !expected.contains(n)).collect();
+    let missing: Vec<&String> = expected.iter().filter(|n| !listed.contains(n)).collect();
+    assert!(
+        listed.len() == expected.len() && extra.is_empty() && missing.is_empty(),
+        "ntfs-3g lists {} of {} names; extra {:?}, missing {:?}",
         listed.len(),
         expected.len(),
-        "ntfs-3g lists {} of {} names",
-        listed.len(),
-        expected.len()
+        &extra[..extra.len().min(5)],
+        &missing[..missing.len().min(5)]
     );
     assert_eq!(listed, expected, "ntfs-3g lost or reordered names");
 
