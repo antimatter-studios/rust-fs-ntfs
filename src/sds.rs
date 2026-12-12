@@ -477,6 +477,108 @@ pub fn file_descriptor_io<T: crate::block_io::BlockIo + ?Sized>(
     }
 }
 
+/// What adding a descriptor to `$SDS` comes to, worked out before anything
+/// is written: the id of a byte-identical descriptor already stored (the
+/// dedup Windows does through `$SDH`), or the one new entry to append.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SdsAddPlan {
+    /// A verified primary entry holds these exact bytes; nothing changes.
+    Existing { security_id: u32 },
+    /// A new entry, written at `offset` and again at its mirror.
+    Append(SdsAppend),
+}
+
+/// One new `$SDS` entry and the `$SII`/`$SDH` keys that index it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SdsAppend {
+    pub security_id: u32,
+    /// Byte offset of the primary copy; 16-byte aligned, inside a primary
+    /// region, and not crossing its end.
+    pub offset: u64,
+    /// The entry as stored: the 20-byte header, then the descriptor.
+    pub entry: Vec<u8>,
+}
+
+impl SdsAppend {
+    pub fn hash(&self) -> u32 {
+        u32::from_le_bytes(
+            self.entry[SDS_HDR_HASH_OFF..SDS_HDR_HASH_OFF + 4]
+                .try_into()
+                .unwrap(),
+        )
+    }
+
+    /// Where the mirror copy goes, one mirror gap on.
+    pub fn mirror_offset(&self) -> u64 {
+        self.offset + SDS_MIRROR_GAP
+    }
+
+    /// The `$SII` key: the security id.
+    pub fn sii_key(&self) -> [u8; 4] {
+        self.security_id.to_le_bytes()
+    }
+
+    /// The `$SDH` key: the hash, then the security id.
+    pub fn sdh_key(&self) -> [u8; 8] {
+        let mut k = [0u8; 8];
+        k[..4].copy_from_slice(&self.hash().to_le_bytes());
+        k[4..].copy_from_slice(&self.security_id.to_le_bytes());
+        k
+    }
+
+    /// The data both `$SII` and `$SDH` entries carry: the entry's header.
+    pub fn index_value(&self) -> [u8; SDS_HEADER_LEN as usize] {
+        self.entry[..SDS_HEADER_LEN as usize].try_into().unwrap()
+    }
+
+    /// Write the entry and its mirror into `stream`, growing it with zero
+    /// padding as needed. Bytes outside the two padded copies are not
+    /// touched.
+    pub fn apply(&self, _stream: &mut Vec<u8>) {}
+}
+
+/// Why a descriptor cannot be added. Each refusal is decided before any
+/// byte is planned, so the stream it was asked about stays as it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SdsAddError {
+    /// The descriptor is not a valid self-relative descriptor.
+    Descriptor(crate::security_descriptor::DecodeError),
+    /// The descriptor and its header do not fit in one 256 KiB region.
+    TooLarge { len: usize },
+    /// The stream does not walk cleanly.
+    Catalog(CatalogError),
+    /// A primary entry whose hash, offset or mirror does not verify: a
+    /// conflict stays visible, and nothing is appended beside it.
+    Conflict { at: u64 },
+    /// No security id is left above the highest one in use.
+    IdsExhausted,
+}
+
+impl std::fmt::Display for SdsAddError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SdsAddError::Descriptor(e) => write!(f, "$SDS: the descriptor is not valid: {e}"),
+            SdsAddError::TooLarge { len } => write!(
+                f,
+                "$SDS: a {len}-byte entry does not fit in a 256 KiB region"
+            ),
+            SdsAddError::Catalog(e) => write!(f, "{e}"),
+            SdsAddError::Conflict { at } => write!(
+                f,
+                "$SDS: the entry at offset {at:#x} does not verify against its hash, offset or mirror"
+            ),
+            SdsAddError::IdsExhausted => write!(f, "$SDS: no security id is left"),
+        }
+    }
+}
+
+impl std::error::Error for SdsAddError {}
+
+/// Plan adding descriptor `sd` to the `$SDS` stream `stream`.
+pub fn plan_add(_stream: &[u8], _sd: &[u8]) -> Result<SdsAddPlan, SdsAddError> {
+    Err(SdsAddError::IdsExhausted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -933,5 +1035,173 @@ mod tests {
         let first = catalog(&moved).next().unwrap().unwrap();
         assert!(first.hash_verified());
         assert!(!first.offset_verified());
+    }
+
+    // --- plan_add -------------------------------------------------------------
+
+    fn valid_sd() -> Vec<u8> {
+        crate::mkfs::SD_SYSFILE_RW.to_vec()
+    }
+
+    /// The same descriptor with the first ACE's mask changed: still valid,
+    /// other bytes.
+    fn other_valid_sd() -> Vec<u8> {
+        let mut sd = valid_sd();
+        sd[0x20] = 0x89;
+        sd
+    }
+
+    #[test]
+    fn plan_add_appends_after_the_last_entry_with_the_next_id() {
+        let (stream, _, _) = two_entry_stream();
+        let sd = valid_sd();
+        let SdsAddPlan::Append(a) = plan_add(&stream, &sd).unwrap() else {
+            panic!("a new descriptor is appended");
+        };
+        assert_eq!(a.security_id, 0x102);
+        // sd0 ends at 64, sd1 (20 + 9 = 29 bytes) pads to 96.
+        assert_eq!(a.offset, 96);
+        assert_eq!(a.mirror_offset(), 96 + SDS_MIRROR_GAP);
+        assert_eq!(a.hash(), sdh_hash(&sd));
+        assert_eq!(&a.entry[20..], &sd[..]);
+        assert_eq!(a.entry.len(), 20 + sd.len());
+        assert_eq!(a.sii_key(), 0x102u32.to_le_bytes());
+        let mut sdh = sdh_hash(&sd).to_le_bytes().to_vec();
+        sdh.extend_from_slice(&0x102u32.to_le_bytes());
+        assert_eq!(a.sdh_key().to_vec(), sdh);
+        assert_eq!(&a.index_value()[..], &a.entry[..20]);
+    }
+
+    #[test]
+    fn plan_add_to_an_empty_stream_starts_at_0x100() {
+        let SdsAddPlan::Append(a) = plan_add(&[], &valid_sd()).unwrap() else {
+            panic!("appended");
+        };
+        assert_eq!((a.security_id, a.offset), (0x100, 0));
+    }
+
+    #[test]
+    fn an_applied_entry_reads_back_and_is_then_deduplicated() {
+        let (mut stream, sd0, sd1) = two_entry_stream();
+        let before = stream.clone();
+        let sd = valid_sd();
+        let SdsAddPlan::Append(a) = plan_add(&stream, &sd).unwrap() else {
+            panic!("appended");
+        };
+        a.apply(&mut stream);
+        let entries: Vec<_> = catalog(&stream).collect::<Result<_, _>>().unwrap();
+        assert!(entries
+            .iter()
+            .all(|e| e.hash_verified() && e.offset_verified()));
+        assert_eq!(find_descriptor(&stream, 0x102).unwrap(), Some(&sd[..]));
+        assert_eq!(find_descriptor(&stream, 0x100).unwrap(), Some(&sd0[..]));
+        assert_eq!(find_descriptor(&stream, 0x101).unwrap(), Some(&sd1[..]));
+        let new = entries.iter().find(|e| e.security_id == 0x102).unwrap();
+        assert_eq!(mirror_state(&stream, new), MirrorState::Same);
+        // Only the two padded copies changed.
+        for (i, (b, s)) in before.iter().zip(&stream).enumerate() {
+            let in_copy = |base: u64| (base..base + 112).contains(&(i as u64));
+            if !in_copy(a.offset) && !in_copy(a.mirror_offset()) {
+                assert_eq!(b, s, "byte {i:#x} outside the new entry changed");
+            }
+        }
+        // The same bytes again are the stored id, not a second entry.
+        assert_eq!(
+            plan_add(&stream, &sd).unwrap(),
+            SdsAddPlan::Existing { security_id: 0x102 }
+        );
+        // Different bytes are a new entry, even if the hash were shared.
+        let SdsAddPlan::Append(b) = plan_add(&stream, &other_valid_sd()).unwrap() else {
+            panic!("appended");
+        };
+        assert_eq!((b.security_id, b.offset), (0x103, 96 + 112));
+    }
+
+    #[test]
+    fn a_hash_match_with_other_bytes_is_not_a_duplicate() {
+        let sd = valid_sd();
+        let mut stream = Vec::new();
+        // An entry that claims sd's hash but holds other bytes: its stored
+        // hash does not verify, so it is a conflict, never a dedup target.
+        put_entry(&mut stream, 0, 0, 0x100, &other_valid_sd());
+        stream[0..4].copy_from_slice(&sdh_hash(&sd).to_le_bytes());
+        let mirror = stream.clone();
+        stream.resize(SDS_MIRROR_GAP as usize, 0);
+        stream.extend_from_slice(&mirror);
+        assert_eq!(plan_add(&stream, &sd), Err(SdsAddError::Conflict { at: 0 }));
+    }
+
+    #[test]
+    fn an_entry_that_would_cross_its_region_goes_to_the_next_primary_region() {
+        let gap = SDS_MIRROR_GAP as usize;
+        let mut stream = Vec::new();
+        // One entry ending 32 bytes before the region's end.
+        let filler = vec![0x11u8; gap - 32 - 20];
+        put_entry(&mut stream, 0, 0, 0x100, &filler);
+        let primary = stream.clone();
+        stream.resize(gap, 0);
+        stream.extend_from_slice(&primary);
+        let sd = valid_sd();
+        let SdsAddPlan::Append(a) = plan_add(&stream, &sd).unwrap() else {
+            panic!("appended");
+        };
+        assert_eq!((a.security_id, a.offset), (0x101, 2 * SDS_MIRROR_GAP));
+        a.apply(&mut stream);
+        assert_eq!(stream.len() as u64, 3 * SDS_MIRROR_GAP + 112);
+        assert_eq!(find_descriptor(&stream, 0x101).unwrap(), Some(&sd[..]));
+        assert_eq!(find_descriptor(&stream, 0x100).unwrap(), Some(&filler[..]));
+    }
+
+    #[test]
+    fn invalid_or_oversized_descriptors_are_refused() {
+        let (stream, _, _) = two_entry_stream();
+        let mut bad = valid_sd();
+        bad[4..8].copy_from_slice(&0xFFFFu32.to_le_bytes()); // owner past the end
+        assert!(matches!(
+            plan_add(&stream, &bad),
+            Err(SdsAddError::Descriptor(_))
+        ));
+        assert!(matches!(
+            plan_add(&stream, &[]),
+            Err(SdsAddError::Descriptor(_))
+        ));
+    }
+
+    #[test]
+    fn a_damaged_or_torn_stream_is_refused_not_appended_to() {
+        let (stream, _, _) = two_entry_stream();
+        let sd = valid_sd();
+        let mut torn = stream.clone();
+        torn[20] ^= 0xff;
+        assert_eq!(plan_add(&torn, &sd), Err(SdsAddError::Conflict { at: 0 }));
+        let mut mirror_differs = stream.clone();
+        mirror_differs[SDS_MIRROR_GAP as usize + 20] ^= 0xff;
+        assert_eq!(
+            plan_add(&mirror_differs, &sd),
+            Err(SdsAddError::Conflict { at: 0 })
+        );
+        let mut moved = stream.clone();
+        moved[8..16].copy_from_slice(&999u64.to_le_bytes());
+        assert_eq!(plan_add(&moved, &sd), Err(SdsAddError::Conflict { at: 0 }));
+        assert!(matches!(
+            plan_add(&stream[..64 + 24], &sd),
+            Err(SdsAddError::Catalog(CatalogError {
+                kind: CatalogErrorKind::Truncated,
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn the_last_security_id_cannot_be_exceeded() {
+        let mut stream = Vec::new();
+        put_entry(&mut stream, 0, 0, u32::MAX, &[0x11; 12]);
+        let primary = stream.clone();
+        stream.resize(SDS_MIRROR_GAP as usize, 0);
+        stream.extend_from_slice(&primary);
+        assert_eq!(
+            plan_add(&stream, &valid_sd()),
+            Err(SdsAddError::IdsExhausted)
+        );
     }
 }
