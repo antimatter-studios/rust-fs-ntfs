@@ -881,7 +881,7 @@ tasks:
     # anyway, and the guest CI gives them is small.
     cmds:
       - bash ../rust-fs-core/scripts/tier.sh --refuse-skips kernel -- ../fs-linux-test-harness/scripts/vm.sh session cargo test --profile test-opt --locked --features cli,harness,kernel --test kernel_ntfs3 -- --test-threads=1
-      - bash ../rust-fs-core/scripts/test-floor.sh kernel 6
+      - bash ../rust-fs-core/scripts/test-floor.sh kernel 7
 
   test:
     desc: 'Every test tier CI runs, quietly: unit, unit (debug), mkfs, the whole suite, the kernel oracle, the installed tools, the host half of the cli matrix'
