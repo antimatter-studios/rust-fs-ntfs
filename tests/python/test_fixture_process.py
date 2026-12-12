@@ -171,16 +171,29 @@ class FixtureProcess(unittest.TestCase):
             f". '{helper}'\n"
             f"[IO.File]::WriteAllText('{lifecycle}', 'phase=blocking-storage state=started')\n"
             "Invoke-FixturePhase -PhaseName blocking-storage -PhaseTimeoutSeconds 1 -PhaseAction {\n"
-            "    [Threading.Thread]::Sleep(30000)\n"
+            "    [Threading.Thread]::Sleep(120000)\n"
             "}\n"
         )
-        deadline = 20
+        # The phase blocks for longer than ANY overall deadline below, so the
+        # watchdog's overall deadline is the one that always ends it, on a
+        # fast runner and a slow one alike. That deadline itself leaves room
+        # for a slow Windows runner to start PowerShell and load the helper
+        # before the child writes its lifecycle line: run 48908736256 spent
+        # the whole 20 s there, and this case then failed on
+        # `lifecycle.log` never having been written rather than on the phase
+        # it is about. The phase's own 1 s timer cannot stop a
+        # `[Threading.Thread]::Sleep`, which is the point of the case.
+        deadline = 40
         started = time.monotonic()
         result = self.run_child(source, timeout=deadline, executable=pwsh)
         self.assertEqual(result.returncode, 124, result.stdout + result.stderr)
         self.assertLess(time.monotonic() - started, deadline + KILL_ALLOWANCE_SECONDS)
         self.assertTrue(self.report()["timed_out"])
         self.assertIsNotNone(self.report()["exit_code"])
+        self.assertTrue(
+            self.lifecycle.exists(),
+            "the killed run left no lifecycle log, so nothing says which phase it was in",
+        )
         self.assertIn("phase=blocking-storage state=started", self.lifecycle.read_text())
         self.assertIn("phase=blocking-storage state=started", result.stderr)
 
