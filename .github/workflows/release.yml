@@ -319,5 +319,5 @@ jobs:
       # release-cli-from-core.sh refuses a tag or a moving ref here). The sibling
       # scripts follow FS_CORE_REF (main); this pin is the workflow, not the checkout.
     with:
-      core-ref: main
+      core-ref: latest
       toolchain: 1.95.0
