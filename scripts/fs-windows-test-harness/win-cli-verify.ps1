@@ -26,6 +26,10 @@
 #                                        a symbolic link whose target Windows reads
 #                                        as text, `/` given as `\`, and through which
 #                                        it reads size bytes of that SHA-256 (fs.ntfs ln -s)
+#   listed<TAB>/path<TAB>reparse|plain   the parent's directory listing, whose
+#                                        attributes Windows takes from the index entry
+#                                        and not the file record, marks the entry a
+#                                        reparse point, or not (rust-ntfs reparse, #1589)
 #   refuse<TAB>/path                     Windows refuses to make the directory chain
 #                                        /path, as fs.ntfs mkdir -p did: CreateDirectory
 #                                        fails because something is in the way
@@ -348,6 +352,29 @@ try {
                 } else {
                     $report += "FAIL refuse $($f[1]): Windows failed for another reason, Win32 error ${code}: $why"
                     $failures++
+                }
+            }
+            'listed' {
+                # Get-ChildItem enumerates the parent: each entry's attributes
+                # come from the directory index entry, which keeps its own copy
+                # of the reparse bit, so a stale entry reads wrong here even
+                # when the file record is right.
+                $slash = $f[1].LastIndexOf('/')
+                $leaf = $f[1].Substring($slash + 1)
+                $parent = "${letter}:" + ($f[1].Substring(0, $slash) -replace '/', '\') + '\'
+                $entry = @(Get-ChildItem -LiteralPath $parent -Force | Where-Object { $_.Name -ceq $leaf })
+                if ($entry.Count -ne 1) {
+                    $report += "FAIL listed $($f[1]): the listing holds $($entry.Count) entries of that name"
+                    $failures++
+                    continue
+                }
+                $isReparse = [bool]($entry[0].Attributes -band [System.IO.FileAttributes]::ReparsePoint)
+                $want = $f[2] -eq 'reparse'
+                if ($isReparse -ne $want) {
+                    $report += "FAIL listed $($f[1]): the directory entry's attributes are $($entry[0].Attributes); fs.ntfs left it $($f[2])"
+                    $failures++
+                } else {
+                    $report += "ok   listed $($f[1]) ($($f[2]))"
                 }
             }
             'objid' {

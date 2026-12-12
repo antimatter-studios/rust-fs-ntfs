@@ -476,6 +476,18 @@ host = "host"
 command = "bash scripts/cli-oracle.sh attrlist-links {image_dir}/{run_id}/{scenario.image}"
 expect_exit = 0
 
+[ops.cli-namespace]
+# #1589: fs.ntfs mv renames one of two same-named hard links in different
+# directories, in each direction, longer and the same length; rust-ntfs
+# reparse sets and changes a symbolic link on a file whose names go through
+# an $ATTRIBUTE_LIST into extension records, and sets and removes one on
+# another; then a clean fsck.ntfs. Writes <image>.manifest: every name, each
+# file's full set of names, each link's target and whether each name's
+# directory entry reads as a reparse point, for win-cli-verify.
+host = "host"
+command = "bash scripts/cli-oracle.sh namespace {image_dir}/{run_id}/{scenario.image}"
+expect_exit = 0
+
 [ops.cli-fragmented-data]
 # fs.ntfs write --at extends two files in turn, so each write adds a run and
 # the mapping pairs outgrow their attribute, which grows into its record and
