@@ -116,6 +116,34 @@ else
     fail "$(cat "$scratch/out")"
 fi
 
+# 5. The negative control for 4: the licence check itself, fed a linked crate
+# per bad input, must refuse each, and must accept a permissive one.
+python3 -I - "$ROOT/scripts" >"$scratch/control-out" 2>&1 <<'EOF' || fail "the licence control: $(cat "$scratch/control-out")"
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("tpl", sys.argv[1] + "/third-party-licenses.py")
+tpl = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tpl)
+def pkg(lic):
+    return {"name": "x", "version": "1.0.0", "license": lic}
+bad = {
+    "GPL-3.0-only": "GPL-3.0-only", "GPL-2.0-or-later": "GPL-2.0-or-later",
+    "LGPL-2.1-only": "LGPL-2.1-only", "AGPL-3.0-only": "AGPL-3.0-only",
+    "MIT OR GPL-3.0-only": "MIT OR GPL-3.0-only (a copyleft alternative)",
+    "": "no licence declared", None: "no licence declared",
+}
+fails = []
+for lic, label in bad.items():
+    if not tpl.problems([pkg(lic)]):
+        fails.append(f"accepted {label}")
+for lic in ("MIT", "Apache-2.0", "MIT OR Apache-2.0", "BSD-3-Clause"):
+    if tpl.problems([pkg(lic)]):
+        fails.append(f"refused permissive {lic}")
+for f in fails:
+    print(f, file=sys.stderr)
+sys.exit(1 if fails else 0)
+EOF
+[ -s "$scratch/control-out" ] || ok "the licence check refuses GPL, LGPL, AGPL and an undeclared licence, and accepts permissive ones"
+
 if [ "$fails" -ne 0 ]; then
     echo "FAIL package-preflight: $fails problem(s)" >&2
     exit 1
