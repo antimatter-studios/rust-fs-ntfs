@@ -3052,8 +3052,10 @@ struct IndexBlockAllocator {
     index: String,
     clusters: u64,
     volume_bitmap: crate::bitmap::BitmapLocation,
-    /// A non-resident `$Bitmap` cannot grow yet.
-    resident_bitmap: bool,
+    /// A non-resident `$Bitmap`, whose value is written to its clusters.
+    nonresident_bitmap: Option<NonresidentIndexBitmap>,
+    /// The bitmap before this insert, to put back on a failure.
+    original_bitmap: Vec<u8>,
     /// Cluster runs taken from the volume for this insert.
     taken: Vec<(u64, u64)>,
     dry_run: bool,
@@ -3071,13 +3073,16 @@ impl IndexBlockAllocator {
         let clusters = ia.block_size.div_ceil(ia.params.cluster_size);
         let bitmap = attr_io::find_attribute(record, AttrType::Bitmap, Some(index))
             .ok_or_else(|| Error::io(format!("$Bitmap:{index} missing")))?;
-        let resident_bitmap = bitmap.is_resident;
+        let nonresident_bitmap =
+            NonresidentIndexBitmap::of(record, &bitmap, ia.params.cluster_size)?;
+        let original_bitmap = ia.bitmap.clone();
         Ok(Self {
             ia,
             index: index.to_string(),
             clusters,
             volume_bitmap: crate::bitmap::locate_bitmap_io(io)?,
-            resident_bitmap,
+            nonresident_bitmap,
+            original_bitmap,
             taken: Vec::new(),
             dry_run,
             changed: false,
@@ -3096,12 +3101,6 @@ impl IndexBlockAllocator {
         let mapped_blocks = self.ia.data_length / self.ia.block_size;
         let reused = (0..mapped_blocks).find(|&b| !self.block_in_use(b));
         let block = reused.unwrap_or(mapped_blocks);
-        if !self.resident_bitmap {
-            return Err(Error::no_space(format!(
-                "index capacity: growing a non-resident $Bitmap:{} is not supported",
-                self.index
-            )));
-        }
         if block != 0 && self.ia.params.cluster_size > self.ia.block_size {
             return Err(Error::refused(
                 "growing an index whose blocks are smaller than the volume's clusters is not \
@@ -3174,7 +3173,11 @@ impl IndexBlockAllocator {
         // The bitmap grows eight bytes at a time. `finish_record` refuses
         // the insert if the record cannot hold the longer value.
         if byte >= self.ia.bitmap.len() {
-            self.ia.bitmap.resize((byte + 1).next_multiple_of(8), 0);
+            let length = (byte + 1).next_multiple_of(8);
+            if let Some(bitmap) = &self.nonresident_bitmap {
+                bitmap.check_fits(length, &self.index)?;
+            }
+            self.ia.bitmap.resize(length, 0);
         }
         self.ia.bitmap[byte] |= 1u8 << (block % 8);
         self.changed = true;
@@ -3219,8 +3222,16 @@ impl IndexBlockAllocator {
         let Some(bitmap) = attr_io::find_attribute(record, AttrType::Bitmap, Some(index)) else {
             return Ok(());
         };
+        if !bitmap.is_resident {
+            let length = self.ia.bitmap.len();
+            if let Some(nonresident) = &self.nonresident_bitmap {
+                nonresident.check_fits(length, index)?;
+            }
+            NonresidentIndexBitmap::set_length(record, &bitmap, length);
+            return Ok(());
+        }
         let length = bitmap.resident_value_length.unwrap_or(0) as usize;
-        if !bitmap.is_resident || length > self.ia.bitmap.len() {
+        if length > self.ia.bitmap.len() {
             return Err(Error::io(format!(
                 "index capacity: unsupported $Bitmap:{index} layout"
             )));
@@ -3272,6 +3283,9 @@ struct IndexSplitPlan {
     /// written after the routing has landed, never before.
     final_record: Vec<u8>,
     final_extensions: Vec<Vec<u8>>,
+    /// A non-resident bitmap's value with the new blocks in use and the
+    /// replaced ones not yet free; the allocator holds the final value.
+    published_bitmap: Vec<u8>,
     allocator: IndexBlockAllocator,
 }
 
@@ -3432,6 +3446,7 @@ fn plan_index_split_io<T: BlockIo + ?Sized>(
             let mut final_record = record.clone();
             let mut final_extensions: Vec<Vec<u8>> =
                 extensions.iter().map(|(_, b, _)| b.clone()).collect();
+            let published_bitmap = allocator.ia.bitmap.clone();
             for vcn in retired {
                 allocator.retire(vcn);
             }
@@ -3451,6 +3466,7 @@ fn plan_index_split_io<T: BlockIo + ?Sized>(
                 extensions,
                 final_record,
                 final_extensions,
+                published_bitmap,
                 allocator,
             })
         }
@@ -3490,14 +3506,22 @@ fn commit_index_split_io<T: BlockIo + ?Sized>(
         extensions,
         final_record,
         final_extensions,
+        published_bitmap,
         allocator,
     } = plan;
     let ia = &allocator.ia;
+    let nonresident = allocator.nonresident_bitmap.as_ref();
+    // A non-resident bitmap's value goes with the new blocks: it marks them in
+    // use, and still marks the replaced blocks, before anything routes there.
     let fresh = created
         .iter()
         .try_for_each(|(vcn, block)| idx_block::write_indx_block_io(io, ia, *vcn, block))
+        .and_then(|()| nonresident.map_or(Ok(()), |b| b.write_io(io, &published_bitmap)))
         .and_then(|()| Ok(io.sync()?));
     if let Err(e) = fresh {
+        if let Some(bitmap) = nonresident {
+            bitmap.write_io(io, &allocator.original_bitmap)?;
+        }
         allocator.release(io)?;
         return Err(e.context("write new INDX block"));
     }
@@ -3556,6 +3580,14 @@ fn commit_index_split_io<T: BlockIo + ?Sized>(
                 }
             })
     };
+    // Last, once the routing has landed, the replaced blocks go free.
+    let committed = committed.and_then(|()| match nonresident {
+        Some(bitmap) if allocator.ia.bitmap != published_bitmap => {
+            bitmap.write_io(io, &allocator.ia.bitmap)?;
+            Ok(io.sync()?)
+        }
+        _ => Ok(()),
+    });
     let Err(e) = committed else {
         return Ok(());
     };
@@ -3568,6 +3600,7 @@ fn commit_index_split_io<T: BlockIo + ?Sized>(
             })
         })
         .and_then(|()| crate::mft_io::restore_mft_record_io(io, parent_rec, &old_record))
+        .and_then(|()| nonresident.map_or(Ok(()), |b| b.write_io(io, &allocator.original_bitmap)))
         .and_then(|()| Ok(io.sync()?));
     if rollback.is_ok() {
         allocator.release(io)?;
@@ -8872,6 +8905,84 @@ fn write_index_node_io<T: BlockIo + ?Sized>(
     }
 }
 
+/// Where a non-resident index `$Bitmap` keeps its value on disk. Windows
+/// moves `$Bitmap:$I30` out of a full base record; its value is rewritten in
+/// its own clusters, and only the lengths in its header change.
+struct NonresidentIndexBitmap {
+    runs: Vec<DataRun>,
+    allocated: u64,
+    cluster_size: u64,
+}
+
+impl NonresidentIndexBitmap {
+    /// The bitmap `loc` describes in `record`, or `None` if it is resident.
+    fn of(
+        record: &[u8],
+        loc: &attr_io::AttrLocation,
+        cluster_size: u64,
+    ) -> Result<Option<Self>, Error> {
+        if loc.is_resident {
+            return Ok(None);
+        }
+        let attr = &record[loc.attr_offset..loc.attr_offset + loc.attr_length];
+        let field = |at: usize| u64::from_le_bytes(attr[at..at + 8].try_into().unwrap());
+        if field(attr_io::attr_off::NONRES_FIRST_VCN) != 0 {
+            return Err(Error::refused(
+                "a $Bitmap of an index split over several records is not supported",
+            ));
+        }
+        let pairs = loc
+            .non_resident_mapping_pairs_offset
+            .ok_or(Error::io("index bitmap has no mapping pairs"))? as usize;
+        let runs = crate::data_runs::decode_runs(&attr[pairs..])?;
+        let allocated = field(attr_io::attr_off::NONRES_ALLOCATED_LENGTH);
+        let mapped: u64 = runs.iter().map(|r| r.length).sum();
+        if runs.iter().any(|r| r.lcn.is_none()) || mapped * cluster_size < allocated {
+            return Err(Error::io("index bitmap's runs do not map its allocation"));
+        }
+        Ok(Some(Self {
+            runs,
+            allocated,
+            cluster_size,
+        }))
+    }
+
+    /// Refuse a value that would need more clusters than the bitmap has.
+    fn check_fits(&self, length: usize, index: &str) -> Result<(), Error> {
+        if length as u64 > self.allocated {
+            return Err(Error::no_space(format!(
+                "index capacity: $Bitmap:{index} would need more than its {} allocated bytes",
+                self.allocated
+            )));
+        }
+        Ok(())
+    }
+
+    /// Write `bytes` as the value, zeroing the rest of the allocation.
+    fn write_io<T: BlockIo + ?Sized>(&self, io: &mut T, bytes: &[u8]) -> Result<(), Error> {
+        let mut value = bytes.to_vec();
+        value.resize(self.allocated as usize, 0);
+        for (vcn, chunk) in value.chunks(self.cluster_size as usize).enumerate() {
+            let lcn = crate::data_runs::vcn_to_lcn(&self.runs, vcn as u64)
+                .ok_or(Error::io("index bitmap VCN is not mapped"))?;
+            io.write_all_at(lcn * self.cluster_size, chunk)?;
+        }
+        Ok(())
+    }
+
+    /// Set the data and initialized lengths of the bitmap at `loc` in `record`.
+    fn set_length(record: &mut [u8], loc: &attr_io::AttrLocation, length: usize) {
+        let length = (length as u64).to_le_bytes();
+        for field in [
+            attr_io::attr_off::NONRES_DATA_LENGTH,
+            attr_io::attr_off::NONRES_INITIALIZED_LENGTH,
+        ] {
+            let at = loc.attr_offset + field;
+            record[at..at + 8].copy_from_slice(&length);
+        }
+    }
+}
+
 /// Update the bitmap where the directory's list keeps it, including an
 /// extension record. Its id and list entry stay unchanged.
 fn clear_index_block_bits_io<T: BlockIo + ?Sized>(
@@ -8885,6 +8996,18 @@ fn clear_index_block_bits_io<T: BlockIo + ?Sized>(
     clear_index_block_bits_of(&mut record, index, ia, vcns)?;
     let loc = attr_io::find_attribute(&record, AttrType::Bitmap, Some(index))
         .ok_or_else(|| Error::io(format!("$Bitmap:{index} missing")))?;
+    if let Some(bitmap) = NonresidentIndexBitmap::of(&record, &loc, ia.params.cluster_size)? {
+        // The value is in the bitmap's own clusters; its length is unchanged.
+        let mut bytes = ia.bitmap.clone();
+        for &vcn in vcns {
+            let block = vcn * ia.vcn_unit() / ia.block_size;
+            if let Some(byte) = bytes.get_mut((block / 8) as usize) {
+                *byte &= !(1u8 << (block % 8));
+            }
+        }
+        bitmap.write_io(io, &bytes)?;
+        return Ok(io.sync()?);
+    }
     let attr = record[loc.attr_offset..loc.attr_offset + loc.attr_length].to_vec();
     let mut file = crate::attr_list::ListedFile::open(io, parent)?;
     file.replace(io, AttrType::Bitmap, index, attr)?;
@@ -8904,9 +9027,18 @@ fn clear_index_block_bits_of(
     let bitmap = attr_io::find_attribute(record, AttrType::Bitmap, Some(index))
         .ok_or_else(|| Error::io(format!("$Bitmap:{index} missing")))?;
     if !bitmap.is_resident {
-        return Err(Error::io(format!(
-            "freeing an index block in a non-resident $Bitmap:{index} is not supported"
-        )));
+        // `clear_index_block_bits_io` writes a non-resident value itself; the
+        // record does not change. Only check that each block has a bit.
+        let length = bitmap.non_resident_value_length.unwrap_or(0);
+        for &vcn in vcns {
+            let block = vcn * ia.vcn_unit() / ia.block_size;
+            if block / 8 >= length {
+                return Err(Error::io(format!(
+                    "index block {block} is past $Bitmap:{index}'s {length} bytes"
+                )));
+            }
+        }
+        return Ok(());
     }
     let value = bitmap.attr_offset
         + bitmap

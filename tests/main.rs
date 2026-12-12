@@ -112,6 +112,7 @@ mod hibernated_volume;
 mod image_compare;
 mod independent_reader_index_vcn;
 mod index_bitmap_growth;
+mod index_bitmap_nonresident;
 mod index_entry_carries_file_size;
 mod index_lookup_descent;
 mod index_name_collation;
