@@ -320,3 +320,50 @@ fn extended_attributes_belong_to_the_file_and_are_stored_upper_cased() {
     m.create("/", "f", false).unwrap();
     assert!(m.eas("/f").unwrap().is_empty());
 }
+
+#[test]
+fn a_move_into_another_directory_keeps_the_node_and_refuses_atomically() {
+    let mut m = tree();
+    let a = m.create("/", "a", true).unwrap();
+    m.create("/", "b", true).unwrap();
+    let f = m.create("/a", "f", false).unwrap();
+    m.write("/a/f", 0, b"moved").unwrap();
+    m.write_stream("/a/f", "s", b"st").unwrap();
+    m.write_ea("/a/f", b"e", 0, b"v").unwrap();
+    m.link("/a/f", "/b", "alias").unwrap();
+    m.move_to("/a/f", "/b", "g").unwrap();
+    assert_eq!(m.stat("/a/f"), Err(Error::Missing));
+    assert_eq!(m.stat("/b/g").unwrap().id, f);
+    assert_eq!(m.stat("/b/g").unwrap().links, 2);
+    assert_eq!(m.read("/b/g").unwrap(), b"moved");
+    assert_eq!(
+        m.streams("/b/g").unwrap(),
+        vec![("s".into(), b"st".to_vec())]
+    );
+    assert_eq!(m.eas("/b/g").unwrap().len(), 1);
+    // Another name of the same node is no destination: nothing changes.
+    m.move_to("/b/g", "/", "x").unwrap();
+    let before = m.clone();
+    m.move_to("/x", "/b", "ALIAS").unwrap();
+    assert_eq!(m, before);
+    // Refusals change nothing: an existing name, a missing or file parent,
+    // an invalid name, and a directory into itself or below itself.
+    m.create("/a", "taken", false).unwrap();
+    m.create("/a", "inner", true).unwrap();
+    let before = m.clone();
+    assert_eq!(m.move_to("/x", "/a", "TAKEN"), Err(Error::Exists));
+    assert_eq!(m.move_to("/x", "/missing", "y"), Err(Error::Missing));
+    assert_eq!(m.move_to("/x", "/a/taken", "y"), Err(Error::NotDirectory));
+    assert_eq!(m.move_to("/x", "/a", "a:b"), Err(Error::InvalidName));
+    assert_eq!(m.move_to("/a", "/a", "z"), Err(Error::InvalidPath));
+    assert_eq!(m.move_to("/a", "/a/inner", "z"), Err(Error::InvalidPath));
+    assert_eq!(m, before);
+    // Into the same directory a move is a rename without replacement.
+    assert_eq!(m.move_to("/a/taken", "/a", "inner"), Err(Error::Exists));
+    m.move_to("/a/taken", "/a", "TAKEN").unwrap();
+    assert!(m.list("/a").unwrap().iter().any(|(n, _)| n == "TAKEN"));
+    // A directory moves with its children into another directory.
+    m.move_to("/a", "/b", "a2").unwrap();
+    assert_eq!(m.stat("/b/a2").unwrap().id, a);
+    assert!(m.stat("/b/a2/TAKEN").is_ok());
+}
