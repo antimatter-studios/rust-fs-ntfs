@@ -341,6 +341,7 @@ fn execute(io: &mut PathIo, op: &Op) -> Result<(), Error> {
         Op::Unlink { path } => write::unlink_io(io, path),
         Op::Rmdir { path } => write::rmdir_io(io, path),
         Op::Link { path, parent, name } => write::link_io(io, path, parent, name),
+        Op::Move { path, parent, name } => write::move_to_io(io, path, parent, name),
         Op::WriteStream { path, stream, data } => {
             write::write_named_stream_io(io, path, stream, data)
         }
@@ -379,7 +380,12 @@ fn known_refusal(op: &Op, error: &Error) -> bool {
     ) && error.kind() == Kind::Refused
         && (error.contains("this driver does not move")
             || error.contains("is an attribute this driver moves"));
-    capacity || listed || unmoved
+    // `move_to` documents that a directory, and a name with a separate DOS
+    // 8.3 alias, is not yet moved into another directory (#600, #1591).
+    let unmoved_name = matches!(op, Op::Move { .. })
+        && error.kind() == Kind::Refused
+        && error.contains("not yet moved into another directory");
+    capacity || listed || unmoved || unmoved_name
 }
 
 /// A geometry the formatter refuses (#1025), with its reason, which must

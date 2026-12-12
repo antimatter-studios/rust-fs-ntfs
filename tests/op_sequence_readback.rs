@@ -431,6 +431,7 @@ fn committed_corpus_replays_every_seed() {
         "namespace-v1.json",
         "refusals-v1.json",
         "geometry-c512-r4096-v1.json",
+        "cross-parent-move-v1.json",
     ] {
         assert!(corpus.join(required).is_file(), "missing seed {required}");
     }
