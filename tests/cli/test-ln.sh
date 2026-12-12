@@ -142,6 +142,20 @@ refused() {
     check "ln $* leaves the image byte-identical" cmp -s "$img" "$SANDBOX/before.img"
 }
 
+# missing ARG...: fs.ntfs IMG ln ARG... refuses a path that is not there
+# with exit 4 and the CLI contract's `not_found` kind, whatever the human
+# message says, and the image byte-identical.
+missing() {
+    copy_image "$img" "$SANDBOX/before.img"
+    fs.ntfs "$img" ln "$@" >"$SANDBOX/x.out" 2>"$SANDBOX/x.err"
+    local rc=$?
+    check "ln $* exits 4 (got $rc: $(cat "$SANDBOX/x.err"))" test "$rc" -eq 4
+    check "ln $* prints nothing on stdout" test ! -s "$SANDBOX/x.out"
+    jq_check "ln $* reports the not_found kind" \
+        '.code == 4 and .kind == "not_found"' "$SANDBOX/x.err"
+    check "ln $* leaves the image byte-identical" cmp -s "$img" "$SANDBOX/before.img"
+}
+
 # A name already there, as Windows compares names: through $UpCase, so
 # case does not tell two names apart.
 refused 4 'already exists' /a2.txt /d/a3.txt
@@ -152,9 +166,9 @@ refused 4 'already exists' -s x.txt /d
 refused 1 'hardlink directory' /d /d-link
 refused 1 'hardlink directory' / /root-link
 # What is not there, and a directory that is a file.
-refused 4 'not found' /missing.txt /m.txt
-refused 4 'not found' /a2.txt /nowhere/x.txt
-refused 4 'not found' -s a2.txt /nowhere/x.txt
+missing /missing.txt /m.txt
+missing /a2.txt /nowhere/x.txt
+missing -s a2.txt /nowhere/x.txt
 refused 4 'not a directory' /a2.txt /a2.txt/x
 # Names Windows cannot address.
 refused 1 'cannot address' /a2.txt '/a:b'
