@@ -142,6 +142,7 @@ mod long_names;
 mod manyfiles;
 mod mapping_pairs_grow;
 mod metafiles_refuse_writes;
+mod mft_fragmented_growth;
 mod mft_inventory_windows_oracle;
 mod mft_io;
 mod mft_mirror_windows;

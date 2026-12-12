@@ -107,10 +107,12 @@ fn fill_vol(tag: &str) -> String {
     fresh_sized_vol(tag, FILL_VOL_SIZE, CLUSTER)
 }
 
-/// The refusals a full volume gives a create: no room for `$MFT` to grow,
-/// or no room for a new index block.
+/// The refusals a full volume gives a create: no room for `$MFT` to grow
+/// (in one run or several), or no room for a new index block.
 fn is_full_volume_refusal(err: &str) -> bool {
-    err.contains("no contiguous free run") || err.contains("index capacity: no ")
+    err.contains("no contiguous free run")
+        || err.contains("free clusters for $MFT growth")
+        || err.contains("index capacity: no ")
 }
 
 /// Create files named `prefix{NNNN}` in `dir` until `create_file` errors,
