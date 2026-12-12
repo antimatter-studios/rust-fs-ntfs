@@ -76,7 +76,7 @@ vars:
   # preflight with "Permission denied (publickey)" after the other 20 have
   # passed (ntfs main, run 48391338993). v4.3.0 is the tag this repository
   # is meant to run, as the comment above it says (#403).
-  HARNESS_REF: v4.3.0
+  HARNESS_REF: latest
 
   # The Linux test VM (fs-linux-test-harness): where Linux's own ntfs3
   # mounts what this crate writes, `chore test:kernel` (#486). Not a cargo
