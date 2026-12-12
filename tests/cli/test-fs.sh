@@ -51,15 +51,16 @@ not_found acl show /missing/f
 check "export of a missing path writes no destination" test ! -e "$SANDBOX/exported"
 
 # --text carries the same answer: status 1, nothing on stdout, and an error
-# that says the path was not found. The stream, EA and ACL verbs are the
-# ones that once answered otherwise (#1192, #1402).
+# naming the path. The wording is the driver's to choose, so the test reads
+# the status, not the message. The stream, EA and ACL verbs are the ones
+# that once answered otherwise (#1192, #1402).
 for verb in streams xattr "acl show"; do
     for item in /missing /missing/f; do
         # Intentional word splitting: "acl show" is two arguments.
         fs.ntfs "$img" $verb --text "$item" >"$SANDBOX/nf.out" 2>"$SANDBOX/nf.err"
         check "$verb --text $item exits 1" test $? -eq 1
         check "$verb --text $item prints nothing on stdout" test ! -s "$SANDBOX/nf.out"
-        check "$verb --text $item says not found" grep -q 'not found' "$SANDBOX/nf.err"
+        check "$verb --text $item names the path" grep -qF -- "$item" "$SANDBOX/nf.err"
     done
 done
 check "missing paths leave the volume unchanged" cmp -s "$img" "$SANDBOX/nf-before.img"
