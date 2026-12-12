@@ -114,15 +114,22 @@ fn ntfs_3g_lists_a_directory_grown_past_sixty_four_index_blocks() {
     <PathIo as BlockIo>::sync(&mut io).expect("sync the grown directory");
     drop(io);
 
-    // The independent reader lists every name the directory was given, in
-    // NTFS upcase order, and reads back every file this test wrote content
-    // to. A lost leaf, a routing entry that points at the wrong block or a
-    // bitmap bit left clear for a published block leaves names out.
+    // The independent reader lists every name the directory was given and
+    // reads back every file this test wrote content to. A lost leaf, a
+    // routing entry that points at the wrong block or a bitmap bit left
+    // clear for a published block leaves a name out.
+    //
+    // The comparison is a set, not a sequence. Over a directory this size
+    // ntfs-3g's `ntfsls` prints the tree in its own enumeration order:
+    // measured on 1200 names, it opened with f_0379, f_0759, f_1180, while
+    // the `$INDEX_ROOT` held routing keys f_0379, f_0759 and the sentinel,
+    // and each child block held an ascending key range (f_0019.., f_0399..,
+    // f_0779..) that the sentinel chain covers end to end. The tree is in
+    // key order; `ntfsls`'s sequence is not that order, and asserting a
+    // sequence against it would fail on a correct tree. The order is
+    // checked below through a reader that walks the tree's keys.
     let listed = ntfsls(&img, "/d");
     let expected: Vec<String> = (0..NAMES).map(name).collect();
-    // Name the entries that disagree rather than only the counts: a name the
-    // reader lists twice, or one it lists and this test never created, is
-    // the difference between a duplicated key and a stale block.
     let extra: Vec<&String> = listed.iter().filter(|n| !expected.contains(n)).collect();
     let missing: Vec<&String> = expected.iter().filter(|n| !listed.contains(n)).collect();
     assert!(
@@ -133,23 +140,6 @@ fn ntfs_3g_lists_a_directory_grown_past_sixty_four_index_blocks() {
         &extra[..extra.len().min(5)],
         &missing[..missing.len().min(5)]
     );
-    assert_eq!(
-        listed.len(),
-        expected.len(),
-        "ntfs-3g lost names past the count check"
-    );
-    // Name the first position that disagrees: a leaf split that put an entry
-    // on the wrong side of its neighbours, and a reader that prints in an
-    // order other than the collation, both look like a reordered list.
-    if let Some(at) = (0..expected.len()).find(|&i| listed[i] != expected[i]) {
-        let from = at.saturating_sub(2);
-        let to = (at + 3).min(expected.len());
-        panic!(
-            "the first name out of place is at {at}: ntfs-3g {:?}, wanted {:?}",
-            &listed[from..to],
-            &expected[from..to]
-        );
-    }
 
     for &i in &with_content {
         let file = format!("/d/{}", name(i));
@@ -161,6 +151,15 @@ fn ntfs_3g_lists_a_directory_grown_past_sixty_four_index_blocks() {
         );
     }
 
+    // The same tree, in key order, through a reader that walks it: every
+    // leaf's entries ascend and the routing keys between them ascend, so a
+    // leaf split that put an entry on the wrong side of its neighbours is
+    // a sequence that is not sorted.
+    let (ntfs, mut reader) = common::open(&img);
+    let ours = common::list_names(&ntfs, &mut reader, "/d");
+    assert_eq!(ours, expected, "the grown tree's key order disagrees");
+    drop(reader);
+
     // Removal from blocks past the first eight bytes leaves the remaining
     // names readable, with no stale entry behind.
     for i in (NAMES - 200)..NAMES {
@@ -168,7 +167,16 @@ fn ntfs_3g_lists_a_directory_grown_past_sixty_four_index_blocks() {
     }
     let listed = ntfsls(&img, "/d");
     let expected: Vec<String> = (0..NAMES - 200).map(name).collect();
-    assert_eq!(listed, expected, "ntfs-3g disagrees after removal");
+    let extra: Vec<&String> = listed.iter().filter(|n| !expected.contains(n)).collect();
+    let missing: Vec<&String> = expected.iter().filter(|n| !listed.contains(n)).collect();
+    assert!(
+        listed.len() == expected.len() && extra.is_empty() && missing.is_empty(),
+        "after removal ntfs-3g lists {} of {} names; extra {:?}, missing {:?}",
+        listed.len(),
+        expected.len(),
+        &extra[..extra.len().min(5)],
+        &missing[..missing.len().min(5)]
+    );
 
     std::fs::remove_file(&img).unwrap();
 }
