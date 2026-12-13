@@ -726,6 +726,10 @@ case "$step" in
         for name in "${cnames[@]}"; do
             printf 'listed\t%s\tplain\n' "$name" >>"$manifest"
         done
+        # RED (#1589) probe: the listed lines first, before any verb opens a
+        # file, so Windows answers them from the directory index alone.
+        { grep '^listed' "$manifest"; grep -v '^listed' "$manifest"; } >"$work/manifest"
+        cat "$work/manifest" >"$manifest"
         run fsck "$image"
         [ "$status" -eq 0 ] || die "fsck.ntfs after the renames and reparse changes exited $status: $out"
         ;;
