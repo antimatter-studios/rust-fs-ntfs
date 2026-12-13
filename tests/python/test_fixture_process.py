@@ -220,24 +220,40 @@ class FixtureProcess(unittest.TestCase):
         # walks parent links from the fixture process (taskkill /T) cannot
         # reach an orphan; only ownership taken at creation (a Windows job
         # object, a POSIX process group) can.
+        #
+        # The deadline leaves room for a slow Windows runner to start the
+        # fixture's interpreter and one intermediate before it fires: run
+        # 49008974139 gave it 1 s, and no orphan existed yet when it ended.
+        # A leaf writes only once the test releases it, after the watchdog
+        # has returned, so a longer deadline cannot let an early leaf write
+        # before the kill and pass for a survivor.
         leaves = self.work / "leaves"
         leaves.mkdir()
         orphaned = self.work / "first orphan started"
-        leaf = "import pathlib,sys,time; time.sleep(3); pathlib.Path(sys.argv[1]).write_text('alive')"
-        middle = f"import subprocess,sys; subprocess.Popen([sys.executable, '-c', {leaf!r}, sys.argv[1]])"
+        release = self.work / "release the leaves"
+        leaf = (
+            "import pathlib,sys,time\n"
+            "release = pathlib.Path(sys.argv[2])\n"
+            "end = time.monotonic() + 300\n"
+            "while not release.exists() and time.monotonic() < end:\n"
+            "    time.sleep(0.1)\n"
+            "pathlib.Path(sys.argv[1]).write_text('alive')\n"
+        )
+        middle = f"import subprocess,sys; subprocess.Popen([sys.executable, '-c', {leaf!r}, *sys.argv[1:]])"
         source = (
             "import pathlib,subprocess,sys\n"
             f"leaves = pathlib.Path({str(leaves)!r})\n"
             "started = 0\n"
             "while True:\n"
-            f"    subprocess.run([sys.executable, '-c', {middle!r}, str(leaves / f'leaf {{started}}')])\n"
+            f"    subprocess.run([sys.executable, '-c', {middle!r}, str(leaves / f'leaf {{started}}'), {str(release)!r}])\n"
             "    started += 1\n"
             "    if started == 1:\n"
             f"        pathlib.Path({str(orphaned)!r}).write_text('orphaned')\n"
         )
-        result = self.run_child(source, timeout=1)
+        result = self.run_child(source, timeout=15)
         self.assertEqual(result.returncode, 124, result.stdout + result.stderr)
         self.assertTrue(orphaned.exists(), "no orphan was started before the deadline")
+        release.write_text("released")
         time.sleep(5)
         survivors = sorted(path.name for path in leaves.iterdir())
         self.assertEqual(survivors, [], "orphaned descendants outlived the watchdog")
