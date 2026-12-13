@@ -8,10 +8,12 @@ on:
 # A new head cancels this workflow's obsolete runs of the same pull request.
 # Every other run has a group of its own, so main pushes, merge groups,
 # scheduled and manual runs, and `red:` evidence are never cancelled or
-# replaced (#1360). tests/scripts/ci-concurrency.sh holds this block.
+# replaced (#1360). A draft run joins the pull request's group only on
+# converted_to_draft, so a skipped draft run never cancels the newest
+# commit's run (#1592). tests/scripts/ci-concurrency.sh holds this block.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'red:') && !startsWith(github.head_ref, 'red/') && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'red:') && !startsWith(github.head_ref, 'red/') }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'red:') && !startsWith(github.head_ref, 'red/') && (!github.event.pull_request.draft || github.event.action == 'converted_to_draft') && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'red:') && !startsWith(github.head_ref, 'red/') && (!github.event.pull_request.draft || github.event.action == 'converted_to_draft') }}
 
 permissions:
   contents: read
