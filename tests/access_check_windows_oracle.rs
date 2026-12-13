@@ -56,6 +56,13 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 
+/// `SID_AND_ATTRIBUTES`, laid out as Windows declares it.
+#[repr(C)]
+struct SidAndAttributes {
+    sid: *const c_void,
+    attributes: u32,
+}
+
 const TOKEN_USER: u32 = 1;
 const TOKEN_GROUPS: u32 = 2;
 const TOKEN_PRIVILEGES: u32 = 3;
@@ -108,11 +115,11 @@ unsafe fn explicit_token(token: *mut c_void) -> (Token, String) {
     // TOKEN_GROUPS: DWORD count, then SID_AND_ATTRIBUTES[count] (pointer aligned).
     let groups_buf = token_info(token, TOKEN_GROUPS);
     let count = *(groups_buf.as_ptr() as *const u32) as usize;
-    let entries = (groups_buf.as_ptr() as *const u8).add(8) as *const (*const c_void, u32);
+    let entries = (groups_buf.as_ptr() as *const u8).add(8) as *const SidAndAttributes;
     let groups = (0..count)
         .map(|i| {
-            let (sid, attributes) = *entries.add(i);
-            (sid_bytes(sid), attributes)
+            let entry = &*entries.add(i);
+            (sid_bytes(entry.sid), entry.attributes)
         })
         .collect();
     // TOKEN_PRIVILEGES: DWORD count, then LUID_AND_ATTRIBUTES[count] (12 bytes, packed at 4).
