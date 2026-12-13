@@ -476,3 +476,67 @@ fn the_file_layer_lists_and_reads_every_stream() {
             .is_err());
     }
 }
+
+/// Every stream's plan from `NtfsAdapter::plan` (#1588, STREAM-05) states its
+/// length, checks from the source's size alone with no source byte read by
+/// two steps, and rebuilds what was written. A segment laid over one the plan
+/// already reads is refused while the plan's declared length disagrees with
+/// it, and named as an overlap once the length is dropped; one past the end
+/// of the source is refused outright.
+#[test]
+fn a_streams_plan_states_its_length_and_its_overlaps_are_named() {
+    use fs_core::layers::{PlanFault, PlanStep, SalvageError};
+    use fs_core::BlockRead;
+
+    let Volume { image, written, .. } = volume();
+    let volume = salvage(&image);
+    let found = candidates(&volume);
+    let adapter = NtfsAdapter::from_source(&image);
+    let size = image.size_bytes();
+    for stream in &written {
+        let candidate = find(&found, stream.record, &stream.stream, false);
+        let plan = adapter.plan(&image, candidate).unwrap();
+        let length = stream.bytes.len() as u64;
+        assert_eq!(plan.length, Some(length), "{}", stream.stream);
+        assert_eq!(plan.valid_length, Some(length), "{}", stream.stream);
+        let check = adapter.check_plan(&plan, size).unwrap();
+        assert_eq!((check.length, check.valid_length), (length, length));
+        assert!(check.overlaps.is_empty(), "{:?}", check.overlaps);
+        let mut bytes = Vec::new();
+        adapter.materialize(&image, &plan, &mut bytes).unwrap();
+        assert_eq!(bytes, stream.bytes, "{}", stream.stream);
+
+        let Some(first) = plan.steps.iter().find_map(|step| match step {
+            PlanStep::Extent(extent) => Some(*extent),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let mut overlapping = plan.clone();
+        overlapping.steps.push(PlanStep::Extent(first));
+        assert!(
+            matches!(
+                adapter.check_plan(&overlapping, size),
+                Err(SalvageError::Plan(PlanFault::LengthMismatch { .. }))
+            ),
+            "{}",
+            stream.stream
+        );
+        overlapping.length = None;
+        overlapping.valid_length = None;
+        let check = adapter.check_plan(&overlapping, size).unwrap();
+        assert_eq!(check.length, length + first.length);
+        assert_eq!(check.overlaps.len(), 1, "{:?}", check.overlaps);
+        assert_eq!(check.overlaps[0].source, first);
+
+        let mut past = plan.clone();
+        past.length = None;
+        past.valid_length = None;
+        past.steps
+            .push(PlanStep::Extent(Extent::new(size - 512, 1024)));
+        assert!(matches!(
+            adapter.check_plan(&past, size),
+            Err(SalvageError::Bounds)
+        ));
+    }
+}
