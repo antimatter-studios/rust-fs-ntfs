@@ -106,8 +106,14 @@ impl EditPlan {
 /// The rights Windows requires to write `edits`: `WRITE_OWNER` for an owner
 /// or group change, `WRITE_DAC` for any change to the DACL or its protection.
 pub fn required_access(edits: &[Edit]) -> u32 {
-    let _ = edits;
-    0
+    edits.iter().fold(0, |need, edit| {
+        need | match edit {
+            Edit::SetOwner(_) | Edit::SetGroup(_) => access_check::WRITE_OWNER,
+            Edit::SetDaclProtected(_) | Edit::InsertDaclAce { .. } | Edit::RemoveDaclAce { .. } => {
+                access_check::WRITE_DAC
+            }
+        }
+    })
 }
 
 /// Why a token may not make an edit.
@@ -135,7 +141,33 @@ pub fn authorize(
     edits: &[Edit],
     token: &access_check::Token,
 ) -> Result<(), AuthorizeError> {
-    let _ = (current, edits, token);
+    let required = required_access(edits);
+    let decision = access_check::access_check(
+        current,
+        token,
+        required,
+        &access_check::GenericMapping::FILE,
+    )
+    .map_err(AuthorizeError::Access)?;
+    if !decision.allowed {
+        return Err(AuthorizeError::Denied {
+            required,
+            granted: decision.granted & required,
+        });
+    }
+    for (i, edit) in edits.iter().enumerate() {
+        if let Edit::SetOwner(sid) = edit {
+            let assignable = *sid == token.user
+                || token.groups.iter().any(|(g, attrs)| {
+                    g == sid
+                        && attrs & SE_GROUP_OWNER != 0
+                        && attrs & access_check::SE_GROUP_USE_FOR_DENY_ONLY == 0
+                });
+            if !assignable {
+                return Err(AuthorizeError::OwnerNotAssignable { edit: i });
+            }
+        }
+    }
     Ok(())
 }
 
