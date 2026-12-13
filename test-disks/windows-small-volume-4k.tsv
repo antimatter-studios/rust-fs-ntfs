@@ -1,0 +1,11 @@
+size_mib	partition_bytes	accepted	error_id	total_clusters	record_bytes	mft_lcn	mftmirr_lcn	log_bytes
+1	1048576	no	StorageWMI 4097 Format-Volume	-	-	-	-	-
+2	2097152	no	StorageWMI 4097 Format-Volume	-	-	-	-	-
+3	3145728	yes	-	767	1024	256	2	2097152
+4	4194304	yes	-	1023	1024	341	2	2097152
+5	5242880	yes	-	1279	1024	426	2	2097152
+6	6291456	yes	-	1535	1024	512	2	2097152
+7	7340032	yes	-	1791	1024	597	2	2097152
+8	8388608	yes	-	2047	1024	682	2	2097152
+12	12582912	yes	-	3071	1024	1024	2	2097152
+16	16777216	yes	-	4095	1024	1365	2	2097152
