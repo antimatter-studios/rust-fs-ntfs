@@ -70,13 +70,19 @@ vars:
   # QEMU guest, scripts/local-vm.py, arrived in v4.4.0; the vm:* tasks below
   # run it in place). Anything that caches on this ref keys on the commit
   # `latest` resolves to, never on the word.
-  # latest is fs-windows-test-harness v4.8.0, whose sshd_config says
-  # `AllowUsers fswth`, and every matrix step here connects as ${USERNAME}
-  # (runneradmin) -- so the LAST of the 21 scenarios fails its SSH
-  # preflight with "Permission denied (publickey)" after the other 20 have
-  # passed (ntfs main, run 48391338993). v4.3.0 is the tag this repository
-  # is meant to run, as the comment above it says (#403).
-  HARNESS_REF: v4.3.0
+  # v4.3.0 was held here because its matrix lock upload runs before the
+  # lock's staging directory exists, so Windows matrix jobs died on
+  # `scp: dest open ".../.fswth-matrix.lock/...": No such file or
+  # directory` -- the failure that came and went across those jobs
+  # (ntfs#1621, run 48971468390). fs-windows-test-harness#111 prepares that
+  # directory first and is first released in v4.8.0; #109 and #112 then keep
+  # it and print what the guest holds. v4.8.2 is what `latest` resolves to.
+  #
+  # The other half of the old hold -- a v4.8.0 sshd_config that said
+  # `AllowUsers fswth` while the matrix connected as ${USERNAME} -- is not
+  # remeasured here: run 48391338993's own marker was `SSH fswth@localhost`,
+  # the account that config permits (ntfs#1621).
+  HARNESS_REF: latest
 
   # The Linux test VM (fs-linux-test-harness): where Linux's own ntfs3
   # mounts what this crate writes, `chore test:kernel` (#486). Not a cargo
