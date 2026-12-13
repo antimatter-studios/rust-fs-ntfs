@@ -726,6 +726,12 @@ case "$step" in
         for name in "${cnames[@]}"; do
             printf 'listed\t%s\tplain\n' "$name" >>"$manifest"
         done
+        # The listed lines go first. Windows answers a directory listing from
+        # an open file's own record, so a stale index entry (#1491) reads
+        # right once a file or symlink line has opened that name. Checked
+        # first, each entry is read from the directory index alone.
+        { grep '^listed' "$manifest"; grep -v '^listed' "$manifest"; } >"$work/manifest"
+        cat "$work/manifest" >"$manifest"
         run fsck "$image"
         [ "$status" -eq 0 ] || die "fsck.ntfs after the renames and reparse changes exited $status: $out"
         ;;
