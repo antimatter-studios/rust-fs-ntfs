@@ -89,6 +89,18 @@
 #                                    IMAGE.manifest lists every name's SHA-256,
 #                                    each file's full set of names and each
 #                                    symbolic link's target and the bytes it reaches
+#   namespace IMAGE                  #1589: fs.ntfs mv renames one of two same-named
+#                                    hard links in different directories, from
+#                                    the root and from the subdirectory, to a
+#                                    longer name and one of the same length, the
+#                                    other name left as it was; rust-ntfs reparse
+#                                    sets and then changes a symbolic link on a
+#                                    file whose names go through an
+#                                    $ATTRIBUTE_LIST into extension records, and
+#                                    sets and removes one on another. IMAGE.manifest
+#                                    lists every name, each file's full set of
+#                                    names, each link's target and whether each
+#                                    name's directory entry says reparse point
 #   attrlist-links IMAGE             fs.ntfs ln gives one file more names than its
 #                                    record holds, in two directories, so they go
 #                                    through an $ATTRIBUTE_LIST; rm takes the first
@@ -610,6 +622,112 @@ case "$step" in
         names many 64 "${many[@]}"
         run fsck "$image"
         [ "$status" -eq 0 ] || die "fsck.ntfs after the links exited $status: $out"
+        ;;
+    namespace)
+        [ $# -eq 0 ] || die "namespace IMAGE"
+        need_harness
+        manifest="$image.manifest"
+        work="$(mktemp -d)"
+        trap 'rm -rf "$work"' EXIT
+        : >"$manifest"
+        put() {
+            random "$work/$3" "$2"
+            set +e
+            "$BIN" fs "$image" write "$1" <"$work/$3" >/dev/null 2>"$image.cli-err"
+            status=$?
+            set -e
+            [ "$status" -eq 0 ] || die "fs.ntfs write $1 ($2 bytes) exited $status: $(cat "$image.cli-err")"
+        }
+        linked() {
+            run fs "$image" ln "$1" "$2"
+            [ "$status" -eq 0 ] || die "fs.ntfs ln $1 $2 exited $status: $(cat "$image.cli-err")"
+            has "\"path\": \"$2\"" && has '"linked": true' || die "fs.ntfs ln $1 $2 reported: $out"
+        }
+        renamed() {
+            run fs "$image" mv "$1" "$2"
+            [ "$status" -eq 0 ] || die "fs.ntfs mv $1 $2 exited $status: $(cat "$image.cli-err")"
+            has "\"path\": \"$2\"" && has '"moved": true' || die "fs.ntfs mv $1 $2 reported: $out"
+            printf 'absent\t%s\n' "$1" >>"$manifest"
+        }
+        # names KEY SIZE NAME...: every NAME holds KEY's bytes, and the NAMEs
+        # are all the file's names, each spelled exactly so.
+        names() {
+            local key="$1" size="$2" name
+            shift 2
+            for name in "$@"; do
+                printf 'file\t%s\t%s\t%s\nname\t%s\n' "$name" "$size" "$(sha "$work/$key")" "$name" >>"$manifest"
+            done
+            (IFS="$(printf '\t')" && printf 'links\t%s\n' "$*") >>"$manifest"
+        }
+        # reparse PATH [TARGET|--remove]: rust-ntfs reparse, checked by status.
+        reparse() {
+            set +e
+            "$HARNESS" reparse "$image" "$@" >/dev/null 2>"$image.cli-err"
+            status=$?
+            set -e
+            [ "$status" -eq 0 ] || die "rust-ntfs reparse $* exited $status: $(cat "$image.cli-err")"
+        }
+
+        for dir in /d /e /f; do
+            run fs "$image" mkdir "$dir"
+            [ "$status" -eq 0 ] || die "fs.ntfs mkdir $dir exited $status: $(cat "$image.cli-err")"
+        done
+
+        # Two same-named links in different directories (#1495): renaming
+        # the one in the root, to a longer name and to one of the same
+        # length, and the one in /d, must leave the other $FILE_NAME and its
+        # directory entry as they were. Windows lists every name and fsutil
+        # gives each file exactly its two.
+        put /same 300 same
+        linked /same /d/same
+        renamed /same /same-renamed-longer.txt
+        names same 300 /same-renamed-longer.txt /d/same
+        put /twin 301 twin
+        linked /twin /d/twin
+        renamed /twin /twon
+        names twin 301 /twon /d/twin
+        put /d/back 302 back
+        linked /d/back /back
+        renamed /d/back /d/back-renamed-longer.txt
+        names back 302 /back /d/back-renamed-longer.txt
+
+        # Files whose names go through an $ATTRIBUTE_LIST into extension
+        # records (#1491): forty twelve-character names are several records'
+        # worth, so most of them live outside the base record. A reparse
+        # change refreshes the tag in every name's directory entry; Windows
+        # reads each entry's attributes from the directory listing.
+        put /e/target.txt 40 target
+        put /e/other.txt 41 other
+        put /e/linked.bin 64 linked
+        put /f/cleared.bin 65 cleared
+        lnames=(/e/linked.bin)
+        cnames=(/f/cleared.bin)
+        for i in $(seq -w 0 39); do
+            linked /e/linked.bin "/e/link-$i.bin"
+            lnames+=("/e/link-$i.bin")
+            linked /f/cleared.bin "/f/clear-$i.bin"
+            cnames+=("/f/clear-$i.bin")
+        done
+        run fs "$image" stat /e/linked.bin
+        has '"nlink": 41' || die "fs.ntfs stat /e/linked.bin does not count 41 names: $out"
+        reparse /e/linked.bin target.txt
+        reparse /e/link-39.bin other.txt
+        reparse /f/cleared.bin ../e/target.txt
+        reparse /f/clear-39.bin --remove
+
+        printf 'dir\t%s\n' /d /e /f >>"$manifest"
+        names target 40 /e/target.txt
+        names other 41 /e/other.txt
+        (IFS="$(printf '\t')" && printf 'links\t%s\n' "${lnames[*]}") >>"$manifest"
+        for name in "${lnames[@]}"; do
+            printf 'symlink\t%s\tother.txt\t41\t%s\nlisted\t%s\treparse\n' "$name" "$(sha "$work/other")" "$name" >>"$manifest"
+        done
+        names cleared 65 "${cnames[@]}"
+        for name in "${cnames[@]}"; do
+            printf 'listed\t%s\tplain\n' "$name" >>"$manifest"
+        done
+        run fsck "$image"
+        [ "$status" -eq 0 ] || die "fsck.ntfs after the renames and reparse changes exited $status: $out"
         ;;
     attrlist-links)
         [ $# -eq 0 ] || die "attrlist-links IMAGE"

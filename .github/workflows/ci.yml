@@ -3081,6 +3081,16 @@ jobs:
             --vm-host="${USERNAME}@localhost" \
             --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
             --vm-workdir=C:/rust-fs-ntfs-matrix
+      # Its reparse points are written with rust-ntfs too (#1589): one of two
+      # same-named hard links renamed, and a reparse change on a file whose
+      # names live in extension records; chkdsk must find both clean.
+      - name: Validate renamed same-named links and reparse changes through an attribute list, on Windows
+        shell: bash
+        run: |
+          bash scripts/run-matrix.sh cli-namespace-win-verify-chkdsk \
+            --vm-host="${USERNAME}@localhost" \
+            --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
+            --vm-workdir=C:/rust-fs-ntfs-matrix
       - name: Validate the command-line tools on Windows
         shell: bash
         run: |

@@ -4477,6 +4477,37 @@
       "image": "nfs-cli-fragmented-data-win-verify-chkdsk.img",
       "_notes": "fs.ntfs write --at extends two files in turn, so neither gets contiguous clusters and each write adds a run; the mapping pairs outgrow the attribute, which grows into its MFT record and moves the named stream recorded after it (#1240). fs.ntfs reads each file back as written and the stream unchanged, and fsck.ntfs finds the volume clean. Windows grades the result: each file reads back with the size and SHA-256 written (Get-FileHash), and chkdsk finds the volume clean."
     },
+    "cli-namespace-win-verify-chkdsk": {
+      "status": "pending",
+      "volume_params": {
+        "size_mib": 256,
+        "label": "CLI NAMESPACE",
+        "alloc_unit_size": 4096
+      },
+      "recipe": [
+        { "op": "cli-mkfs" },
+        { "op": "cli-namespace" },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/{scenario.image}",
+          "dest": "{vm.workdir}/{scenario.image}"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/{scenario.image}.manifest",
+          "dest": "{vm.workdir}/{scenario.image}.manifest"
+        },
+        {
+          "op": "win-chkdsk",
+          "modes": "readonly,/scan",
+          "keep_image": "true",
+          "verdict_shape": "Clean"
+        },
+        { "op": "win-cli-verify", "keep_image": "false" }
+      ],
+      "image": "nfs-cli-namespace-win-verify-chkdsk.img",
+      "_notes": "Windows is the oracle for #1589's rename and reparse fixes (#1495, #1491, fixed by #1562). fs.ntfs ln gives three files a second name of the same leaf in another directory, and fs.ntfs mv renames one of each pair: from the root to a longer name, from the root to a name of the same length, and from the subdirectory to a longer name. rust-ntfs reparse gives /e/linked.bin, which fs.ntfs ln has given forty more names so most of its $FILE_NAMEs live in extension records through an $ATTRIBUTE_LIST, a symbolic link to target.txt and then, through its last name, changes it to other.txt; /f/cleared.bin, named the same way, gets a link and loses it again. fsck.ntfs finds the volume clean. chkdsk grades it first, read-only and /scan, and must find it clean; then Windows reads every name back with its SHA-256 and exact case, fsutil hardlink list gives each file exactly its names, each old name is gone, every name of /e/linked.bin reads as a relative link to other.txt and follows it, and the parent's listing marks every name of /e/linked.bin a reparse point and none of /f/cleared.bin's."
+    },
     "cli-attrlist-split-extents-win-verify-chkdsk": {
       "status": "pending",
       "volume_params": {
