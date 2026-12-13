@@ -1,3 +1,4 @@
 ## Writing
 
 | A security descriptor edited (owner, group, DACL protection, allow/deny ACE inserted at an index or removed) with every unrelated byte kept, previewed and refused when the bytes changed since the preview | Supported; Windows makes the same edits through its own ACL APIs and reads the same SDDL and ACE bytes | Unreleased | #1586 | `descriptor_edit::tests`, `security_descriptor_windows_oracle.rs::windows_makes_the_same_descriptor_edits` |
+| The effective policy explained: for each right, the ACE (by index), owner rule, privilege or null DACL that grants or denies it | Supported; Windows' AccessCheckByType confirms each named ACE on DACL prefixes Windows builds | Unreleased | #1586 | `access_check::tests`, `access_check_windows_oracle.rs::explained_rights_name_the_entry_windows_decides_them_by` |
