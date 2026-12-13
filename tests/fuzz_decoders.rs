@@ -38,11 +38,11 @@
 //! measured in, so a smaller one makes the lists longer and the numbers
 //! smaller, which is where an off-by-one lives.
 //!
-//! # Four targets share one corpus
+//! # Five targets share one corpus
 //!
-//! `decode_runs`, `decode_eas`, `iter_attributes` and
-//! `decompress_unit` take a *fragment* of an MFT record rather than a
-//! structure of their own -- a data-run list and an EA list are
+//! `decode_runs`, `decode_eas`, `iter_attributes`, `decompress_unit`
+//! and `inventory_links` take an MFT record or a *fragment* of one
+//! rather than a structure of their own -- a data-run list and an EA list are
 //! attribute values, and picking one out means parsing the record the
 //! fuzzer is about to mutate. They read the `mft_record` corpus rather
 //! than each keeping an identical copy of it.
@@ -150,6 +150,16 @@ fn targets() -> Vec<Target> {
             cases: 256,
             run: |b| {
                 let _ = fs_ntfs::ea_io::decode(b);
+            },
+        },
+        Target {
+            corpus: "mft_record",
+            name: "inventory_links",
+            cases: 256,
+            run: |b| {
+                let (links, damaged) = fs_ntfs::mft_inventory::decode_links(b);
+                let named: usize = links.iter().map(|l| 0x42 + 2 * l.name.len()).sum();
+                assert!(damaged || named <= b.len());
             },
         },
         Target {

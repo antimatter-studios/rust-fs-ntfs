@@ -216,6 +216,31 @@ fn render_with(batch: &InventoryBatch, interrupted: bool, total_known: bool) -> 
                 ("file_reference", text(e.file_reference)),
                 ("base_reference", text(e.base_reference)),
                 ("directory", Json::from(e.is_directory)),
+                (
+                    "links",
+                    Json::Arr(
+                        e.links
+                            .iter()
+                            .map(|l| {
+                                Json::object([
+                                    ("parent_reference", text(l.parent_reference)),
+                                    ("namespace", Json::from(u64::from(l.namespace))),
+                                    ("name", Json::from(String::from_utf16_lossy(&l.name))),
+                                    (
+                                        "name_utf16",
+                                        Json::Arr(
+                                            l.name
+                                                .iter()
+                                                .map(|&u| Json::from(u64::from(u)))
+                                                .collect(),
+                                        ),
+                                    ),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+                ("links_damaged", Json::from(e.links_damaged)),
             ])
         })
         .collect();
@@ -512,6 +537,36 @@ mod tests {
     }
 
     #[test]
+    fn record_lines_carry_each_link_with_its_parent_reference_as_text() {
+        let mut io = fixture();
+        let out = lines(&mut io, 0, 16).unwrap();
+        let root = out
+            .iter()
+            .find(|l| kind(l) == "record" && str_field(l, "record") == "5")
+            .expect("the root folder's line");
+        let links = match root.get("links") {
+            Some(Json::Arr(links)) => links,
+            other => panic!("links is not an array: {other:?}"),
+        };
+        assert_eq!(links.len(), 1, "{}", root.to_compact());
+        let link = &links[0];
+        // The root names itself "." and is its own parent; the reference
+        // keeps its sequence and is text, so it survives a JSON reader
+        // that holds numbers as doubles.
+        assert_eq!(
+            str_field(link, "parent_reference"),
+            str_field(root, "file_reference")
+        );
+        assert_eq!(str_field(link, "name"), ".");
+        assert_eq!(
+            link.get("name_utf16"),
+            Some(&Json::Arr(vec![Json::from(46u64)]))
+        );
+        assert_eq!(link.get("namespace"), Some(&Json::from(3u64)));
+        assert_eq!(root.get("links_damaged"), Some(&Json::from(false)));
+    }
+
+    #[test]
     fn damaged_records_are_reported_as_lines() {
         let batch = InventoryBatch {
             entries: Vec::new(),
@@ -544,6 +599,13 @@ mod tests {
                 file_reference: reference,
                 is_directory: false,
                 base_reference: (3u64 << 48) | 4,
+                links: vec![fs_ntfs::mft_inventory::InventoryLink {
+                    parent_reference: (0xFFFEu64 << 48) | 0xFFFF_FFFF_FFFF,
+                    namespace: 0,
+                    // "a", then a lone high surrogate no string can hold.
+                    name: vec![0x61, 0xD800],
+                }],
+                links_damaged: true,
             }],
             slots_visited: 1,
             unused_slots: 0,
@@ -558,6 +620,19 @@ mod tests {
             ((3u64 << 48) | 4).to_string()
         );
         assert_eq!(out[0].get("sequence"), Some(&Json::UInt(0xFFFF)));
+        let Some(Json::Arr(links)) = out[0].get("links") else {
+            panic!("links is an array");
+        };
+        assert_eq!(
+            str_field(&links[0], "parent_reference"),
+            ((0xFFFEu64 << 48) | 0xFFFF_FFFF_FFFF).to_string()
+        );
+        assert_eq!(
+            links[0].get("name_utf16"),
+            Some(&Json::Arr(vec![Json::UInt(0x61), Json::UInt(0xD800)])),
+            "the code units survive where the string cannot"
+        );
+        assert_eq!(out[0].get("links_damaged"), Some(&Json::Bool(true)));
         assert_eq!(str_field(&out[1], "next_cursor"), "6");
     }
 }
