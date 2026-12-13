@@ -39,6 +39,12 @@
 //!   the target-attribute and block-size fields, which replay does not
 //!   read for it. Windows leaves the record and attribute offsets of a few
 //!   of them uninitialised; this writes zeros there, as it does in most.
+//! * A record longer than what is left of its log page continues from the
+//!   data offset of each page after it, and carries flag `0x1` in its
+//!   header. A page it starts on or runs into names it as its last LSN;
+//!   only the page it ends on names it as the last record to end there,
+//!   with where the next one starts (the multi-page records of
+//!   `test-disks/windows-interrupted-logfile-1`, such as LSN `0x3045ed`).
 //! * A transaction's id is the offset of its entry in the transaction
 //!   table: `0x18` for the first, then one 0x28-byte entry after another.
 //!
@@ -53,8 +59,8 @@
 //!   read the records after it.
 //! * A log in which `$MFT`'s `$DATA` is not an open attribute: the
 //!   `OpenNonresidentAttribute` record that opens it is not written yet.
-//! * A record that does not fit in what is left of its log page, and a
-//!   log that would wrap past its end.
+//! * A log that would wrap past its end, and so a record that would run
+//!   from the log's last page onto its first.
 //! * Device I/O. The log is changed in memory only: writing its pages in
 //!   order, through the tail copies that protect a page being rewritten,
 //!   and flushing them before the change itself is written, are later
@@ -78,6 +84,9 @@ use crate::mft_io::apply_fixup_on_write_magic;
 const CLIENT_HEADER: usize = 0x20;
 /// The first transaction table entry's offset, the first transaction id.
 const FIRST_TRANSACTION: u32 = 0x18;
+/// Record header flag: the record's client data continues on the next log
+/// page.
+const MULTI_PAGE: u16 = 0x1;
 /// Record header flag Windows sets on every `ForgetTransaction`.
 const FORGET_FLAGS: u16 = 0x2;
 /// What Windows writes in a `ForgetTransaction`'s target-attribute and
@@ -412,37 +421,60 @@ fn analyse(l: &Log<'_>, checkpoint: u64) -> Result<Analysis, Error> {
     })
 }
 
-/// Where a record of `len` bytes at `lsn` goes -- its page's offset in
-/// the log and its own in the page -- and the LSN of the record after it,
+/// One piece of a record on one log page: the page's offset in the log,
+/// the piece's offset in the page, and the range of the record's bytes it
+/// holds.
+struct Piece {
+    home: usize,
+    within: usize,
+    bytes: std::ops::Range<usize>,
+}
+
+/// Where a record of `len` bytes at `lsn` goes -- the piece of it on each
+/// log page, the header on the first, the rest continuing from the data
+/// offset of each page after it -- and the LSN of the record after it,
 /// placed as [`crate::logfile_replay`] reads them.
-fn place(l: &Log<'_>, log_len: usize, lsn: u64, len: usize) -> Result<(usize, usize, u64), Error> {
+fn place(l: &Log<'_>, log_len: usize, lsn: u64, len: usize) -> Result<(Vec<Piece>, u64), Error> {
     let (lps, data_offset) = (l.log_page, l.data_offset);
     let at = l.offset(lsn);
-    let (home, within) = (at - at % lps, at % lps);
-    if within < data_offset || home + lps > log_len {
+    let (mut home, within) = (at - at % lps, at % lps);
+    if within < data_offset || within + RECORD_HEADER > lps || home + lps > log_len {
         return Err(unwritten(format!(
             "LSN {lsn:#x} is outside the log's record pages"
         )));
     }
-    if within + len > lps {
-        return Err(unwritten(format!(
-            "a record of {len} bytes at {within:#x} runs past its {lps}-byte log page, and \
-             records across pages are not written yet"
-        )));
+    let wraps = || unwritten("the log would wrap past its end, which is not written yet");
+    let take = len.min(lps - within);
+    let mut pieces = vec![Piece {
+        home,
+        within,
+        bytes: 0..take,
+    }];
+    let (mut done, mut end) = (take, within + take);
+    while done < len {
+        home += lps;
+        if home + lps > log_len {
+            return Err(wraps());
+        }
+        let take = (len - done).min(lps - data_offset);
+        pieces.push(Piece {
+            home,
+            within: data_offset,
+            bytes: done..done + take,
+        });
+        (done, end) = (done + take, data_offset + take);
     }
-    let mut next = home + (within + len).div_ceil(8) * 8;
+    let mut next = home + end.div_ceil(8) * 8;
     if lps - next % lps < RECORD_HEADER {
         next = next - next % lps + lps;
     }
     if next >= log_len {
-        return Err(unwritten(
-            "the log would wrap past its end, which is not written yet",
-        ));
+        return Err(wraps());
     }
     if next.is_multiple_of(lps) {
         next += data_offset;
     }
-    Ok((home, within, l.lsn(l.wrap(lsn), next)))
+    Ok((pieces, l.lsn(l.wrap(lsn), next)))
 }
 
 /// Record `update` -- a change to a resident value in an MFT record -- in
@@ -483,9 +515,18 @@ pub fn append_resident_update(log: &mut [u8], update: &ResidentUpdate) -> Result
             .expect("a transaction table has a free entry");
 
         let update_lsn = a.after;
-        let first = update_resident_value(update_lsn, 0, a.client, transaction, target, update)?;
-        let (_, _, forget_lsn) = place(&l, log.len(), update_lsn, first.len())?;
-        let second = forget_transaction(forget_lsn, update_lsn, a.client, transaction);
+        let mut first =
+            update_resident_value(update_lsn, 0, a.client, transaction, target, update)?;
+        let (first_pieces, forget_lsn) = place(&l, log.len(), update_lsn, first.len())?;
+        let mut second = forget_transaction(forget_lsn, update_lsn, a.client, transaction);
+        let (second_pieces, _) = place(&l, log.len(), forget_lsn, second.len())?;
+        // A record that continues on the next page says so in its header.
+        for (bytes, pieces) in [(&mut first, &first_pieces), (&mut second, &second_pieces)] {
+            if pieces.len() > 1 {
+                let flags = u16_at(bytes, 0x28)? | MULTI_PAGE;
+                put(bytes, 0x28, &flags.to_le_bytes());
+            }
+        }
 
         // The page the last record starts on: the header every page this
         // writes is modelled on.
@@ -493,33 +534,56 @@ pub fn append_resident_update(log: &mut [u8], update: &ResidentUpdate) -> Result
         let template = &*l.page(newest_at - newest_at % l.log_page, l.newest)?;
         let usa = u16_at(template, 0x04)? as usize;
         let mut pages: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
-        for (lsn, bytes) in [(update_lsn, &first), (forget_lsn, &second)] {
-            let (home, within, _) = place(&l, log.len(), lsn, bytes.len())?;
-            let page = match pages.entry(home) {
-                Entry::Occupied(e) => e.into_mut(),
-                // The page the last record ends on, records before this
-                // one on it already.
-                Entry::Vacant(e) if within > l.data_offset => {
-                    e.insert(l.page(home, l.newest)?.to_vec())
+        for (lsn, bytes, pieces) in [
+            (update_lsn, &first, first_pieces),
+            (forget_lsn, &second, second_pieces),
+        ] {
+            let last = pieces.len() - 1;
+            for (
+                i,
+                Piece {
+                    home,
+                    within,
+                    bytes: range,
+                },
+            ) in pieces.into_iter().enumerate()
+            {
+                let piece_len = range.len();
+                let page = match pages.entry(home) {
+                    Entry::Occupied(e) => e.into_mut(),
+                    // The page the last record ends on, records before
+                    // this one on it already.
+                    Entry::Vacant(e) if within > l.data_offset => {
+                        e.insert(l.page(home, l.newest)?.to_vec())
+                    }
+                    Entry::Vacant(e) => {
+                        let mut page = vec![0u8; l.log_page];
+                        page[..0x08].copy_from_slice(&template[..0x08]);
+                        let flags = u32_at(template, 0x10)? & !PAGE_RECORD_END;
+                        put(&mut page, 0x10, &flags.to_le_bytes());
+                        page[usa..usa + 2].copy_from_slice(&template[usa..usa + 2]);
+                        e.insert(page)
+                    }
+                };
+                put(page, within, &bytes[range]);
+                // The newest record on the page, starting on it or running
+                // into it from the page before, as Windows names it.
+                put(page, 0x08, &lsn.to_le_bytes());
+                if i == last {
+                    // Its last record, the last to end on it, and where
+                    // the next one starts.
+                    let flags = u32_at(page, 0x10)? | PAGE_RECORD_END;
+                    put(page, 0x10, &flags.to_le_bytes());
+                    put(page, 0x18, &((within + piece_len) as u16).to_le_bytes());
+                    put(page, 0x20, &lsn.to_le_bytes());
                 }
-                Entry::Vacant(e) => {
-                    let mut page = vec![0u8; l.log_page];
-                    page[..0x08].copy_from_slice(&template[..0x08]);
-                    page[0x10..0x14].copy_from_slice(&template[0x10..0x14]);
-                    page[usa..usa + 2].copy_from_slice(&template[usa..usa + 2]);
-                    e.insert(page)
-                }
-            };
-            put(page, within, bytes);
-            // Its last record, the last to end on it, where the next one
-            // starts, and that it went out in an I/O of its own.
-            let flags = u32_at(page, 0x10)? | PAGE_RECORD_END;
-            put(page, 0x08, &lsn.to_le_bytes());
-            put(page, 0x10, &flags.to_le_bytes());
-            put(page, 0x14, &1u16.to_le_bytes());
-            put(page, 0x16, &1u16.to_le_bytes());
-            put(page, 0x18, &((within + bytes.len()) as u16).to_le_bytes());
-            put(page, 0x20, &lsn.to_le_bytes());
+            }
+        }
+        // The pages went out in one I/O, in order.
+        let count = pages.len() as u16;
+        for (position, page) in pages.values_mut().enumerate() {
+            put(page, 0x14, &count.to_le_bytes());
+            put(page, 0x16, &(position as u16 + 1).to_le_bytes());
         }
         let journaled = Journaled {
             transaction,
@@ -921,24 +985,83 @@ mod tests {
         assert!(crate::logfile::state(&log).needs_replay());
     }
 
+    /// The pieces of the record at `lsn`, read back: its header flags and
+    /// redo and undo data.
+    fn read_back(log: &[u8], lsn: u64) -> (u16, Vec<u8>, Vec<u8>) {
+        let (l, _) = read_log(log).unwrap();
+        let (h, d, _) = l.record(lsn).unwrap();
+        let (undo_at, undo_len) = (u16_at(&d, 8).unwrap() as usize, u16_at(&d, 10).unwrap());
+        (
+            u16_at(&h, 0x28).unwrap(),
+            redo_data(&h, &d).unwrap(),
+            d[undo_at..undo_at + undo_len as usize].to_vec(),
+        )
+    }
+
+    #[test]
+    fn a_record_longer_than_its_page_continues_on_the_pages_after_it() {
+        let before = interrupted_logfile_1();
+        let mut log = before.clone();
+        let big = ResidentUpdate {
+            redo: (0..3000).map(|i| i as u8).collect(),
+            undo: (0..3000).map(|i| (i as u8).wrapping_mul(7)).collect(),
+            ..update()
+        };
+        let j = append_resident_update(&mut log, &big).unwrap();
+        let (flags, redo, undo) = read_back(&log, j.update);
+        assert_eq!(flags & MULTI_PAGE, MULTI_PAGE, "the update spans pages");
+        assert_eq!((redo, undo), (big.redo.clone(), big.undo.clone()));
+        assert!(j.pages.len() >= 2, "{:x?}", j.pages);
+        let lps = read_log(&log).unwrap().0.log_page;
+        assert!(j.pages.windows(2).all(|w| w[1] == w[0] + lps));
+        let (l, _) = read_log(&log).unwrap();
+        assert_eq!(l.newest, j.forget);
+        assert_eq!(read_back(&log, j.forget).0 & MULTI_PAGE, 0);
+        // Pages the update only runs into name it, and no record ends there.
+        let first = j.pages[0];
+        assert_eq!(
+            u64_at(l.page(first, j.update).unwrap(), 0x08).unwrap(),
+            j.update
+        );
+        for at in (0..log.len()).step_by(lps) {
+            if !j.pages.contains(&at) {
+                assert_eq!(log[at..at + lps], before[at..at + lps], "page {at:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn appends_run_across_a_page_boundary_as_windows_records_do() {
+        let mut log = interrupted_logfile_1();
+        let mut spanned = None;
+        for n in 0..200u8 {
+            let u = ResidentUpdate {
+                redo: vec![n; 8],
+                undo: vec![!n; 8],
+                ..update()
+            };
+            let j = append_resident_update(&mut log, &u).unwrap();
+            for lsn in [j.update, j.forget] {
+                let (flags, redo, undo) = read_back(&log, lsn);
+                if lsn == j.update {
+                    assert_eq!((redo, undo), (u.redo.clone(), u.undo.clone()));
+                }
+                if flags & MULTI_PAGE != 0 {
+                    spanned.get_or_insert(lsn);
+                }
+            }
+            if spanned.is_some() {
+                break;
+            }
+        }
+        assert!(spanned.is_some(), "no append ran across a page boundary");
+    }
+
     #[test]
     fn what_is_not_written_yet_is_refused_and_the_log_left_as_it_was() {
         let before = interrupted_logfile_1();
 
-        // A record larger than a log page.
         let mut log = before.clone();
-        let big = ResidentUpdate {
-            redo: vec![0x11; 4000],
-            undo: vec![0x22; 4000],
-            ..update()
-        };
-        let err = append_resident_update(&mut log, &big).unwrap_err();
-        assert!(
-            err.contains("records across pages") && err.ends_with("(rust-fs-ntfs#581)"),
-            "{err}"
-        );
-        assert!(log == before);
-
         // A record named by no cluster, and one of no whole sector.
         for bad in [
             ResidentUpdate {

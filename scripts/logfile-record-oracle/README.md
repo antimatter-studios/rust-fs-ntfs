@@ -343,3 +343,8 @@ target fields are the ones the writer was asked for. Records of an earlier
 pass after the live end on the completed page are overwritten, as Windows
 overwrites them. This shows the decoder agrees with the writer's layout; it
 does not show that Windows' restart recovers the log. CI's `ci.yml` runs it.
+
+The same file also has the decoder read a native record that continues on
+later pages: one 6000-byte update, and ordinary appends repeated until one
+runs across a page boundary. Each is read whole, flagged as spanning pages,
+with the redo/undo bytes asked for and no added decoding problem.

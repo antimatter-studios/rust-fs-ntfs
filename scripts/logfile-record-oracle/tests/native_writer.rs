@@ -168,3 +168,70 @@ fn the_independent_decoder_reads_a_native_resident_update_and_its_forget() {
     assert_eq!(body.redo, Operation::ForgetTransaction);
     assert_eq!(body.undo, Operation::CompensationLogRecord);
 }
+
+/// The record at `lsn` as the independent decoder reads it, which must be
+/// a whole `UpdateResidentValue` carrying `want`'s bytes.
+fn reads_as_update(log: &[u8], before: &[u8], lsn: u64, want: &ResidentUpdate) -> bool {
+    let old = ntfslog::parse(before);
+    let new = ntfslog::parse(log);
+    let problems: Vec<_> = new
+        .problems
+        .iter()
+        .filter(|p| !old.problems.contains(p))
+        .collect();
+    assert!(
+        problems.is_empty(),
+        "the append adds decoding problems: {problems:#?}"
+    );
+    let u = only(&new.records, lsn, "UpdateResidentValue");
+    let Body::Update(body) = &u.body else {
+        panic!("the update decodes as {:#?}", u.body);
+    };
+    assert_eq!(body.redo, Operation::UpdateResidentValue);
+    assert_eq!(body.redo_data, want.redo, "redo bytes");
+    assert_eq!(body.undo_data, want.undo, "undo bytes");
+    assert_eq!(body.record_offset, want.record_offset);
+    assert_eq!(body.attribute_offset, want.attribute_offset);
+    u.spans_pages()
+}
+
+#[test]
+fn the_independent_decoder_reads_a_native_record_that_continues_on_later_pages() {
+    let before = capture();
+    let mut log = before.clone();
+    let want = ResidentUpdate {
+        redo: (0..3000).map(|i| i as u8).collect(),
+        undo: (0..3000).map(|i| (i as u8).wrapping_mul(7)).collect(),
+        ..update()
+    };
+    let j = append_resident_update(&mut log, &want).unwrap_or_else(|e| panic!("append: {e}"));
+    assert!(
+        reads_as_update(&log, &before, j.update, &want),
+        "the decoder reads the 6000-byte update as spanning pages"
+    );
+    let new = ntfslog::parse(&log);
+    let f = only(&new.records, j.forget, "ForgetTransaction");
+    assert_eq!(f.previous_lsn, j.update, "the forget follows the update");
+}
+
+#[test]
+fn the_independent_decoder_reads_native_appends_across_a_page_boundary() {
+    let before = capture();
+    let mut log = before.clone();
+    for n in 0..200u8 {
+        let want = ResidentUpdate {
+            redo: vec![n; 8],
+            undo: vec![!n; 8],
+            ..update()
+        };
+        let j =
+            append_resident_update(&mut log, &want).unwrap_or_else(|e| panic!("append {n}: {e}"));
+        let spans = reads_as_update(&log, &before, j.update, &want);
+        let new = ntfslog::parse(&log);
+        let f = only(&new.records, j.forget, "ForgetTransaction");
+        if spans || f.spans_pages() {
+            return;
+        }
+    }
+    panic!("no append ran across a page boundary");
+}
