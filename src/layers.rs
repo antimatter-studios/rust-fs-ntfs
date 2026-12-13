@@ -883,14 +883,95 @@ impl NtfsAdapter {
 
     /// The materialization plan that rebuilds a candidate's stream from its
     /// walk, carrying the name and times [`Self::plan_metadata`] gives.
+    ///
+    /// A complete walk's plan states the stream's data size as its final
+    /// length and its initialized size as its valid length: NTFS reads every
+    /// byte past the initialized size as zero, so the plan says which of its
+    /// bytes the file holds and which it never wrote. An incomplete walk's
+    /// plan states neither, and ends at the last byte the walk reached.
     pub fn plan(
         &self,
         source: &dyn BlockRead,
         candidate: &Candidate<NtfsCandidate>,
     ) -> Result<Plan, SalvageError> {
-        let mut plan = self.walk_extents(source, candidate)?.plan();
+        let (walk, initialized) = self.walk_with_initialized(source, candidate)?;
+        let mut plan = walk.plan();
+        if walk.end == WalkEnd::Complete {
+            plan.length = Some(walk.claimed);
+            plan.valid_length = initialized.map(|size| size.min(walk.claimed));
+        }
         plan.metadata = self.plan_metadata(source, candidate)?;
         Ok(plan)
+    }
+
+    /// [`SalvageAdapter::walk_extents`], and the stream's initialized size
+    /// in file bytes when the walk found the stream: bytes past it read as
+    /// zeros whatever its clusters hold.
+    fn walk_with_initialized(
+        &self,
+        source: &dyn BlockRead,
+        candidate: &Candidate<NtfsCandidate>,
+    ) -> Result<(ExtentWalk, Option<u64>), SalvageError> {
+        let raw = raw_view(source);
+        let (_, lookup) = self.maps(&raw)?;
+        let claimed = candidate.size.unwrap_or(0);
+        let Some((base, resolved)) = self.load(&raw, &lookup, &candidate.detail) else {
+            return Ok((
+                ExtentWalk {
+                    extents: Vec::new(),
+                    claimed,
+                    end: WalkEnd::Unreadable(candidate.location),
+                },
+                None,
+            ));
+        };
+        let renumbered = candidate.detail.carved
+            && candidate.detail.record != NO_RECORD_NUMBER
+            && base.record_number != Some(candidate.detail.record);
+        if base.sequence != candidate.detail.sequence || renumbered {
+            return Ok((
+                ExtentWalk {
+                    extents: Vec::new(),
+                    claimed,
+                    end: WalkEnd::Broken,
+                },
+                None,
+            ));
+        }
+        let name = candidate.detail.stream.as_str();
+        let cluster = self.geometry()?.cluster_size;
+        Ok(match resolved.stream(name) {
+            Some(stream) if !name.is_empty() || !base.is_directory => {
+                let holder = lead_attribute(&resolved, name)
+                    .filter(|lead| matches!(lead.attribute.value, AttributeValue::Resident(_)))
+                    .and_then(|lead| holder_of(&base, &resolved, lead));
+                let initialized = if stream.resident.is_some() {
+                    stream.len()
+                } else {
+                    stream.initialized_size.min(stream.len())
+                };
+                (
+                    self.walk_stream(holder, &stream, cluster),
+                    Some(initialized),
+                )
+            }
+            None if !name.is_empty() => (
+                ExtentWalk {
+                    extents: Vec::new(),
+                    claimed,
+                    end: WalkEnd::Broken,
+                },
+                None,
+            ),
+            _ => (
+                ExtentWalk {
+                    extents: Vec::new(),
+                    claimed: 0,
+                    end: WalkEnd::Complete,
+                },
+                Some(0),
+            ),
+        })
     }
 
     fn geometry(&self) -> Result<&BootParams, SalvageError> {
@@ -1473,46 +1554,8 @@ impl SalvageAdapter for NtfsAdapter {
         source: &dyn BlockRead,
         candidate: &Candidate<NtfsCandidate>,
     ) -> Result<ExtentWalk, SalvageError> {
-        let raw = raw_view(source);
-        let (_, lookup) = self.maps(&raw)?;
-        let claimed = candidate.size.unwrap_or(0);
-        let Some((base, resolved)) = self.load(&raw, &lookup, &candidate.detail) else {
-            return Ok(ExtentWalk {
-                extents: Vec::new(),
-                claimed,
-                end: WalkEnd::Unreadable(candidate.location),
-            });
-        };
-        let renumbered = candidate.detail.carved
-            && candidate.detail.record != NO_RECORD_NUMBER
-            && base.record_number != Some(candidate.detail.record);
-        if base.sequence != candidate.detail.sequence || renumbered {
-            return Ok(ExtentWalk {
-                extents: Vec::new(),
-                claimed,
-                end: WalkEnd::Broken,
-            });
-        }
-        let name = candidate.detail.stream.as_str();
-        let cluster = self.geometry()?.cluster_size;
-        Ok(match resolved.stream(name) {
-            Some(stream) if !name.is_empty() || !base.is_directory => {
-                let holder = lead_attribute(&resolved, name)
-                    .filter(|lead| matches!(lead.attribute.value, AttributeValue::Resident(_)))
-                    .and_then(|lead| holder_of(&base, &resolved, lead));
-                self.walk_stream(holder, &stream, cluster)
-            }
-            None if !name.is_empty() => ExtentWalk {
-                extents: Vec::new(),
-                claimed,
-                end: WalkEnd::Broken,
-            },
-            _ => ExtentWalk {
-                extents: Vec::new(),
-                claimed: 0,
-                end: WalkEnd::Complete,
-            },
-        })
+        self.walk_with_initialized(source, candidate)
+            .map(|(walk, _)| walk)
     }
 
     /// Each candidate under the directories its names claim. A named
