@@ -329,3 +329,17 @@ wrong-position control and the pinned links. `nonzero_links.rs` also requires
 each nonzero link target to be decoded exactly once. `raw_location.rs` keeps
 its pass-2 diagnostic, which grades raw pointer and torn-page controls, not
 record identity.
+
+## The native writer, read independently
+
+`tests/native_writer.rs` appends one `UpdateResidentValue` and its
+`ForgetTransaction` to immutable Windows capture 1 with
+`fs_ntfs::logfile_write::append_resident_update`, and has the pinned decoder
+read the result (#1587, RECOVERY-01's resident vertical slice). Every live
+record Windows wrote (no older than the NTFS client's oldest LSN) reads the
+same, the live log gains exactly the two records, no decoding problem is
+added, and each record's links, transaction, operations, redo/undo bytes and
+target fields are the ones the writer was asked for. Records of an earlier
+pass after the live end on the completed page are overwritten, as Windows
+overwrites them. This shows the decoder agrees with the writer's layout; it
+does not show that Windows' restart recovers the log. CI's `ci.yml` runs it.
