@@ -727,7 +727,9 @@ case "$step" in
             printf 'listed\t%s\tplain\n' "$name" >>"$manifest"
         done
         run fsck "$image"
-        [ "$status" -eq 0 ] || die "fsck.ntfs after the renames and reparse changes exited $status: $out"
+        # RED (#1589): ship the image to Windows whatever fsck.ntfs says, so
+        # chkdsk and the verify verbs grade the broken rename themselves.
+        [ "$status" -eq 0 ] || printf 'RED (#1589): fsck.ntfs exited %s, shipping to Windows anyway: %s\n' "$status" "$out" >&2
         ;;
     attrlist-links)
         [ $# -eq 0 ] || die "attrlist-links IMAGE"
