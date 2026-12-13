@@ -898,37 +898,50 @@ pub fn add_io<T: crate::block_io::BlockIo + ?Sized>(
             Ok(())
         })
     };
-    let restore = |io: &mut T| -> Result<(), Error> {
+    // Put back only what was written: rewriting `$Secure`'s record when its
+    // sizes never moved would still advance its update sequence number.
+    let restore = |io: &mut T, sizes_written: bool| -> Result<(), Error> {
         for (&(disk, _, _), old) in spans.iter().zip(&saved) {
             io.write_all_at(disk, old)
                 .map_err(|e| Error::io(format!("$SDS: put back: {e}")))?;
         }
-        write_sizes(io, old_size, old_initialized)?;
+        if sizes_written {
+            write_sizes(io, old_size, old_initialized)?;
+        }
         io.sync().map_err(|e| Error::io(format!("$SDS: sync: {e}")))
     };
 
-    let written = (|| -> Result<(), Error> {
-        for &(disk, from, len) in &spans {
-            let mut bytes = vec![0u8; len];
-            let have = staged.len().saturating_sub(from).min(len);
-            bytes[..have].copy_from_slice(&staged[from..from + have]);
-            io.write_all_at(disk, &bytes)
-                .map_err(|e| Error::io(format!("$SDS: write: {e}")))?;
+    let mut sizes_written = false;
+    let mut written = Ok(());
+    for &(disk, from, len) in &spans {
+        let mut bytes = vec![0u8; len];
+        let have = staged.len().saturating_sub(from).min(len);
+        bytes[..have].copy_from_slice(&staged[from..from + have]);
+        written = io
+            .write_all_at(disk, &bytes)
+            .map_err(|e| Error::io(format!("$SDS: write: {e}")));
+        if written.is_err() {
+            break;
         }
-        write_sizes(io, new_size, old_initialized.max(new_size))?;
-        io.sync().map_err(|e| Error::io(format!("$SDS: sync: {e}")))
-    })();
+    }
+    if written.is_ok() {
+        written = write_sizes(io, new_size, old_initialized.max(new_size));
+        sizes_written = written.is_ok();
+    }
+    if written.is_ok() {
+        written = io.sync().map_err(|e| Error::io(format!("$SDS: sync: {e}")));
+    }
     if let Err(e) = written {
-        let _ = restore(io);
+        let _ = restore(io, sizes_written);
         return Err(e);
     }
     if let Err(e) = crate::view_index::put_io(io, SECURE_RECORD, "$SII", &sii_key, &value) {
-        let _ = restore(io);
+        let _ = restore(io, true);
         return Err(e);
     }
     if let Err(e) = crate::view_index::put_io(io, SECURE_RECORD, "$SDH", &sdh_key, &value) {
         let _ = crate::view_index::remove_io(io, SECURE_RECORD, "$SII", &sii_key);
-        let _ = restore(io);
+        let _ = restore(io, true);
         return Err(e);
     }
     Ok(append.security_id)
