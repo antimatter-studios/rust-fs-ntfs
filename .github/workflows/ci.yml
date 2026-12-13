@@ -1298,6 +1298,7 @@ jobs:
             security-descriptor-zero-flag.tsv
             security-descriptor-zero-flag.bin
             tmp/logs/unit.log
+            tmp/logs/access-check.log
           if-no-files-found: error
       # A syntax error in the USN journal scripts fails here, by name, before
       # any fixture is built (#609).

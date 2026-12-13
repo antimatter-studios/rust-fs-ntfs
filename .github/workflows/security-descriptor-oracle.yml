@@ -62,6 +62,7 @@ jobs:
             security-descriptor-zero-flag.tsv
             security-descriptor-zero-flag.bin
             tmp/logs/unit.log
+            tmp/logs/access-check.log
           if-no-files-found: error
       - name: Memory the job held
         if: always()
