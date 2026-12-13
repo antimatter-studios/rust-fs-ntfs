@@ -63,6 +63,7 @@ mod capi_contracts;
 pub mod capi_sd;
 pub mod compression;
 pub mod data_runs;
+pub mod descriptor_edit;
 pub mod ea_io;
 pub mod error;
 pub mod evidence;
