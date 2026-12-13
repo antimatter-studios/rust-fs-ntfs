@@ -1,0 +1,117 @@
+# Red evidence for rust-fs-ntfs#1589, never merged. It runs the Windows
+# step of ci.yml's "Windows chkdsk execution" job for the namespace
+# scenario, with the setup that step needs, on a branch where one #1562
+# fix is undone on purpose. The scenario must fail here.
+name: red 1589 namespace oracle
+
+on:
+  push:
+    branches: ['red/1589-*']
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    runs-on: antimatter-vps-gate
+    timeout-minutes: 1
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+    steps:
+      - id: pick
+        run: runner-gate pick windows-x64
+
+  namespace:
+    name: Windows grades cli-namespace-win-verify-chkdsk
+    runs-on: ${{ needs.gate.outputs.runner }}
+    needs: [gate]
+    timeout-minutes: 60
+    env:
+      MATRIX_KEEP_DIAG: test-diagnostics/matrix-groups
+    steps:
+      - uses: actions/checkout@v4
+      - name: check out sibling repos
+        shell: bash
+        run: |
+          set -euo pipefail
+          pin() { sed -n "s/^  $1: *//p" chores.yml | tr -d '\r'; }
+          git clone --quiet --depth 1 --branch "$(pin FS_CORE_REF)" \
+            https://github.com/antimatter-studios/rust-fs-core.git ../rust-fs-core
+          git clone --quiet --depth 1 --branch "$(pin HARNESS_REF)" \
+            https://github.com/antimatter-studios/fs-windows-test-harness.git ../fs-windows-test-harness
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95.0"
+      - name: Install rust-img-vhd
+        shell: pwsh
+        run: |
+          $vhd = (Select-String -Path chores.yml -Pattern '^\s*IMG_VHD_REF:\s*(\S+)').Matches[0].Groups[1].Value
+          git clone --depth 1 --branch $vhd https://github.com/antimatter-studios/rust-img-vhd.git $env:RUNNER_TEMP/rust-img-vhd
+          cargo install --locked --path $env:RUNNER_TEMP/rust-img-vhd --features cli --bin rust-img-vhd
+      - name: Make this runner its own Windows VM (sshd, key auth, PowerShell)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & "$env:ProgramFiles\Git\bin\bash.exe" -c 'mkdir -p ~/.ssh && ssh-keygen -t ed25519 -N "" -f ~/.ssh/rust-ntfs-matrix -q'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $keys = "$env:ProgramData\ssh\administrators_authorized_keys"
+          Get-Content "$env:USERPROFILE\.ssh\rust-ntfs-matrix.pub" | Set-Content -Encoding ascii $keys
+          icacls $keys /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null
+          New-ItemProperty -Path HKLM:\SOFTWARE\OpenSSH -Name DefaultShell `
+            -Value "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
+            -PropertyType String -Force | Out-Null
+          Restart-Service sshd
+          # A CHECKED WAIT, before the build, so a runner that cannot be reached
+          # fails here in seconds and says why. The key login is made as the
+          # account that is running this job: $env:USERNAME is `runneradmin` on
+          # a GitHub-hosted runner and `fswth` in the homelab pool's guest, whose
+          # sshd_config says `AllowUsers fswth` (fs-windows-test-harness
+          # scripts/local-vm/bootstrap.ps1). Naming `runneradmin` there is
+          # refused whatever the key (run 46849490044).
+          $user = $env:USERNAME
+          $key = Join-Path $env:USERPROFILE '.ssh\rust-ntfs-matrix'
+          $known = Join-Path $env:USERPROFILE '.ssh\known_hosts'
+          $deadline = (Get-Date).AddSeconds(120)
+          $trusted = $false
+          $answered = $false
+          while ((Get-Date) -lt $deadline) {
+            if (-not $trusted) {
+              $scan = @(& ssh-keyscan -T 5 -t ed25519 localhost 2>$null | Where-Object { $_ -match 'ssh-ed25519' })
+              if ($scan.Count -gt 0) { $scan | Add-Content -Encoding ascii $known; $trusted = $true }
+            }
+            if ($trusted) {
+              & ssh -i $key -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=5 "$user@localhost" 'exit 0' 2>$null
+              if ($LASTEXITCODE -eq 0) { $answered = $true; break }
+            }
+            Start-Sleep -Seconds 3
+          }
+          if (-not $answered) {
+            Write-Output "::error::sshd did not accept the matrix key for $user@localhost within 120 s (host key found: $trusted)"
+            Get-Service sshd | Format-List Status, StartType
+            Get-NetTCPConnection -LocalPort 22 -ErrorAction SilentlyContinue | Format-Table -AutoSize
+            whoami
+            Select-String -Path "$env:ProgramData\ssh\sshd_config" -Pattern 'AllowUsers|AuthorizedKeysFile|Match' | ForEach-Object { $_.Line }
+            Get-WinEvent -LogName 'OpenSSH/Operational' -MaxEvents 15 -ErrorAction SilentlyContinue | Format-List TimeCreated, Message
+            & ssh -v -i $key -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=5 "$user@localhost" 'exit 0' 2>&1 | Select-Object -Last 15
+            exit 1
+          }
+          Write-Output "sshd answers a key login as $user@localhost"
+      - name: Build rust-ntfs (Windows)
+        run: cargo build --profile test-opt --locked --features harness --bin rust-ntfs
+      - name: Build the command-line tools (Windows)
+        run: cargo build --profile test-opt --locked --features cli --bin rust-fs-ntfs
+      - name: Validate renamed same-named links and reparse changes through an attribute list, on Windows
+        shell: bash
+        run: |
+          bash scripts/run-matrix.sh cli-namespace-win-verify-chkdsk \
+            --vm-host="${USERNAME}@localhost" \
+            --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
+            --vm-workdir=C:/rust-fs-ntfs-matrix
+      - name: Keep the matrix diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: red-1589-matrix-green
+          path: test-diagnostics/
+          if-no-files-found: warn
