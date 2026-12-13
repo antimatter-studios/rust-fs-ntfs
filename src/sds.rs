@@ -769,16 +769,169 @@ pub fn plan_add(stream: &[u8], sd: &[u8]) -> Result<SdsAddPlan, SdsAddError> {
     }))
 }
 
-/// Add descriptor `sd` to the volume's `$Secure`: reuse the id of a
-/// byte-identical descriptor already stored, or append one entry to `$SDS`
-/// and index it in `$SII` and `$SDH`. Returns the security id.
+/// Add descriptor `sd` to the volume's `$Secure`, as Windows does: reuse
+/// the id of a byte-identical descriptor already stored, or append one
+/// entry to `$SDS`, primary and mirror, and index it in `$SII` (by id) and
+/// `$SDH` (by hash, then id). Returns the security id.
+///
+/// Everything that can refuse is met before the first byte is written:
+/// [`plan_add`] (an invalid descriptor, a damaged or conflicting stream),
+/// a `$SDS` this writer cannot place the entry in (not in `$Secure`'s base
+/// record, compressed, sparse or encrypted, a range its runs do not map, or
+/// an append past its allocation, which a later change grows), and both
+/// index puts worked out dry. Then `$SDS` is written and its sizes moved,
+/// then `$SII`, then `$SDH`; a step that fails puts back the ones before
+/// it, so a refusal leaves the volume as it was. Nothing caches `$SDS`, so
+/// no cache needs invalidating.
 pub fn add_io<T: crate::block_io::BlockIo + ?Sized>(
-    _io: &mut T,
-    _sd: &[u8],
+    io: &mut T,
+    sd: &[u8],
 ) -> Result<u32, crate::error::Error> {
-    Err(crate::error::Error::refused(
-        "$SDS: adding a descriptor is not written yet",
-    ))
+    use crate::attr_io::{self, AttrType};
+    use crate::error::Error;
+
+    let stream = crate::read::read_attribute_value_if_present(
+        io,
+        SECURE_RECORD,
+        AttrType::Data,
+        Some("$SDS"),
+    )?
+    .ok_or_else(|| Error::not_found("$Secure has no $SDS stream"))?;
+    let append = match plan_add(&stream, sd).map_err(|e| Error::refused(e.to_string()))? {
+        SdsAddPlan::Existing { security_id } => return Ok(security_id),
+        SdsAddPlan::Append(append) => append,
+    };
+
+    // Where the two copies go on the disk.
+    let (params, record) = crate::mft_io::read_mft_record_io(io, SECURE_RECORD)?;
+    let loc = attr_io::find_attribute(&record, AttrType::Data, Some("$SDS")).ok_or_else(|| {
+        Error::refused("$SDS: the stream is not in $Secure's base record, and is not added to here")
+    })?;
+    if loc.is_resident {
+        return Err(Error::refused(
+            "$SDS: a resident stream is not added to here",
+        ));
+    }
+    let a = loc.attr_offset;
+    let u16_at = |o: usize| u16::from_le_bytes(record[a + o..a + o + 2].try_into().unwrap());
+    let u64_at = |o: usize| u64::from_le_bytes(record[a + o..a + o + 8].try_into().unwrap());
+    if u16_at(0x0C) != 0 {
+        return Err(Error::refused(
+            "$SDS: a compressed, sparse or encrypted stream is not added to here",
+        ));
+    }
+    if u64_at(0x10) != 0 {
+        return Err(Error::refused(
+            "$SDS: a stream in extents is not added to here",
+        ));
+    }
+    let allocated = u64_at(0x28);
+    let old_size = u64_at(0x30);
+    let old_initialized = u64_at(0x38);
+    let padded = align_to_16(append.entry.len()) as u64;
+    let new_size = old_size.max(append.mirror_offset() + append.entry.len() as u64);
+    // The bytes past what was initialized up to a copy are zero-filled, so
+    // nothing stale between the old end and the new entry becomes content.
+    let ranges: Vec<(u64, u64)> = [append.offset, append.mirror_offset()]
+        .into_iter()
+        .map(|at| (at.min(old_initialized), at + padded))
+        .collect();
+    if ranges.iter().any(|&(_, end)| end > allocated) {
+        return Err(Error::no_space(format!(
+            "$SDS: the entry at {:#x} and its mirror need {:#x} bytes, more than the {allocated:#x} allocated",
+            append.offset,
+            append.mirror_offset() + padded
+        )));
+    }
+    let mp = loc
+        .non_resident_mapping_pairs_offset
+        .ok_or_else(|| Error::io("$SDS: no mapping pairs"))? as usize;
+    let runs = crate::data_runs::decode_runs(&record[a + mp..a + loc.attr_length])?;
+    let cs = params.cluster_size;
+    let mut spans = Vec::new(); // (disk offset, stream offset, len)
+    for &(from, to) in &ranges {
+        let mut at = from;
+        while at < to {
+            let vcn = at / cs;
+            let run = runs
+                .iter()
+                .find(|r| vcn >= r.starting_vcn && vcn < r.starting_vcn + r.length)
+                .ok_or_else(|| Error::refused(format!("$SDS: no run maps offset {at:#x}")))?;
+            let lcn = run
+                .lcn
+                .ok_or_else(|| Error::refused(format!("$SDS: offset {at:#x} is in a hole")))?;
+            let run_end = (run.starting_vcn + run.length) * cs;
+            let len = to.min(run_end) - at;
+            let disk = crate::mft_io::cluster_span(
+                &params,
+                lcn,
+                vcn - run.starting_vcn,
+                at % cs,
+                len,
+                io.size(),
+            )?;
+            spans.push((disk, at as usize, len as usize));
+            at += len;
+        }
+    }
+    let (sii_key, sdh_key, value) = (append.sii_key(), append.sdh_key(), append.index_value());
+    crate::view_index::check_put_io(io, SECURE_RECORD, "$SII", &sii_key, &value)?;
+    crate::view_index::check_put_io(io, SECURE_RECORD, "$SDH", &sdh_key, &value)?;
+
+    // Keep what is there, to put it back.
+    let mut saved = Vec::with_capacity(spans.len());
+    for &(disk, _, len) in &spans {
+        let mut old = vec![0u8; len];
+        io.read_exact_at(disk, &mut old)
+            .map_err(|e| Error::io(format!("$SDS: read: {e}")))?;
+        saved.push(old);
+    }
+    let mut staged = stream;
+    append.apply(&mut staged);
+    let write_sizes = |io: &mut T, size: u64, initialized: u64| {
+        crate::mft_io::update_mft_record_io(io, SECURE_RECORD, |r| {
+            let at = attr_io::find_attribute(r, AttrType::Data, Some("$SDS"))
+                .ok_or_else(|| Error::io("$SDS vanished"))?
+                .attr_offset;
+            r[at + 0x30..at + 0x38].copy_from_slice(&size.to_le_bytes());
+            r[at + 0x38..at + 0x40].copy_from_slice(&initialized.to_le_bytes());
+            Ok(())
+        })
+    };
+    let restore = |io: &mut T| -> Result<(), Error> {
+        for (&(disk, _, _), old) in spans.iter().zip(&saved) {
+            io.write_all_at(disk, old)
+                .map_err(|e| Error::io(format!("$SDS: put back: {e}")))?;
+        }
+        write_sizes(io, old_size, old_initialized)?;
+        io.sync().map_err(|e| Error::io(format!("$SDS: sync: {e}")))
+    };
+
+    let written = (|| -> Result<(), Error> {
+        for &(disk, from, len) in &spans {
+            let mut bytes = vec![0u8; len];
+            let have = staged.len().saturating_sub(from).min(len);
+            bytes[..have].copy_from_slice(&staged[from..from + have]);
+            io.write_all_at(disk, &bytes)
+                .map_err(|e| Error::io(format!("$SDS: write: {e}")))?;
+        }
+        write_sizes(io, new_size, old_initialized.max(new_size))?;
+        io.sync().map_err(|e| Error::io(format!("$SDS: sync: {e}")))
+    })();
+    if let Err(e) = written {
+        let _ = restore(io);
+        return Err(e);
+    }
+    if let Err(e) = crate::view_index::put_io(io, SECURE_RECORD, "$SII", &sii_key, &value) {
+        let _ = restore(io);
+        return Err(e);
+    }
+    if let Err(e) = crate::view_index::put_io(io, SECURE_RECORD, "$SDH", &sdh_key, &value) {
+        let _ = crate::view_index::remove_io(io, SECURE_RECORD, "$SII", &sii_key);
+        let _ = restore(io);
+        return Err(e);
+    }
+    Ok(append.security_id)
 }
 
 #[cfg(test)]
