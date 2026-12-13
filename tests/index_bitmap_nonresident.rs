@@ -187,9 +187,10 @@ fn fill_free_space(img: &Path) {
     }
 }
 
-/// The whole image, for a byte-for-byte comparison.
-fn image_bytes(img: &Path) -> Vec<u8> {
-    std::fs::read(img).expect("read image")
+/// A streamed SHA-256 of the whole image, for a byte-for-byte comparison
+/// without holding the volume in memory.
+fn image_digest(img: &Path) -> [u8; 32] {
+    common::image_digest(img).expect("digest image")
 }
 
 /// A create that needs a new INDX block on a full volume is refused, and the
@@ -256,16 +257,12 @@ fn a_refused_index_growth_with_a_nonresident_bitmap_leaves_the_volume_unchanged(
             .unwrap_or_else(|e| panic!("create {} before the refusal: {e}", name(i)));
     }
     let blocks = blocks_in_use(path, directory);
-    let before = image_bytes(path);
+    let before = image_digest(path);
     let err = write::create_file(path, "/d", &name(refused))
         .expect_err("the same create is refused on the real image");
     assert_eq!(err.to_string(), probe_error, "the same refusal");
-    let after = image_bytes(path);
-    let first_difference = before.iter().zip(&after).position(|(a, b)| a != b);
-    assert!(
-        before.len() == after.len() && first_difference.is_none(),
-        "the refused create changed the volume (first different byte at {first_difference:?})"
-    );
+    let after = image_digest(path);
+    assert_eq!(before, after, "the refused create changed the volume");
 
     let expected: Vec<String> = (0..refused).map(name).collect();
     assert_eq!(list_directory(&img), expected, "names after the refusal");
@@ -277,6 +274,6 @@ fn a_refused_index_growth_with_a_nonresident_bitmap_leaves_the_volume_unchanged(
     assert_clean(path, "after the refusal");
     // Negative control: the same comparison sees a change when there is one.
     write::unlink(path, &format!("/d/{}", name(0))).expect("unlink a name");
-    assert_ne!(image_bytes(path), after, "an accepted change is seen");
+    assert_ne!(image_digest(path), after, "an accepted change is seen");
     std::fs::remove_file(&img).ok();
 }
