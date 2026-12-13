@@ -103,14 +103,29 @@ pub fn read_logfile<D: BlockRead + ?Sized>(device: &D) -> Result<LogfileBytes, E
 /// The log's records in LSN order from `from` (by default where replay's
 /// analysis starts), at most `limit` of them, each at most
 /// `max_record_bytes` of client data. See [`logfile_replay::walk_records`].
+///
+/// `$LogFile` is read in pieces no larger than one of its pages, never
+/// whole: only its restart and tail-copy pages are held, and each record
+/// page is read when a record needs it
+/// ([`logfile_replay::walk_records_read`]).
 pub fn walk_logfile<D: BlockRead + ?Sized>(
     device: &D,
     from: Option<u64>,
     limit: usize,
     max_record_bytes: usize,
 ) -> Result<RecordWalk, Error> {
-    let log = read_logfile(device)?;
-    logfile_replay::walk_records(&log.bytes, from, limit, max_record_bytes)
+    let (offset, size) = fsck::locate_logfile_data_io(&mut ReadOnly(device))?;
+    if size > MAX_LOGFILE_BYTES {
+        return Err(Error::invalid(format!(
+            "$LogFile says it is {size} bytes, over the {MAX_LOGFILE_BYTES}-byte bound"
+        )));
+    }
+    let read = |at: u64, buf: &mut [u8]| {
+        device
+            .read_at(offset + at, buf)
+            .map_err(|error| Error::io(format!("read $LogFile at byte {at:#x}: {error}")))
+    };
+    logfile_replay::walk_records_read(size as usize, &read, from, limit, max_record_bytes)
 }
 
 const PAGE: u64 = 4096;

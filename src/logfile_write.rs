@@ -490,7 +490,7 @@ pub fn append_resident_update(log: &mut [u8], update: &ResidentUpdate) -> Result
         // The page the last record starts on: the header every page this
         // writes is modelled on.
         let newest_at = l.offset(l.newest);
-        let template = l.page(newest_at - newest_at % l.log_page, l.newest)?;
+        let template = &*l.page(newest_at - newest_at % l.log_page, l.newest)?;
         let usa = u16_at(template, 0x04)? as usize;
         let mut pages: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
         for (lsn, bytes) in [(update_lsn, &first), (forget_lsn, &second)] {
