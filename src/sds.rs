@@ -769,6 +769,116 @@ pub fn plan_add(stream: &[u8], sd: &[u8]) -> Result<SdsAddPlan, SdsAddError> {
     }))
 }
 
+/// A spilled view index of `$Secure` as it is on the disk: the raw bytes
+/// of its INDX blocks and the record attributes that describe it (root,
+/// `$INDEX_ALLOCATION` and `$Bitmap`), so a put that succeeded can be undone
+/// byte for byte rather than by removing the key, which rewrites a leaf
+/// (advancing its update sequence number) and leaves the old entry in the
+/// block's slack.
+struct IndexSnapshot {
+    index: &'static str,
+    attrs: Vec<(crate::attr_io::AttrType, Vec<u8>)>,
+    blocks: Vec<(u64, Vec<u8>)>,
+    /// The first VCN past the old allocation: clusters a put mapped from
+    /// here on are its own, and are freed when it is undone.
+    end_vcn: u64,
+}
+
+fn index_runs(attr: &[u8]) -> Result<Vec<crate::data_runs::DataRun>, crate::error::Error> {
+    let mp = u16::from_le_bytes([attr[0x20], attr[0x21]]) as usize;
+    crate::data_runs::decode_runs(&attr[mp..])
+}
+
+/// [`IndexSnapshot`] of `index`, or `None` while its root holds it all.
+fn snapshot_index_io<T: crate::block_io::BlockIo + ?Sized>(
+    io: &mut T,
+    index: &'static str,
+) -> Result<Option<IndexSnapshot>, crate::error::Error> {
+    use crate::attr_io::{self, AttrType};
+    let (params, record) = crate::mft_io::read_mft_record_io(io, SECURE_RECORD)?;
+    if !crate::view_index::spilled(&record, index)? {
+        return Ok(None);
+    }
+    let mut attrs = Vec::new();
+    for ty in [
+        AttrType::IndexRoot,
+        AttrType::IndexAllocation,
+        AttrType::Bitmap,
+    ] {
+        let Some(l) = attr_io::find_attribute(&record, ty, Some(index)) else {
+            return Ok(None);
+        };
+        attrs.push((
+            ty,
+            record[l.attr_offset..l.attr_offset + l.attr_length].to_vec(),
+        ));
+    }
+    let runs = index_runs(&attrs[1].1)?;
+    let cs = params.cluster_size;
+    let mut blocks = Vec::new();
+    for r in &runs {
+        let Some(lcn) = r.lcn else { continue };
+        let disk = crate::mft_io::cluster_span(&params, lcn, 0, 0, r.length * cs, io.size())?;
+        let mut bytes = vec![0u8; (r.length * cs) as usize];
+        io.read_exact_at(disk, &mut bytes)
+            .map_err(|e| crate::error::Error::io(format!("{index}: read: {e}")))?;
+        blocks.push((disk, bytes));
+    }
+    let end_vcn = runs
+        .iter()
+        .map(|r| r.starting_vcn + r.length)
+        .max()
+        .unwrap_or(0);
+    Ok(Some(IndexSnapshot {
+        index,
+        attrs,
+        blocks,
+        end_vcn,
+    }))
+}
+
+/// Put `snap`'s index back as it was: its blocks, its attributes, and the
+/// clusters a put mapped past its old allocation given back to `$Bitmap`.
+fn restore_index_io<T: crate::block_io::BlockIo + ?Sized>(
+    io: &mut T,
+    snap: &IndexSnapshot,
+) -> Result<(), crate::error::Error> {
+    use crate::attr_io::{self, AttrType};
+    let (_, record) = crate::mft_io::read_mft_record_io(io, SECURE_RECORD)?;
+    let mut grown = Vec::new();
+    if let Some(l) = attr_io::find_attribute(&record, AttrType::IndexAllocation, Some(snap.index)) {
+        for r in index_runs(&record[l.attr_offset..l.attr_offset + l.attr_length])? {
+            let (Some(lcn), end) = (r.lcn, r.starting_vcn + r.length) else {
+                continue;
+            };
+            let from = r.starting_vcn.max(snap.end_vcn);
+            if from < end {
+                grown.push((lcn + (from - r.starting_vcn), end - from));
+            }
+        }
+    }
+    for (disk, bytes) in &snap.blocks {
+        io.write_all_at(*disk, bytes)
+            .map_err(|e| crate::error::Error::io(format!("{}: put back: {e}", snap.index)))?;
+    }
+    crate::mft_io::update_mft_record_io(io, SECURE_RECORD, |r| {
+        for (ty, saved) in &snap.attrs {
+            let at = attr_io::find_attribute(r, *ty, Some(snap.index))
+                .ok_or_else(|| crate::error::Error::io(format!("{} vanished", snap.index)))?
+                .attr_offset;
+            crate::attr_resize::replace_attribute(r, at, saved)?;
+        }
+        Ok(())
+    })?;
+    if !grown.is_empty() {
+        let bm = crate::bitmap::locate_bitmap_io(io)?;
+        for (lcn, n) in grown {
+            crate::bitmap::free_io(io, &bm, lcn, n)?;
+        }
+    }
+    Ok(())
+}
+
 /// Add descriptor `sd` to the volume's `$Secure`, as Windows does: reuse
 /// the id of a byte-identical descriptor already stored, or append one
 /// entry to `$SDS`, primary and mirror, and index it in `$SII` (by id) and
@@ -777,9 +887,10 @@ pub fn plan_add(stream: &[u8], sd: &[u8]) -> Result<SdsAddPlan, SdsAddError> {
 /// Everything that can refuse is met before the first byte is written:
 /// [`plan_add`] (an invalid descriptor, a damaged or conflicting stream),
 /// a `$SDS` this writer cannot place the entry in (not in `$Secure`'s base
-/// record, compressed, sparse or encrypted, a range its runs do not map, or
-/// an append past its allocation, which a later change grows), and both
-/// index puts worked out dry. Then `$SDS` is written and its sizes moved,
+/// record, compressed, sparse or encrypted, or a range its runs do not map),
+/// the clusters an append past the allocation grows the stream by (one
+/// 256 KiB region pair, primary and mirror, found free and contiguous), and
+/// both index puts worked out dry. Then `$SDS` is written and its sizes moved,
 /// then `$SII`, then `$SDH`; a step that fails puts back the ones before
 /// it, so a refusal leaves the volume as it was. Nothing caches `$SDS`, so
 /// no cache needs invalidating.
@@ -836,18 +947,90 @@ pub fn add_io<T: crate::block_io::BlockIo + ?Sized>(
         .into_iter()
         .map(|at| (at.min(old_initialized), at + padded))
         .collect();
-    if ranges.iter().any(|&(_, end)| end > allocated) {
-        return Err(Error::no_space(format!(
-            "$SDS: the entry at {:#x} and its mirror need {:#x} bytes, more than the {allocated:#x} allocated",
-            append.offset,
-            append.mirror_offset() + padded
-        )));
-    }
     let mp = loc
         .non_resident_mapping_pairs_offset
         .ok_or_else(|| Error::io("$SDS: no mapping pairs"))? as usize;
-    let runs = crate::data_runs::decode_runs(&record[a + mp..a + loc.attr_length])?;
+    let old_runs = crate::data_runs::decode_runs(&record[a + mp..a + loc.attr_length])?;
     let cs = params.cluster_size;
+    let old_attr = record[a..a + loc.attr_length].to_vec();
+
+    // An entry past the allocation grows the stream by the region pair it
+    // starts in, as Windows grows `$SDS`: the allocation runs to the end of
+    // that pair's mirror region, one contiguous run of new clusters.
+    let need_end = ranges.iter().map(|&(_, end)| end).max().unwrap_or(0);
+    let grow = if need_end > allocated {
+        let new_allocated = (append.offset / SDS_MIRROR_GAP + 2) * SDS_MIRROR_GAP;
+        let mapped = old_runs
+            .iter()
+            .map(|r| r.starting_vcn + r.length)
+            .max()
+            .unwrap_or(0);
+        if !new_allocated.is_multiple_of(cs) || mapped * cs != allocated {
+            return Err(Error::refused(format!(
+                "$SDS: its runs map {:#x} bytes against {allocated:#x} allocated, or a \
+                 {cs}-byte cluster does not divide a region; it is not grown here",
+                mapped * cs
+            )));
+        }
+        let need = new_allocated / cs - mapped;
+        let bm = crate::bitmap::locate_bitmap_io(io)?;
+        let hint = old_runs
+            .iter()
+            .rev()
+            .find_map(|r| r.lcn.map(|lcn| lcn + r.length))
+            .unwrap_or(0);
+        let lcn = crate::bitmap::find_free_run_io(io, &bm, need, hint)?.ok_or_else(|| {
+            Error::no_space(format!(
+                "$SDS: growing to {new_allocated:#x} bytes needs {need} contiguous free clusters"
+            ))
+        })?;
+        crate::mft_io::cluster_span(&params, lcn, 0, 0, need * cs, io.size())?;
+        let mut runs = old_runs.clone();
+        match runs.last_mut() {
+            Some(last) if last.lcn.map(|l| l + last.length) == Some(lcn) => last.length += need,
+            _ => runs.push(crate::data_runs::DataRun {
+                starting_vcn: mapped,
+                length: need,
+                lcn: Some(lcn),
+            }),
+        }
+        Some((bm, lcn, need, runs, new_allocated))
+    } else {
+        None
+    };
+    let runs = grow.as_ref().map_or(&old_runs, |g| &g.3);
+
+    // The attribute as it will be written, worked out on a copy of the
+    // record: new runs and allocation when it grows, and the new sizes.
+    let new_attr = {
+        let mut probe = record.clone();
+        if let Some((_, _, _, runs, new_allocated)) = &grow {
+            let mapping = crate::data_runs::encode_runs(runs)?;
+            if mapping.len() > loc.attr_length - mp
+                && !crate::attr_resize::grow_non_resident_for_mapping(
+                    &mut probe,
+                    a,
+                    mp,
+                    mapping.len(),
+                )
+            {
+                return Err(Error::no_space(
+                    "$SDS: its grown mapping pairs do not fit in $Secure's record",
+                ));
+            }
+            let len = u32::from_le_bytes(probe[a + 4..a + 8].try_into().unwrap()) as usize;
+            probe[a + mp..a + len].fill(0);
+            probe[a + mp..a + mp + mapping.len()].copy_from_slice(&mapping);
+            probe[a + 0x18..a + 0x20]
+                .copy_from_slice(&((new_allocated / cs - 1) as i64).to_le_bytes());
+            probe[a + 0x28..a + 0x30].copy_from_slice(&new_allocated.to_le_bytes());
+        }
+        probe[a + 0x30..a + 0x38].copy_from_slice(&new_size.to_le_bytes());
+        probe[a + 0x38..a + 0x40].copy_from_slice(&old_initialized.max(new_size).to_le_bytes());
+        let len = u32::from_le_bytes(probe[a + 4..a + 8].try_into().unwrap()) as usize;
+        probe[a..a + len].to_vec()
+    };
+
     let mut spans = Vec::new(); // (disk offset, stream offset, len)
     for &(from, to) in &ranges {
         let mut at = from;
@@ -879,6 +1062,7 @@ pub fn add_io<T: crate::block_io::BlockIo + ?Sized>(
     crate::view_index::check_put_io(io, SECURE_RECORD, "$SDH", &sdh_key, &value)?;
 
     // Keep what is there, to put it back.
+    let sii_before = snapshot_index_io(io, "$SII")?;
     let mut saved = Vec::with_capacity(spans.len());
     for &(disk, _, len) in &spans {
         let mut old = vec![0u8; len];
@@ -888,30 +1072,42 @@ pub fn add_io<T: crate::block_io::BlockIo + ?Sized>(
     }
     let mut staged = stream;
     append.apply(&mut staged);
-    let write_sizes = |io: &mut T, size: u64, initialized: u64| {
+    // Only `$SDS`'s own attribute is rewritten, never the whole record, so
+    // putting it back cannot undo what an index put left in the record.
+    let write_attr = |io: &mut T, bytes: &[u8]| {
         crate::mft_io::update_mft_record_io(io, SECURE_RECORD, |r| {
             let at = attr_io::find_attribute(r, AttrType::Data, Some("$SDS"))
                 .ok_or_else(|| Error::io("$SDS vanished"))?
                 .attr_offset;
-            r[at + 0x30..at + 0x38].copy_from_slice(&size.to_le_bytes());
-            r[at + 0x38..at + 0x40].copy_from_slice(&initialized.to_le_bytes());
-            Ok(())
+            crate::attr_resize::replace_attribute(r, at, bytes)
         })
+    };
+    let free_grown = |io: &mut T| match &grow {
+        Some((bm, lcn, need, _, _)) => crate::bitmap::free_io(io, bm, *lcn, *need),
+        None => Ok(()),
     };
     // Put back only what was written: rewriting `$Secure`'s record when its
     // sizes never moved would still advance its update sequence number.
-    let restore = |io: &mut T, sizes_written: bool| -> Result<(), Error> {
+    let restore = |io: &mut T, attr_written: bool| -> Result<(), Error> {
         for (&(disk, _, _), old) in spans.iter().zip(&saved) {
             io.write_all_at(disk, old)
                 .map_err(|e| Error::io(format!("$SDS: put back: {e}")))?;
         }
-        if sizes_written {
-            write_sizes(io, old_size, old_initialized)?;
+        if attr_written {
+            write_attr(io, &old_attr)?;
         }
+        free_grown(io)?;
         io.sync().map_err(|e| Error::io(format!("$SDS: sync: {e}")))
     };
 
-    let mut sizes_written = false;
+    if let Some((bm, lcn, need, _, _)) = &grow {
+        if let Err(e) = crate::bitmap::allocate_io(io, bm, *lcn, *need) {
+            // The run was free, so clearing it again changes no bit.
+            let _ = crate::bitmap::free_io(io, bm, *lcn, *need);
+            return Err(e);
+        }
+    }
+    let mut attr_written = false;
     let mut written = Ok(());
     for &(disk, from, len) in &spans {
         let mut bytes = vec![0u8; len];
@@ -925,14 +1121,14 @@ pub fn add_io<T: crate::block_io::BlockIo + ?Sized>(
         }
     }
     if written.is_ok() {
-        written = write_sizes(io, new_size, old_initialized.max(new_size));
-        sizes_written = written.is_ok();
+        written = write_attr(io, &new_attr);
+        attr_written = written.is_ok();
     }
     if written.is_ok() {
         written = io.sync().map_err(|e| Error::io(format!("$SDS: sync: {e}")));
     }
     if let Err(e) = written {
-        let _ = restore(io, sizes_written);
+        let _ = restore(io, attr_written);
         return Err(e);
     }
     if let Err(e) = crate::view_index::put_io(io, SECURE_RECORD, "$SII", &sii_key, &value) {
@@ -940,7 +1136,10 @@ pub fn add_io<T: crate::block_io::BlockIo + ?Sized>(
         return Err(e);
     }
     if let Err(e) = crate::view_index::put_io(io, SECURE_RECORD, "$SDH", &sdh_key, &value) {
-        let _ = crate::view_index::remove_io(io, SECURE_RECORD, "$SII", &sii_key);
+        let _ = match &sii_before {
+            Some(snap) => restore_index_io(io, snap),
+            None => crate::view_index::remove_io(io, SECURE_RECORD, "$SII", &sii_key).map(|_| ()),
+        };
         let _ = restore(io, true);
         return Err(e);
     }
@@ -1777,30 +1976,153 @@ mod tests {
             assert_clean(&mut dev);
         }
 
-        #[test]
-        fn appends_fill_the_allocation_then_one_more_is_refused_unchanged() {
-            let mut dev = fresh();
-            let mut added = Vec::new();
-            let refusal = loop {
-                let rid = 1000 + added.len() as u32;
-                match add_io(&mut dev, &sd(rid)) {
-                    Ok(id) => added.push((id, sd(rid))),
-                    Err(e) => break e,
+        /// A descriptor of about `aces` × 24 bytes: [`sd`]'s owner and
+        /// group, and a DACL of `aces` grants to S-1-5-32-`rid`.
+        fn big_sd(rid: u32, aces: usize) -> Vec<u8> {
+            let mut b = sd(rid);
+            b.truncate(48);
+            let acl_len = 8 + aces * 24;
+            b.extend_from_slice(&[2, 0]);
+            b.extend_from_slice(&(acl_len as u16).to_le_bytes());
+            b.extend_from_slice(&(aces as u16).to_le_bytes());
+            b.extend_from_slice(&[0, 0]);
+            for _ in 0..aces {
+                b.extend_from_slice(&[0, 0]);
+                b.extend_from_slice(&24u16.to_le_bytes());
+                b.extend_from_slice(&0x1F01FFu32.to_le_bytes());
+                b.extend_from_slice(&[1, 2, 0, 0, 0, 0, 0, 5]);
+                b.extend_from_slice(&32u32.to_le_bytes());
+                b.extend_from_slice(&rid.to_le_bytes());
+            }
+            b
+        }
+
+        /// `$SDS`'s allocated length, from its attribute header.
+        fn sds_allocated(dev: &mut ScratchVolume) -> u64 {
+            let (_, record) = crate::mft_io::read_mft_record_io(dev, SECURE_RECORD).unwrap();
+            let loc = crate::attr_io::find_attribute(
+                &record,
+                crate::attr_io::AttrType::Data,
+                Some("$SDS"),
+            )
+            .unwrap();
+            let a = loc.attr_offset;
+            u64::from_le_bytes(record[a + 0x28..a + 0x30].try_into().unwrap())
+        }
+
+        /// Every primary in `stream`: (id, offset), all verified and
+        /// mirrored, and `$SII` and `$SDH` each hold exactly one key per
+        /// entry, `$SDH`'s the hash recomputed from the descriptor.
+        fn assert_indexed(dev: &mut ScratchVolume) -> Vec<(u32, u64)> {
+            let stream = sds_stream(dev);
+            let mut at = Vec::new();
+            let mut sii_want = Vec::new();
+            let mut sdh_want = Vec::new();
+            for e in catalog(&stream) {
+                let e = e.unwrap();
+                if e.copy != SdsCopy::Primary {
+                    continue;
                 }
-                assert!(added.len() < 1000, "never refused");
+                assert!(
+                    e.hash_verified() && e.offset_verified(),
+                    "{:#x}",
+                    e.physical
+                );
+                assert_eq!(mirror_state(&stream, &e), MirrorState::Same);
+                // Windows' rule: an entry never starts in a mirror region.
+                assert!((e.physical / SDS_MIRROR_GAP).is_multiple_of(2));
+                at.push((e.security_id, e.physical));
+                sii_want.push(e.security_id.to_le_bytes().to_vec());
+                let mut k = sdh_hash(e.descriptor).to_le_bytes().to_vec();
+                k.extend_from_slice(&e.security_id.to_le_bytes());
+                sdh_want.push(k);
+            }
+            let keys = |dev: &mut ScratchVolume, index| -> Vec<Vec<u8>> {
+                let mut k: Vec<_> = crate::view_index::keys_io(dev, SECURE_RECORD, index)
+                    .unwrap()
+                    .into_iter()
+                    .map(|(k, _)| k)
+                    .collect();
+                k.sort();
+                k
             };
-            assert!(added.len() > 10, "only {} fitted", added.len());
-            let before = dev.snapshot();
-            let again = add_io(&mut dev, &sd(99_999)).unwrap_err();
-            assert_eq!(again.kind(), refusal.kind());
-            dev.assert_unchanged(&before, "a refused append writes nothing");
+            sii_want.sort();
+            sdh_want.sort();
+            assert_eq!(keys(dev, "$SII"), sii_want);
+            assert_eq!(keys(dev, "$SDH"), sdh_want);
+            at
+        }
+
+        fn spilled(dev: &mut ScratchVolume, index: &str) -> bool {
+            let (_, record) = crate::mft_io::read_mft_record_io(dev, SECURE_RECORD).unwrap();
+            crate::view_index::spilled(&record, index).unwrap()
+        }
+
+        /// Appends grow `$SDS` a region pair at a time: first to the end of
+        /// the first pair (mkfs allocates its primary region and one
+        /// cluster), then into a new 256 KiB primary region and its mirror,
+        /// with no entry crossing a region, every earlier entry at the
+        /// offset it had, and `$SII` and `$SDH` indexing every entry.
+        #[test]
+        fn appends_grow_the_store_by_region_pairs_and_keep_every_offset() {
+            let mut dev = fresh();
+            let gap = SDS_MIRROR_GAP;
+            assert!(sds_allocated(&mut dev) < 2 * gap);
+            let mut added = Vec::new();
+            let mut before_growth = Vec::new();
+            while sds_allocated(&mut dev) < 4 * gap {
+                if sds_allocated(&mut dev) == 2 * gap && before_growth.is_empty() {
+                    before_growth = assert_indexed(&mut dev);
+                }
+                let rid = 2000 + added.len() as u32;
+                let bytes = big_sd(rid, 680);
+                let id = add_io(&mut dev, &bytes).unwrap();
+                added.push((id, bytes));
+                assert!(added.len() < 64, "never grew into a second pair");
+            }
+            assert_eq!(sds_allocated(&mut dev), 4 * gap);
+            let after = assert_indexed(&mut dev);
+            assert!(!before_growth.is_empty(), "the first pair was never filled");
+            assert_eq!(&after[..before_growth.len()], &before_growth[..]);
+            // The entry that grew it starts the second primary region.
+            let (last_id, last_at) = *after.last().unwrap();
+            assert_eq!(last_at, 2 * gap);
+            assert_eq!(last_id, added.last().unwrap().0);
             let stream = sds_stream(&mut dev);
+            assert!(stream.len() as u64 > 3 * gap);
             for (id, bytes) in &added {
                 assert_eq!(find_descriptor(&stream, *id).unwrap(), Some(&bytes[..]));
             }
-            let sii = crate::view_index::keys_io(&mut dev, SECURE_RECORD, "$SII").unwrap();
-            assert_eq!(sii.len(), added.len() + 1);
+            // A byte-identical descriptor from before the growth is reused.
+            let before = dev.snapshot();
+            assert_eq!(add_io(&mut dev, &added[0].1).unwrap(), added[0].0);
+            dev.assert_unchanged(&before, "a dedup after growth writes nothing");
             assert_clean(&mut dev);
+        }
+
+        #[test]
+        fn a_volume_with_no_free_run_for_the_growth_refuses_unchanged() {
+            let mut dev = fresh();
+            let bm = crate::bitmap::locate_bitmap_io(&mut dev).unwrap();
+            // Take every other free cluster: single clusters stay free for
+            // the indexes, but no run of two is left for the growth.
+            let mut at = 0;
+            while let Some(lcn) = crate::bitmap::find_free_run_io(&mut dev, &bm, 2, at).unwrap() {
+                crate::bitmap::allocate_io(&mut dev, &bm, lcn + 1, 1).unwrap();
+                at = lcn + 2;
+            }
+            let mut added = 0;
+            let refusal = loop {
+                match add_io(&mut dev, &sd(3000 + added)) {
+                    Ok(_) => added += 1,
+                    Err(e) => break e,
+                }
+                assert!(added < 1000, "never refused");
+            };
+            assert_eq!(refusal.kind(), crate::error::Error::no_space("").kind());
+            let before = dev.snapshot();
+            assert!(add_io(&mut dev, &sd(99_999)).is_err());
+            dev.assert_unchanged(&before, "a refused growth writes nothing");
         }
 
         /// Passes everything through to `inner`, except that write number
@@ -1830,57 +2152,118 @@ mod tests {
             }
         }
 
-        /// A write that fails at any step leaves the volume reading as it
-        /// did: the same `$SDS`, `$SII` and `$SDH`, nothing for `fsck` to
-        /// find, and no byte changed outside `$Secure`'s own record. Inside
-        /// it, putting the record back advances its update sequence number,
-        /// as every record write does. A failure before the record was
-        /// written leaves every byte as it was.
-        #[test]
-        fn a_write_that_fails_at_any_step_leaves_the_volume_as_it_was() {
-            let mut dev = fresh();
+        /// Add `wanted` with write 1, 2, ... failing in turn until one
+        /// succeeds. Each failure leaves the volume reading as it did: the
+        /// same `$SDS`, `$SII` and `$SDH`, nothing for `fsck` to find, and
+        /// no byte changed outside `$Secure`'s own record (the INDX blocks
+        /// and `$Bitmap` included). Inside it, putting the record back
+        /// advances its update sequence number, as every record write does.
+        /// A failure before the record was written leaves every byte as it
+        /// was. Returns the id and how many writes could fail.
+        fn io_writes_first(fail_at: &str) -> bool {
+            fail_at.starts_with("1 ")
+        }
+
+        fn add_failing_at_each_write(dev: &mut ScratchVolume, wanted: &[u8]) -> (u32, usize) {
             let image = dev.read(0, SIZE as usize);
-            let stream = sds_stream(&mut dev);
-            let sii = crate::view_index::keys_io(&mut dev, SECURE_RECORD, "$SII").unwrap();
-            let sdh = crate::view_index::keys_io(&mut dev, SECURE_RECORD, "$SDH").unwrap();
-            let (params, _) = crate::mft_io::read_mft_record_io(&mut dev, SECURE_RECORD).unwrap();
-            let rec =
-                crate::mft_io::mft_record_offset_io(&mut dev, &params, SECURE_RECORD).unwrap();
+            let stream = sds_stream(dev);
+            let sii = crate::view_index::keys_io(dev, SECURE_RECORD, "$SII").unwrap();
+            let sdh = crate::view_index::keys_io(dev, SECURE_RECORD, "$SDH").unwrap();
+            let (params, _) = crate::mft_io::read_mft_record_io(dev, SECURE_RECORD).unwrap();
+            let rec = crate::mft_io::mft_record_offset_io(dev, &params, SECURE_RECORD).unwrap();
             let rec_end = rec + params.file_record_size;
-            let wanted = sd(545);
             let mut fail_at = 1;
-            let id = loop {
+            loop {
                 let mut io = FailOnce {
-                    inner: &mut dev,
+                    inner: dev,
                     writes: 0,
                     fail_at,
                 };
-                match add_io(&mut io, &wanted) {
-                    Ok(id) => break id,
-                    Err(_) => {
+                match add_io(&mut io, wanted) {
+                    Ok(id) => return (id, fail_at - 1),
+                    Err(e) => {
+                        let fail_at = format!("{fail_at} ({e})");
                         let now = dev.read(0, SIZE as usize);
                         let outside = (0..image.len())
                             .find(|&i| image[i] != now[i] && !(rec..rec_end).contains(&(i as u64)));
                         assert_eq!(outside, None, "write {fail_at} failed");
-                        if fail_at == 1 {
+                        if io_writes_first(&fail_at) {
                             assert!(image == now, "write 1 failed: a byte changed");
                         }
-                        assert_eq!(sds_stream(&mut dev), stream, "write {fail_at} failed");
+                        assert_eq!(sds_stream(dev), stream, "write {fail_at} failed");
                         let keys = |dev: &mut ScratchVolume, index| {
                             crate::view_index::keys_io(dev, SECURE_RECORD, index).unwrap()
                         };
-                        assert_eq!(keys(&mut dev, "$SII"), sii, "write {fail_at} failed");
-                        assert_eq!(keys(&mut dev, "$SDH"), sdh, "write {fail_at} failed");
-                        assert_clean(&mut dev);
+                        assert_eq!(keys(dev, "$SII"), sii, "write {fail_at} failed");
+                        assert_eq!(keys(dev, "$SDH"), sdh, "write {fail_at} failed");
+                        assert_clean(dev);
                     }
                 }
                 fail_at += 1;
-                assert!(fail_at < 100, "never succeeded");
-            };
-            assert!(fail_at > 3, "only {} writes could fail", fail_at - 1);
+                assert!(fail_at < 200, "never succeeded");
+            }
+        }
+
+        #[test]
+        fn a_write_that_fails_at_any_step_leaves_the_volume_as_it_was() {
+            let mut dev = fresh();
+            let wanted = sd(545);
+            let (id, could_fail) = add_failing_at_each_write(&mut dev, &wanted);
+            assert!(could_fail > 3, "only {could_fail} writes could fail");
             assert_eq!(id, 0x101);
             let stream = sds_stream(&mut dev);
             assert_eq!(find_descriptor(&stream, id).unwrap(), Some(&wanted[..]));
+            assert_clean(&mut dev);
+        }
+
+        /// The same, with `$SII` and `$SDH` both spilled into
+        /// `$INDEX_ALLOCATION`: the new keys go into INDX leaves, which may
+        /// split, and a failure puts every block back. Then once more on an
+        /// add that also grows `$SDS` into a new region pair, so the
+        /// `$Bitmap` allocation and the new runs are put back as well.
+        #[test]
+        fn a_failed_write_with_spilled_indexes_and_a_growth_leaves_the_volume_as_it_was() {
+            let mut dev = fresh();
+            let mut rid = 4000;
+            while !(spilled(&mut dev, "$SII") && spilled(&mut dev, "$SDH")) {
+                add_io(&mut dev, &sd(rid)).unwrap();
+                rid += 1;
+                assert!(rid < 4500, "the indexes never spilled");
+            }
+            // Keys on both sides of what is there, so they land in leaves.
+            for _ in 0..3 {
+                let (id, could_fail) = add_failing_at_each_write(&mut dev, &sd(rid));
+                assert!(could_fail > 3, "only {could_fail} writes could fail");
+                assert!(id > 0x100);
+                rid += 1;
+            }
+            assert_indexed(&mut dev);
+            assert_clean(&mut dev);
+            // Fill the first pair with large entries until the next one
+            // grows the store, then fail that add at each write.
+            let next =
+                |dev: &mut ScratchVolume, bytes: &[u8]| match plan_add(&sds_stream(dev), bytes)
+                    .unwrap()
+                {
+                    SdsAddPlan::Append(a) => a,
+                    SdsAddPlan::Existing { .. } => unreachable!("a new descriptor"),
+                };
+            loop {
+                let bytes = big_sd(rid, 680);
+                let a = next(&mut dev, &bytes);
+                if a.offset >= 2 * SDS_MIRROR_GAP {
+                    break;
+                }
+                add_io(&mut dev, &bytes).unwrap();
+                rid += 1;
+            }
+            assert_eq!(sds_allocated(&mut dev), 2 * SDS_MIRROR_GAP);
+            let bytes = big_sd(rid, 680);
+            let (id, could_fail) = add_failing_at_each_write(&mut dev, &bytes);
+            assert!(could_fail > 4, "only {could_fail} writes could fail");
+            assert_eq!(sds_allocated(&mut dev), 4 * SDS_MIRROR_GAP);
+            let at = assert_indexed(&mut dev);
+            assert_eq!(at.last(), Some(&(id, 2 * SDS_MIRROR_GAP)));
             assert_clean(&mut dev);
         }
 
