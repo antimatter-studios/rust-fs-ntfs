@@ -47,6 +47,7 @@ use crate::attr_io::AttrType;
 use crate::block_io::{BlockIo as BlockIoTrait, CallbackBlockIo, PathIo as RwPathIo};
 use crate::error::Error;
 
+pub mod access_check;
 pub mod attr_io;
 mod attr_list;
 pub mod attr_resize;
