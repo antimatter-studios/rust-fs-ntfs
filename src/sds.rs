@@ -652,6 +652,18 @@ pub fn plan_add(stream: &[u8], sd: &[u8]) -> Result<SdsAddPlan, SdsAddError> {
     }))
 }
 
+/// Add descriptor `sd` to the volume's `$Secure`: reuse the id of a
+/// byte-identical descriptor already stored, or append one entry to `$SDS`
+/// and index it in `$SII` and `$SDH`. Returns the security id.
+pub fn add_io<T: crate::block_io::BlockIo + ?Sized>(
+    _io: &mut T,
+    _sd: &[u8],
+) -> Result<u32, crate::error::Error> {
+    Err(crate::error::Error::refused(
+        "$SDS: adding a descriptor is not written yet",
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1295,5 +1307,142 @@ mod tests {
             plan_add(&stream, &valid_sd()),
             Err(SdsAddError::IdsExhausted)
         );
+    }
+
+    // --- add_io -----------------------------------------------------------------
+
+    mod add_io {
+        use super::super::*;
+        use crate::block_io::BlockIo;
+        use crate::test_image::ScratchVolume;
+
+        const SIZE: u64 = 16 * 1024 * 1024;
+
+        fn fresh() -> ScratchVolume {
+            let mut dev = ScratchVolume::new("sds-add", SIZE);
+            crate::mkfs::format_filesystem(
+                &mut dev as &mut dyn BlockIo,
+                SIZE,
+                4096,
+                4096,
+                Some("SDSADD"),
+                Some(0x5D5A_DD00),
+            )
+            .expect("format_filesystem");
+            dev
+        }
+
+        /// A self-relative descriptor: owner S-1-5-32-`rid`, group
+        /// S-1-5-18, an empty DACL. Each `rid` gives different bytes.
+        fn sd(rid: u32) -> Vec<u8> {
+            let mut b = vec![1u8, 0, 0x04, 0x80];
+            b.extend_from_slice(&20u32.to_le_bytes()); // owner
+            b.extend_from_slice(&36u32.to_le_bytes()); // group
+            b.extend_from_slice(&0u32.to_le_bytes()); // SACL
+            b.extend_from_slice(&48u32.to_le_bytes()); // DACL
+            b.extend_from_slice(&[1, 2, 0, 0, 0, 0, 0, 5]);
+            b.extend_from_slice(&32u32.to_le_bytes());
+            b.extend_from_slice(&rid.to_le_bytes());
+            b.extend_from_slice(&[1, 1, 0, 0, 0, 0, 0, 5]);
+            b.extend_from_slice(&18u32.to_le_bytes());
+            b.extend_from_slice(&[2, 0, 8, 0, 0, 0, 0, 0]);
+            b
+        }
+
+        fn sds_stream(dev: &mut ScratchVolume) -> Vec<u8> {
+            crate::read::read_attribute_value_if_present(
+                dev,
+                SECURE_RECORD,
+                crate::attr_io::AttrType::Data,
+                Some("$SDS"),
+            )
+            .unwrap()
+            .unwrap()
+        }
+
+        fn assert_clean(dev: &mut ScratchVolume) {
+            let report = crate::fsck::check_io(dev).unwrap();
+            assert!(report.findings.is_empty(), "{:?}", report.findings);
+        }
+
+        #[test]
+        fn a_descriptor_already_stored_is_reused_and_nothing_is_written() {
+            let mut dev = fresh();
+            let stream = sds_stream(&mut dev);
+            let first = catalog(&stream).next().unwrap().unwrap();
+            let stored = first.descriptor.to_vec();
+            let id = first.security_id;
+            let before = dev.snapshot();
+            assert_eq!(add_io(&mut dev, &stored).unwrap(), id);
+            dev.assert_unchanged(&before, "a dedup writes nothing");
+        }
+
+        #[test]
+        fn an_appended_descriptor_is_indexed_and_a_file_resolves_to_it() {
+            let mut dev = fresh();
+            let wanted = sd(545);
+            let id = add_io(&mut dev, &wanted).unwrap();
+            assert_eq!(id, 0x101);
+            // `$SDS` now holds it, verified, mirrored, and a second add
+            // finds it rather than appending again.
+            let stream = sds_stream(&mut dev);
+            assert_eq!(find_descriptor(&stream, id).unwrap(), Some(&wanted[..]));
+            assert_eq!(
+                plan_add(&stream, &wanted).unwrap(),
+                SdsAddPlan::Existing { security_id: id }
+            );
+            let before = dev.snapshot();
+            assert_eq!(add_io(&mut dev, &wanted).unwrap(), id);
+            dev.assert_unchanged(&before, "the second add is a dedup");
+            // `set_security_id_io` accepts only an id `$SII` holds.
+            crate::write::create_file_io(&mut dev, "/", "f.txt").unwrap();
+            crate::write::set_security_id_io(&mut dev, "/f.txt", id).unwrap();
+            assert_eq!(file_descriptor_io(&mut dev, "/f.txt").unwrap(), wanted);
+            // `$SDH` is keyed by hash, then id.
+            let mut sdh_key = sdh_hash(&wanted).to_le_bytes().to_vec();
+            sdh_key.extend_from_slice(&id.to_le_bytes());
+            let keys = crate::view_index::keys_io(&mut dev, SECURE_RECORD, "$SDH").unwrap();
+            assert!(keys.iter().any(|(k, _)| *k == sdh_key), "{keys:?}");
+            assert_clean(&mut dev);
+        }
+
+        #[test]
+        fn appends_fill_the_allocation_then_one_more_is_refused_unchanged() {
+            let mut dev = fresh();
+            let mut added = Vec::new();
+            let refusal = loop {
+                let rid = 1000 + added.len() as u32;
+                match add_io(&mut dev, &sd(rid)) {
+                    Ok(id) => added.push((id, sd(rid))),
+                    Err(e) => break e,
+                }
+                assert!(added.len() < 1000, "never refused");
+            };
+            assert!(added.len() > 10, "only {} fitted", added.len());
+            let before = dev.snapshot();
+            let again = add_io(&mut dev, &sd(99_999)).unwrap_err();
+            assert_eq!(again.kind(), refusal.kind());
+            dev.assert_unchanged(&before, "a refused append writes nothing");
+            let stream = sds_stream(&mut dev);
+            for (id, bytes) in &added {
+                assert_eq!(find_descriptor(&stream, *id).unwrap(), Some(&bytes[..]));
+            }
+            let sii = crate::view_index::keys_io(&mut dev, SECURE_RECORD, "$SII").unwrap();
+            assert_eq!(sii.len(), added.len() + 1);
+            assert_clean(&mut dev);
+        }
+
+        #[test]
+        fn an_invalid_or_oversized_descriptor_leaves_the_volume_unchanged() {
+            let mut dev = fresh();
+            let before = dev.snapshot();
+            let mut bad = sd(7);
+            bad[4..8].copy_from_slice(&0xFFu32.to_le_bytes());
+            assert!(add_io(&mut dev, &bad).is_err());
+            let mut huge = sd(7);
+            huge.resize(SDS_MIRROR_GAP as usize, 0);
+            assert!(add_io(&mut dev, &huge).is_err());
+            dev.assert_unchanged(&before, "a refused descriptor writes nothing");
+        }
     }
 }
