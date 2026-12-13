@@ -66,6 +66,19 @@ held() {
 
 mib() { echo $((($1 + 1023) / 1024)); }
 
+# The cgroup's largest processes by RSS, one per line: "KiB pid command". A
+# reading just over a limit names no step by itself, and the three heads that
+# failed this way (4165, 4177 and 4233 MiB, all with every check passing) could
+# not say what held them: this is the line that answers it.
+largest() {
+    local dir="$1" pid rss
+    for pid in $(cat "$dir/cgroup.procs" 2>/dev/null); do
+        rss="$(awk '/^VmRSS:/ { print $2; found = 1 } END { if (!found) print 0 }' "/proc/$pid/status" 2>/dev/null)"
+        case "$rss" in '' | 0 | *[!0-9]*) continue ;; esac
+        printf '%s %s %s\n' "$rss" "$pid" "$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | cut -c1-120)"
+    done | sort -rn | head -3
+}
+
 # "N MiB (N bytes)", or "unknown" when $1 is not a number.
 bytes_shown() {
     case "$1" in '' | *[!0-9]*) echo unknown ;; *) echo "$(($1 / 1048576)) MiB ($1 bytes)" ;; esac
@@ -111,7 +124,7 @@ start)
     # failing that, by the runner when the job ends.
     setsid bash -c '
         dir="$1"; state="$2"; interval="$3"; shift 3
-        '"$(declare -f stat_field held)"'
+        '"$(declare -f stat_field held largest)"'
         echo $$ >"$state.pid"
         peak=0
         while :; do
@@ -119,6 +132,7 @@ start)
             if [ "$total" -gt "$peak" ]; then
                 peak=$total
                 echo "$total $anon $shmem $kernel" >"$state.new" && mv -f "$state.new" "$state"
+                largest "$dir" >"$state.top.new" && mv -f "$state.top.new" "$state.top"
             fi
             sleep "$interval"
         done
@@ -181,6 +195,10 @@ report)
     peak_line="memory: cgroup peak $shown_peak including reclaimable page cache; ${oom_kills:-0} OOM kills, ${at_max:-0} times at the limit"
     echo "$held_line"
     echo "$peak_line"
+    if [ -s "$state.top" ]; then
+        echo "memory: the largest processes when it peaked (RSS KiB, pid, command):"
+        sed 's/^/  /' "$state.top"
+    fi
     echo "$disk"
     # The run's summary page carries the same three lines, so the peak is read
     # there without opening the job.
