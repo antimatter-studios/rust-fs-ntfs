@@ -164,18 +164,177 @@ pub fn access_check(
     desired: u32,
     mapping: &GenericMapping,
 ) -> Result<Decision, AccessError> {
-    let _ = (sd, token, desired, mapping, AclState::Absent, OWNER_RIGHTS);
-    let _ = [
-        ACCESS_ALLOWED_ACE_TYPE,
-        ACCESS_DENIED_ACE_TYPE,
-        ACCESS_ALLOWED_OBJECT_ACE_TYPE,
-        ACCESS_DENIED_OBJECT_ACE_TYPE,
-        SYSTEM_MANDATORY_LABEL_ACE_TYPE,
-        SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE,
-        SYSTEM_SCOPED_POLICY_ID_ACE_TYPE,
-        INHERIT_ONLY_ACE,
-    ];
-    Err(AccessError::MissingOwnerOrGroup)
+    let (Some(owner), Some(_)) = (sd.owner, sd.group) else {
+        return Err(AccessError::MissingOwnerOrGroup);
+    };
+    // The SACL's access policies (integrity label, resource attributes,
+    // central access policy) are not evaluated, so a descriptor that holds
+    // one is refused rather than decided without it.
+    if let Some(sacl) = sd.sacl_state().acl() {
+        for (i, ace) in sacl.aces().enumerate() {
+            if matches!(
+                ace.ace_type,
+                SYSTEM_MANDATORY_LABEL_ACE_TYPE
+                    | SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE
+                    | SYSTEM_SCOPED_POLICY_ID_ACE_TYPE
+            ) {
+                return Err(AccessError::Unsupported {
+                    sacl: true,
+                    ace_index: i as u16,
+                    ace_type: ace.ace_type,
+                });
+            }
+        }
+    }
+    // Every DACL ACE that applies is decoded before any right is granted, so a
+    // refusal never depends on where the walk would have stopped.
+    let mut aces: Vec<(bool, u32, &[u8])> = Vec::new();
+    if let Some(dacl) = sd.dacl_state().acl() {
+        for (i, ace) in dacl.aces().enumerate() {
+            let index = i as u16;
+            if ace.flags & INHERIT_ONLY_ACE != 0 {
+                continue;
+            }
+            let deny = match ace.ace_type {
+                ACCESS_ALLOWED_ACE_TYPE | ACCESS_ALLOWED_OBJECT_ACE_TYPE => false,
+                ACCESS_DENIED_ACE_TYPE | ACCESS_DENIED_OBJECT_ACE_TYPE => true,
+                other => {
+                    return Err(AccessError::Unsupported {
+                        sacl: false,
+                        ace_index: index,
+                        ace_type: other,
+                    })
+                }
+            };
+            let fields = ace
+                .fields()
+                .ok()
+                .flatten()
+                .ok_or(AccessError::MalformedAce {
+                    sacl: false,
+                    ace_index: index,
+                })?;
+            // With no object type list (plain AccessCheck), an object ACE that
+            // names an object type applies to nothing.
+            if fields.object_type.is_some() {
+                continue;
+            }
+            aces.push((deny, fields.mask, fields.sid.as_bytes()));
+        }
+    }
+
+    let is_owner = holds(token, owner.as_bytes(), false);
+    let owner_rights_present = aces.iter().any(|(_, _, sid)| *sid == OWNER_RIGHTS);
+    // An ACE applies when the token holds its SID: the user, an enabled group,
+    // or for a deny ACE a deny-only group. OWNER RIGHTS applies to the owner.
+    let applies = |deny: bool, sid: &[u8]| {
+        if sid == OWNER_RIGHTS {
+            is_owner
+        } else {
+            holds(token, sid, deny)
+        }
+    };
+
+    let maximum = desired & MAXIMUM_ALLOWED != 0;
+    let wanted = mapping.map(desired & !MAXIMUM_ALLOWED);
+    let mut granted = 0u32;
+    if wanted & ACCESS_SYSTEM_SECURITY != 0 {
+        if !token.privileges.security {
+            return Ok(DENIED);
+        }
+        granted |= ACCESS_SYSTEM_SECURITY;
+    }
+    if token.privileges.take_ownership && (maximum || wanted & WRITE_OWNER != 0) {
+        granted |= WRITE_OWNER;
+    }
+    if is_owner && !owner_rights_present {
+        granted |= READ_CONTROL | WRITE_DAC;
+    }
+
+    let null_dacl = !matches!(sd.dacl_state(), AclState::Empty(_) | AclState::NonEmpty(_));
+    if null_dacl {
+        // ACCESS_SYSTEM_SECURITY in `wanted` was granted above or refused.
+        let all = if maximum {
+            mapping.all | wanted
+        } else {
+            wanted
+        };
+        return Ok(Decision {
+            granted: granted | all,
+            allowed: true,
+        }
+        .finish(wanted, maximum));
+    }
+
+    if maximum {
+        let mut denied = 0u32;
+        for &(deny, mask, sid) in &aces {
+            if !applies(deny, sid) {
+                continue;
+            }
+            if deny {
+                denied |= mask & !granted;
+            } else {
+                granted |= mask & !denied;
+            }
+        }
+    } else {
+        for &(deny, mask, sid) in &aces {
+            let remaining = wanted & !granted;
+            if remaining == 0 {
+                break;
+            }
+            if !applies(deny, sid) {
+                continue;
+            }
+            if deny {
+                if mask & remaining != 0 {
+                    return Ok(DENIED);
+                }
+            } else {
+                granted |= mask & remaining;
+            }
+        }
+    }
+    Ok(Decision {
+        granted,
+        allowed: true,
+    }
+    .finish(wanted, maximum))
+}
+
+const DENIED: Decision = Decision {
+    granted: 0,
+    allowed: false,
+};
+
+impl Decision {
+    /// Every right asked for must be granted; MAXIMUM_ALLOWED alone must grant
+    /// something. A non-maximum request returns exactly what was asked.
+    fn finish(self, wanted: u32, maximum: bool) -> Self {
+        if wanted & !self.granted != 0 || (maximum && self.granted == 0) {
+            return DENIED;
+        }
+        if maximum {
+            self
+        } else {
+            Decision {
+                granted: wanted,
+                allowed: true,
+            }
+        }
+    }
+}
+
+/// Whether `token` holds `sid`: as its user, as an enabled group, or (when
+/// `deny` is set) as a deny-only group.
+fn holds(token: &Token, sid: &[u8], deny: bool) -> bool {
+    token.user == sid
+        || token.groups.iter().any(|(group, attributes)| {
+            group == sid
+                && (attributes & SE_GROUP_ENABLED != 0
+                    || (deny && attributes & SE_GROUP_USE_FOR_DENY_ONLY != 0))
+        })
 }
 
 #[cfg(test)]
