@@ -175,3 +175,63 @@ fn a_logical_read_is_zero_past_the_initialized_size_and_a_raw_read_is_not() {
     }
     let _ = std::fs::remove_file(&img);
 }
+
+/// A materialization plan of a stream initialized only partway (#1588,
+/// STREAM-05) states both lengths: the data size as its final length and the
+/// initialized size as its valid length, so a consumer can tell bytes the
+/// file holds from zeros NTFS reads past what was ever written. It is checked
+/// from the source's size alone, survives serialization unchanged, and reads
+/// what `ntfscat` reads, at arm's length.
+#[test]
+fn a_salvage_plan_states_the_data_and_initialized_sizes_ntfscat_reads() {
+    use fs_core::layers::{OpenVolume, Plan, PrimitiveAPI, SalvageAdapter};
+    use fs_core::{BlockRead, FileDevice};
+    use fs_ntfs::layers::{NtfsAdapter, NtfsVolume};
+
+    let data: Vec<u8> = (0..LEN as u32).map(|i| (i % 251 + 1) as u8).collect();
+    let img = volume(&data);
+    let (record, length, attribute) = data_attribute(&img);
+    for size in [0, 4096 + 7, 2 * 4096, LEN as u64] {
+        set_initialized_size(&img, record, length, attribute, size);
+        let logical = common::read_file_logical(&img, PATH);
+        assert_eq!(logical.len(), LEN, "ntfscat's length at {size}");
+
+        let source = FileDevice::open(&img).expect("open the image");
+        let volume =
+            NtfsVolume::open(FileDevice::open(&img).expect("open the image")).expect("volume");
+        let salvage = volume.salvage().expect("salvage");
+        let candidate = salvage
+            .all_candidates()
+            .expect("candidates")
+            .into_iter()
+            .find(|c| c.name.as_deref() == Some("init.bin") && c.detail.stream.is_empty())
+            .expect("init.bin has a candidate");
+        let adapter = NtfsAdapter::from_source(&source);
+        let plan = adapter.plan(&source, &candidate).expect("plan");
+        assert_eq!(plan.length, Some(LEN as u64), "final length at {size}");
+        assert_eq!(plan.valid_length, Some(size), "valid length at {size}");
+        assert_eq!(plan.metadata.name.as_deref(), Some("init.bin"));
+
+        let text = serde_json::to_string(&plan).unwrap();
+        let restored: Plan = serde_json::from_str(&text).unwrap();
+        assert_eq!(restored, plan, "serialized plan at {size}");
+        let check = adapter
+            .check_plan(&restored, source.size_bytes())
+            .expect("check from the size alone");
+        assert_eq!(
+            (check.length, check.valid_length),
+            (LEN as u64, size),
+            "checked lengths at {size}"
+        );
+
+        let mut bytes = Vec::new();
+        adapter
+            .materialize(&source, &restored, &mut bytes)
+            .expect("materialize");
+        assert!(
+            bytes == logical,
+            "the plan's bytes differ from ntfscat's at initialized size {size}"
+        );
+    }
+    let _ = std::fs::remove_file(&img);
+}

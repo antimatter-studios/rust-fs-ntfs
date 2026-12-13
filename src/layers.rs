@@ -26,10 +26,10 @@ use crate::volume::{RawVolume, Volume};
 use fs_core::layers::{
     check_bounds, ApiError, Candidate, CandidateKind, CandidateState, Capabilities, ClusterLayout,
     Damage, DamageKind, DamageReport, DirEntry, Encoding, Extent, ExtentWalk, FileAPI, Geometry,
-    HealthState, Integrity, Metadata, NodeKind, OpenVolume, Parent, ParentClaim, PlanMetadata,
-    PrimitiveAPI, Probe, Recognition, SalvageAdapter, SalvageError, ScanReport, Severity, Sink,
-    Structure, StructureRole, SuperblockCopy, Timestamp, Tree, TreeNode, VolumeAPI, VolumeHealth,
-    VolumeSupport, WalkEnd, WalkExtent,
+    HealthState, Integrity, Metadata, NodeKind, OpenVolume, Parent, ParentClaim, Plan,
+    PlanMetadata, PrimitiveAPI, Probe, Recognition, SalvageAdapter, SalvageError, ScanReport,
+    Severity, Sink, Structure, StructureRole, SuperblockCopy, Timestamp, Tree, TreeNode, VolumeAPI,
+    VolumeHealth, VolumeSupport, WalkEnd, WalkExtent,
 };
 use fs_core::BlockRead;
 use serde::{Deserialize, Serialize};
@@ -879,6 +879,18 @@ impl NtfsAdapter {
             modified: times.as_ref().and_then(|t| time(t.modified_nt)),
             accessed: times.as_ref().and_then(|t| time(t.accessed_nt)),
         })
+    }
+
+    /// The materialization plan that rebuilds a candidate's stream from its
+    /// walk, carrying the name and times [`Self::plan_metadata`] gives.
+    pub fn plan(
+        &self,
+        source: &dyn BlockRead,
+        candidate: &Candidate<NtfsCandidate>,
+    ) -> Result<Plan, SalvageError> {
+        let mut plan = self.walk_extents(source, candidate)?.plan();
+        plan.metadata = self.plan_metadata(source, candidate)?;
+        Ok(plan)
     }
 
     fn geometry(&self) -> Result<&BootParams, SalvageError> {
