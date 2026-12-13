@@ -1,6 +1,7 @@
 //! Integration tests share one libtest executable. Select a file with
 //! `cargo test --test main -- module_name::`. Cargo.toml lists the exceptions.
 
+mod access_check_windows_oracle;
 mod ads;
 mod ads_combinatorics;
 mod ads_comprehensive;

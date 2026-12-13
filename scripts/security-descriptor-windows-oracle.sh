@@ -47,3 +47,11 @@ printf '\xff' | dd of=security-descriptor-zero-flag.tampered.bin bs=1 seek="$las
 cmp -s "$bin" security-descriptor-zero-flag.tampered.bin && { echo "tamper did not change bytes"; exit 1; }
 if echo "$hash  security-descriptor-zero-flag.tampered.bin" | sha256sum --quiet -c - >/dev/null 2>&1; then echo "tampered bytes accepted"; exit 1; fi
 echo "descriptor evidence verified: $hash"
+
+# ACCESS-03 (#1586): Windows' AccessCheckByType grades fs_ntfs::access_check for
+# an explicit token read from this process's token, over every case and mask.
+bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored access-check access-check 400 60000 -- \
+  cargo test --locked --test main -- access_check_windows_oracle:: --nocapture
+grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' tmp/logs/access-check.log
+grep -Eq '^access decisions compared with Windows: 130$' tmp/logs/access-check.log || { echo "not observed: 130 compared decisions"; exit 1; }
+echo "access decisions verified against Windows AccessCheckByType"
