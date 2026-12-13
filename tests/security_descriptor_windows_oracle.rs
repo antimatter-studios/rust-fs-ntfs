@@ -1170,3 +1170,270 @@ fn windows_authored_descriptors_round_trip_through_owned_parts() {
     assert_ne!(edited, bytes);
     assert_eq!(windows_sddl(&edited), "D:(A;;FA;;;WD)");
 }
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn DeleteAce(acl: *mut c_void, index: u32) -> i32;
+    fn AddAccessAllowedAceEx(
+        acl: *mut c_void,
+        rev: u32,
+        flags: u32,
+        mask: u32,
+        sid: *const c_void,
+    ) -> i32;
+    fn AddAccessDeniedAceEx(
+        acl: *mut c_void,
+        rev: u32,
+        flags: u32,
+        mask: u32,
+        sid: *const c_void,
+    ) -> i32;
+}
+
+fn windows_bytes(sddl: &str) -> Vec<u8> {
+    let text = wide(sddl);
+    let mut address = ptr::null_mut();
+    let mut size = 0;
+    unsafe {
+        assert_ne!(
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                text.as_ptr(),
+                1,
+                &mut address,
+                &mut size
+            ),
+            0,
+            "Windows SDDL {sddl}: {}",
+            std::io::Error::last_os_error()
+        );
+        let sd = WindowsDescriptor(address);
+        std::slice::from_raw_parts(sd.0.cast::<u8>(), size as usize).to_vec()
+    }
+}
+
+/// Windows' own SID bytes for an SDDL SID string.
+fn windows_sid(text: &str) -> Vec<u8> {
+    let text = wide(text);
+    let mut sid = ptr::null_mut();
+    unsafe {
+        assert_ne!(ConvertStringSidToSidW(text.as_ptr(), &mut sid), 0);
+        let out = std::slice::from_raw_parts(sid.cast::<u8>(), GetLengthSid(sid) as usize).to_vec();
+        LocalFree(sid);
+        out
+    }
+}
+
+/// Makes `edits` with Windows' own ACL and descriptor APIs: the DACL's ACEs
+/// copied with `AddAce`, an insert built by `AddAccess{Allowed,Denied}AceEx`
+/// and placed with `AddAce` at its index, a removal by `DeleteAce`, the owner,
+/// group and protection set on an absolute descriptor that `MakeSelfRelativeSD`
+/// packs. Returns the self-relative bytes and the new DACL's ACE bytes.
+fn windows_edit(before: &[u8], edits: &[fs_ntfs::descriptor_edit::Edit]) -> (Vec<u8>, Vec<u8>) {
+    use fs_ntfs::descriptor_edit::{Edit, ACCESS_ALLOWED};
+    let sd = before.as_ptr().cast::<c_void>();
+    unsafe {
+        let (mut owner, mut group) = (ptr::null_mut(), ptr::null_mut());
+        let (mut od, mut gd) = (0, 0);
+        assert_ne!(GetSecurityDescriptorOwner(sd, &mut owner, &mut od), 0);
+        assert_ne!(GetSecurityDescriptorGroup(sd, &mut group, &mut gd), 0);
+        let (mut control, mut revision) = (0u16, 0u32);
+        assert_ne!(
+            GetSecurityDescriptorControl(sd, &mut control, &mut revision),
+            0
+        );
+        let (mut dp, mut dacl, mut dd) = (0, ptr::null_mut(), 0);
+        assert_ne!(
+            GetSecurityDescriptorDacl(sd, &mut dp, &mut dacl, &mut dd),
+            0
+        );
+        let (mut sp, mut sacl, mut sdf) = (0, ptr::null_mut(), 0);
+        assert_ne!(
+            GetSecurityDescriptorSacl(sd, &mut sp, &mut sacl, &mut sdf),
+            0
+        );
+        assert!(dp != 0 && !dacl.is_null(), "edits need a DACL");
+        let old = dacl.cast::<u8>();
+        let acl_revision = u32::from(*old);
+        let count = u16::from_le_bytes([*old.add(4), *old.add(5)]);
+        let mut new_acl = vec![0u64; 8192];
+        let acl = new_acl.as_mut_ptr().cast::<c_void>();
+        assert_ne!(InitializeAcl(acl, 65532, acl_revision), 0);
+        for i in 0..u32::from(count) {
+            let mut ace = ptr::null_mut();
+            assert_ne!(GetAce(dacl, i, &mut ace), 0);
+            let len = u16::from_le_bytes([*ace.cast::<u8>().add(2), *ace.cast::<u8>().add(3)]);
+            assert_ne!(AddAce(acl, acl_revision, u32::MAX, ace, u32::from(len)), 0);
+        }
+        let (mut owner_bytes, mut group_bytes) = (None, None);
+        for edit in edits {
+            match edit {
+                Edit::SetOwner(sid) => owner_bytes = Some(sid.clone()),
+                Edit::SetGroup(sid) => group_bytes = Some(sid.clone()),
+                Edit::SetDaclProtected(on) => {
+                    control = if *on {
+                        control | 0x1000
+                    } else {
+                        control & !0x1000
+                    }
+                }
+                Edit::InsertDaclAce {
+                    index,
+                    ace_type,
+                    flags,
+                    mask,
+                    sid,
+                } => {
+                    let mut temp = vec![0u64; 16];
+                    let t = temp.as_mut_ptr().cast::<c_void>();
+                    assert_ne!(InitializeAcl(t, 128, 2), 0);
+                    let add = if *ace_type == ACCESS_ALLOWED {
+                        AddAccessAllowedAceEx
+                    } else {
+                        AddAccessDeniedAceEx
+                    };
+                    assert_ne!(add(t, 2, u32::from(*flags), *mask, sid.as_ptr().cast()), 0);
+                    let mut ace = ptr::null_mut();
+                    assert_ne!(GetAce(t, 0, &mut ace), 0);
+                    let len = 8 + sid.len() as u32;
+                    assert_ne!(
+                        AddAce(acl, acl_revision, *index as u32, ace, len),
+                        0,
+                        "AddAce at {index}: {}",
+                        std::io::Error::last_os_error()
+                    );
+                }
+                Edit::RemoveDaclAce { index } => assert_ne!(DeleteAce(acl, *index as u32), 0),
+            }
+        }
+        let mut absolute = [0u64; 8];
+        let abs = absolute.as_mut_ptr().cast::<c_void>();
+        assert_ne!(InitializeSecurityDescriptor(abs, 1), 0);
+        let owner_ptr = owner_bytes
+            .as_mut()
+            .map_or(owner, |s| s.as_mut_ptr().cast());
+        let group_ptr = group_bytes
+            .as_mut()
+            .map_or(group, |s| s.as_mut_ptr().cast());
+        assert_ne!(SetSecurityDescriptorOwner(abs, owner_ptr, od), 0);
+        assert_ne!(SetSecurityDescriptorGroup(abs, group_ptr, gd), 0);
+        assert_ne!(SetSecurityDescriptorDacl(abs, 1, acl, dd), 0);
+        assert_ne!(SetSecurityDescriptorSacl(abs, sp, sacl, sdf), 0);
+        // The control bits SetSecurityDescriptorControl sets: auto-inherit
+        // request, auto-inherited and protected, for the DACL and the SACL.
+        const SETTABLE: u16 = 0x0100 | 0x0200 | 0x0400 | 0x0800 | 0x1000 | 0x2000;
+        assert_ne!(
+            SetSecurityDescriptorControl(abs, SETTABLE, control & SETTABLE),
+            0
+        );
+        let mut len = 0u32;
+        MakeSelfRelativeSD(abs, ptr::null_mut(), &mut len);
+        let mut relative = vec![0u8; len as usize];
+        assert_ne!(
+            MakeSelfRelativeSD(abs, relative.as_mut_ptr().cast(), &mut len),
+            0
+        );
+        let aces_len = {
+            let mut end = 8usize;
+            let count = u16::from_le_bytes([*acl.cast::<u8>().add(4), *acl.cast::<u8>().add(5)]);
+            for _ in 0..count {
+                let p = acl.cast::<u8>().add(end);
+                end += usize::from(u16::from_le_bytes([*p.add(2), *p.add(3)]));
+            }
+            end
+        };
+        let aces = std::slice::from_raw_parts(acl.cast::<u8>().add(8), aces_len - 8).to_vec();
+        (relative, aces)
+    }
+}
+
+/// ACCESS-04's first part: supported edits (owner, group, DACL protection, an
+/// allow or deny ACE inserted at an index or removed) made by
+/// `descriptor_edit::plan` on Windows-made descriptors equal the same edits made
+/// by Windows' own ACL and descriptor APIs: the DACL's ACE bytes are Windows'
+/// own, Windows accepts the result and reads the same SDDL, and the SACL
+/// (audit, mandatory label) and every ACE not named, object and callback ACEs
+/// included, come through byte for byte. A plan made against other bytes is
+/// refused as stale, and a different edit reads differently (negative control).
+#[test]
+fn windows_makes_the_same_descriptor_edits() {
+    use fs_ntfs::descriptor_edit::{plan, Edit, EditError, ACCESS_ALLOWED, ACCESS_DENIED};
+    const OBJECT: &str = "00299570-246d-11d0-a768-00aa006e0529";
+    const INHERITED: &str = "bf967aba-0de6-11d0-a285-00aa003049e2";
+    const CONDITION: &str = "(@User.Title==\"PM\")";
+    let (ba, sy, au, bu) = (
+        windows_sid("BA"),
+        windows_sid("SY"),
+        windows_sid("AU"),
+        windows_sid("BU"),
+    );
+    let insert = |index, ace_type, flags, mask, sid: &Vec<u8>| Edit::InsertDaclAce {
+        index,
+        ace_type,
+        flags,
+        mask,
+        sid: sid.clone(),
+    };
+    let cases: Vec<(String, Vec<Edit>)> = vec![
+        (
+            "O:SYG:BAD:PAI(A;OICI;FA;;;SY)(D;ID;FR;;;WD)S:PAI(AU;SAFA;FR;;;WD)".into(),
+            vec![
+                insert(1, ACCESS_DENIED, 0x03, 0x0012_0116, &au),
+                Edit::RemoveDaclAce { index: 0 },
+                Edit::SetDaclProtected(false),
+                Edit::SetOwner(ba.clone()),
+                Edit::SetGroup(sy.clone()),
+            ],
+        ),
+        (
+            format!("O:BAG:SYD:(OA;CI;CR;{OBJECT};{INHERITED};WD)(OD;;RP;;{INHERITED};AU)"),
+            vec![
+                insert(2, ACCESS_ALLOWED, 0, 0x0012_00a9, &bu),
+                insert(1, ACCESS_DENIED, 0x10, 0x0001_0000, &au),
+                Edit::SetDaclProtected(true),
+            ],
+        ),
+        (
+            format!("O:SYG:SYD:(XA;;FA;;;WD;{CONDITION})S:(ML;OICI;NWNR;;;HI)"),
+            vec![insert(0, ACCESS_ALLOWED, 0x02, 0x0012_0089, &bu)],
+        ),
+        (
+            "O:SYG:SYD:".into(),
+            vec![insert(0, ACCESS_ALLOWED, 0x0b, 0x001f_01ff, &sy)],
+        ),
+        (
+            "O:SYG:SYD:AI(A;;FA;;;BA)(A;ID;FR;;;BU)".into(),
+            vec![Edit::RemoveDaclAce { index: 1 }, Edit::SetOwner(au.clone())],
+        ),
+    ];
+    for (sddl, edits) in &cases {
+        let before = windows_bytes(sddl);
+        let ours = plan(&before, edits).unwrap_or_else(|e| panic!("{sddl}: {e:?}"));
+        let (theirs, their_aces) = windows_edit(&before, edits);
+        let read = SecurityDescriptor::parse(ours.after()).expect("decode edited");
+        let our_dacl = read.dacl().expect("DACL");
+        let our_aces: Vec<u8> = our_dacl
+            .aces()
+            .flat_map(|a| a.as_bytes().to_vec())
+            .collect();
+        assert_eq!(hex(&our_aces), hex(&their_aces), "ACE bytes for {sddl}");
+        assert_eq!(windows_sddl(ours.after()), windows_sddl(&theirs), "{sddl}");
+        if let Some(sacl) = SecurityDescriptor::parse(&before).unwrap().sacl() {
+            assert_eq!(
+                read.sacl().map(|s| s.as_bytes()),
+                Some(sacl.as_bytes()),
+                "{sddl}"
+            );
+        }
+        assert_eq!(ours.apply(&before), Ok(ours.after()));
+        assert_eq!(ours.apply(&theirs), Err(EditError::Stale), "{sddl}");
+    }
+
+    // Negative control: the same insert one index later is not what Windows made.
+    let (sddl, edits) = &cases[0];
+    let before = windows_bytes(sddl);
+    let mut shifted = edits.clone();
+    shifted[0] = insert(2, ACCESS_DENIED, 0x03, 0x0012_0116, &au);
+    let ours = plan(&before, &shifted).expect("plan");
+    let (theirs, _) = windows_edit(&before, edits);
+    assert_ne!(windows_sddl(ours.after()), windows_sddl(&theirs));
+}
