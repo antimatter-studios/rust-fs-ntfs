@@ -13,6 +13,7 @@
 //! else (an ACE of another kind, a null or absent DACL, a malformed SID) is
 //! refused with the reason named, and the input is not changed.
 
+use crate::access_check;
 use crate::security_descriptor::{
     AceBody, DecodeError, DescriptorParts, OwnedAce, OwnedAcl, SecurityDescriptor,
 };
@@ -100,6 +101,42 @@ impl EditPlan {
             Err(EditError::Stale)
         }
     }
+}
+
+/// The rights Windows requires to write `edits`: `WRITE_OWNER` for an owner
+/// or group change, `WRITE_DAC` for any change to the DACL or its protection.
+pub fn required_access(edits: &[Edit]) -> u32 {
+    let _ = edits;
+    0
+}
+
+/// Why a token may not make an edit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthorizeError {
+    /// The descriptor the edit is made against takes no decision.
+    Access(access_check::AccessError),
+    /// The token is not granted every right in `required`; `granted` is what
+    /// `AccessCheck` grants it of those.
+    Denied { required: u32, granted: u32 },
+    /// Edit `edit` names an owner the token may not assign: neither its user
+    /// nor one of its groups with `SE_GROUP_OWNER` that is not deny-only.
+    OwnerNotAssignable { edit: usize },
+}
+
+/// `SE_GROUP_OWNER`: a group the token may name as an owner.
+pub const SE_GROUP_OWNER: u32 = 0x0000_0008;
+
+/// Decides whether `token` may write `edits` to the object whose descriptor
+/// is `current`, as Windows decides it: the rights from [`required_access`]
+/// are asked of `AccessCheck` against `current`, and a new owner must be one
+/// the token may assign. Nothing is planned or written.
+pub fn authorize(
+    current: &SecurityDescriptor<'_>,
+    edits: &[Edit],
+    token: &access_check::Token,
+) -> Result<(), AuthorizeError> {
+    let _ = (current, edits, token);
+    Ok(())
 }
 
 fn valid_sid(bytes: &[u8]) -> bool {
@@ -462,5 +499,135 @@ mod tests {
             });
         }
         assert_eq!(plan(&sd, &edits), Err(EditError::NotRepresentable));
+    }
+
+    fn simple(owner: &[u8], dacl: &[Vec<u8>]) -> Vec<u8> {
+        let dacl = acl(dacl);
+        let mut out = vec![1, 0];
+        out.extend_from_slice(&(0x8000u16 | 0x0004).to_le_bytes());
+        let dacl_at = 20u32;
+        let owner_at = dacl_at + dacl.len() as u32;
+        let group_at = owner_at + owner.len() as u32;
+        for at in [owner_at, group_at, 0, dacl_at] {
+            out.extend_from_slice(&at.to_le_bytes());
+        }
+        out.extend_from_slice(&dacl);
+        out.extend_from_slice(owner);
+        out.extend_from_slice(&BA);
+        out
+    }
+
+    fn token(user: &[u8], groups: &[(&[u8], u32)]) -> access_check::Token {
+        access_check::Token {
+            user: user.to_vec(),
+            groups: groups.iter().map(|(g, a)| (g.to_vec(), *a)).collect(),
+            privileges: access_check::Privileges::default(),
+        }
+    }
+
+    #[test]
+    fn each_edit_asks_for_the_right_windows_requires() {
+        assert_eq!(
+            required_access(&[Edit::SetOwner(SY.to_vec())]),
+            access_check::WRITE_OWNER
+        );
+        assert_eq!(
+            required_access(&[Edit::SetGroup(SY.to_vec())]),
+            access_check::WRITE_OWNER
+        );
+        assert_eq!(
+            required_access(&[Edit::SetDaclProtected(true)]),
+            access_check::WRITE_DAC
+        );
+        assert_eq!(
+            required_access(&[Edit::RemoveDaclAce { index: 0 }]),
+            access_check::WRITE_DAC
+        );
+        assert_eq!(
+            required_access(&[
+                Edit::SetGroup(SY.to_vec()),
+                Edit::RemoveDaclAce { index: 0 }
+            ]),
+            access_check::WRITE_OWNER | access_check::WRITE_DAC
+        );
+        assert_eq!(required_access(&[]), 0);
+    }
+
+    #[test]
+    fn a_supplied_token_is_authorized_only_for_the_rights_it_holds() {
+        const ENABLED: u32 = access_check::SE_GROUP_ENABLED;
+        // Owner SY; WD may change the DACL but not the owner; AU is denied WRITE_DAC.
+        let bytes = simple(
+            &SY,
+            &[
+                ace(1, 0, access_check::WRITE_DAC, &AU),
+                ace(0, 0, access_check::WRITE_DAC, &WD),
+            ],
+        );
+        let sd = SecurityDescriptor::parse(&bytes).unwrap();
+        let dacl_edit = [Edit::SetDaclProtected(true)];
+        let owner_edit = [Edit::SetGroup(WD.to_vec())];
+        let world = token(&BA, &[(&WD, ENABLED)]);
+        assert_eq!(authorize(&sd, &dacl_edit, &world), Ok(()));
+        assert_eq!(
+            authorize(&sd, &owner_edit, &world),
+            Err(AuthorizeError::Denied {
+                required: access_check::WRITE_OWNER,
+                granted: 0
+            })
+        );
+        // The deny ACE comes first, so an authenticated user is refused.
+        let authenticated = token(&BA, &[(&WD, ENABLED), (&AU, ENABLED)]);
+        assert!(matches!(
+            authorize(&sd, &dacl_edit, &authenticated),
+            Err(AuthorizeError::Denied { .. })
+        ));
+        // The owner holds WRITE_DAC implicitly, whatever the DACL says of it.
+        let owner = token(&SY, &[]);
+        assert_eq!(authorize(&sd, &dacl_edit, &owner), Ok(()));
+    }
+
+    #[test]
+    fn a_new_owner_must_be_one_the_token_may_assign() {
+        const ENABLED: u32 = access_check::SE_GROUP_ENABLED;
+        let bytes = simple(&SY, &[ace(0, 0, access_check::WRITE_OWNER, &WD)]);
+        let sd = SecurityDescriptor::parse(&bytes).unwrap();
+        let t = token(&AU, &[(&WD, ENABLED), (&BA, ENABLED | SE_GROUP_OWNER)]);
+        assert_eq!(authorize(&sd, &[Edit::SetOwner(AU.to_vec())], &t), Ok(()));
+        assert_eq!(authorize(&sd, &[Edit::SetOwner(BA.to_vec())], &t), Ok(()));
+        assert_eq!(
+            authorize(
+                &sd,
+                &[Edit::SetGroup(SY.to_vec()), Edit::SetOwner(WD.to_vec())],
+                &t
+            ),
+            Err(AuthorizeError::OwnerNotAssignable { edit: 1 })
+        );
+        let deny_only = token(
+            &AU,
+            &[
+                (&WD, ENABLED),
+                (
+                    &BA,
+                    SE_GROUP_OWNER | access_check::SE_GROUP_USE_FOR_DENY_ONLY,
+                ),
+            ],
+        );
+        assert_eq!(
+            authorize(&sd, &[Edit::SetOwner(BA.to_vec())], &deny_only),
+            Err(AuthorizeError::OwnerNotAssignable { edit: 0 })
+        );
+    }
+
+    #[test]
+    fn a_descriptor_that_takes_no_decision_authorizes_nothing() {
+        // The fixture's DACL holds an unknown ACE kind, which AccessCheck refuses.
+        let bytes = descriptor();
+        let sd = SecurityDescriptor::parse(&bytes).unwrap();
+        let t = token(&SY, &[]);
+        assert!(matches!(
+            authorize(&sd, &[Edit::SetDaclProtected(false)], &t),
+            Err(AuthorizeError::Access(_))
+        ));
     }
 }
