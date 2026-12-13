@@ -116,6 +116,7 @@
 //! restart tables are checked against captured Windows logs in
 //! `tests/windows_interrupted_fixture.rs` and the Windows replay matrix.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 use crate::error::Error;
@@ -360,9 +361,48 @@ fn shift_down(b: &mut [u8], at: usize, n: usize, used: usize) -> Result<(), Erro
     Ok(())
 }
 
-/// The log, read whole, with every valid copy of every record page.
+/// Reads `buf.len()` bytes of `$LogFile` at a log offset.
+pub type ReadLog<'a> = dyn Fn(u64, &mut [u8]) -> Result<(), Error> + 'a;
+
+/// Where a [`Log`]'s pages come from.
+pub(crate) enum LogSource<'a> {
+    /// The whole log, already in memory: every valid page copy is kept.
+    Slice(&'a [u8]),
+    /// A log of `len` bytes read on demand at log offsets: only the restart
+    /// and tail-copy pages are kept, and a record-area page is read, one
+    /// page at a time, when a record needs it.
+    Read { len: usize, read: &'a ReadLog<'a> },
+}
+
+impl LogSource<'_> {
+    fn len(&self) -> usize {
+        match self {
+            LogSource::Slice(bytes) => bytes.len(),
+            LogSource::Read { len, .. } => *len,
+        }
+    }
+
+    /// The `n` bytes at `at`, or `None` when they run past the log.
+    fn bytes(&self, at: usize, n: usize) -> Result<Option<Vec<u8>>, Error> {
+        if at.checked_add(n).is_none_or(|end| end > self.len()) {
+            return Ok(None);
+        }
+        match self {
+            LogSource::Slice(bytes) => Ok(Some(bytes[at..at + n].to_vec())),
+            LogSource::Read { read, .. } => {
+                let mut buf = vec![0; n];
+                read(at as u64, &mut buf)?;
+                Ok(Some(buf))
+            }
+        }
+    }
+}
+
+/// The log, with every valid copy of every record page: held in memory for
+/// a [`LogSource::Slice`], read when needed for a [`LogSource::Read`].
 pub(crate) struct Log<'a> {
-    bytes: &'a [u8],
+    source: LogSource<'a>,
+    len: usize,
     pub(crate) log_page: usize,
     seq_bits: u32,
     pub(crate) data_offset: usize,
@@ -392,36 +432,52 @@ impl Log<'_> {
     ///
     /// The newest copy wins; between copies equally new, the one at its
     /// home. Two tail copies equally new and different are refused.
-    pub(crate) fn page(&self, home: usize, lsn: u64) -> Result<&[u8], Error> {
-        let candidates: Vec<_> = self
+    pub(crate) fn page(&self, home: usize, lsn: u64) -> Result<Cow<'_, [u8]>, Error> {
+        let mut candidates: Vec<(u64, bool, Cow<'_, [u8]>)> = self
             .copies
             .get(&home)
-            .map(|c| c.iter().filter(|(last, _, _)| *last >= lsn).collect())
+            .map(|c| {
+                c.iter()
+                    .filter(|(last, _, _)| *last >= lsn)
+                    .map(|(last, at_home, page)| (*last, *at_home, Cow::Borrowed(page.as_slice())))
+                    .collect()
+            })
             .unwrap_or_default();
+        // A record-area page read on demand is the copy at its home.
+        if matches!(self.source, LogSource::Read { .. }) && home >= self.first_page {
+            if let Some((last, page)) = record_page(&self.source, home, self.log_page)? {
+                if last >= lsn {
+                    candidates.push((last, true, Cow::Owned(page)));
+                }
+            }
+        }
         let best = candidates
             .iter()
-            .max_by_key(|(last, at_home, _)| (*last, *at_home))
+            .enumerate()
+            .max_by_key(|(_, (last, at_home, _))| (*last, *at_home))
+            .map(|(index, _)| index)
             .ok_or_else(|| {
                 refuse(format!(
                     "no valid copy of the log page at {home:#x} holds LSN {lsn:#x}"
                 ))
             })?;
-        if !best.1
-            && candidates
-                .iter()
-                .any(|(last, at_home, page)| *last == best.0 && !at_home && *page != best.2)
+        let (best_last, best_home) = (candidates[best].0, candidates[best].1);
+        if !best_home
+            && candidates.iter().any(|(last, at_home, page)| {
+                *last == best_last && !at_home && *page != candidates[best].2
+            })
         {
             return Err(refuse(format!(
                 "two different tail copies of the log page at {home:#x} are equally new"
             )));
         }
-        Ok(best.2.as_slice())
+        Ok(candidates.swap_remove(best).2)
     }
 
     /// The record at `lsn`: its header and its client data, and the LSN
     /// of the record after it.
     pub(crate) fn record(&self, lsn: u64) -> Result<([u8; RECORD_HEADER], Vec<u8>, u64), Error> {
-        self.record_bounded(lsn, self.bytes.len())
+        self.record_bounded(lsn, self.len)
     }
 
     fn record_bounded(
@@ -432,17 +488,13 @@ impl Log<'_> {
         let at = self.offset(lsn);
         let lps = self.log_page;
         let (mut home, within) = (at - at % lps, at % lps);
-        if lsn == 0
-            || at >= self.bytes.len()
-            || within < self.data_offset
-            || within + RECORD_HEADER > lps
-        {
+        if lsn == 0 || at >= self.len || within < self.data_offset || within + RECORD_HEADER > lps {
             return Err(refuse(format!(
                 "LSN {lsn:#x} is outside a record data area"
             )));
         }
         let page = self.page(home, lsn)?;
-        if u64_at(page, within)? != lsn || within + RECORD_HEADER > lps {
+        if u64_at(&page, within)? != lsn || within + RECORD_HEADER > lps {
             return Err(refuse(format!(
                 "the record at LSN {lsn:#x} is not where it says"
             )));
@@ -450,7 +502,7 @@ impl Log<'_> {
         let mut header = [0u8; RECORD_HEADER];
         header.copy_from_slice(&page[within..within + RECORD_HEADER]);
         let len = u32_at(&header, 0x18)? as usize;
-        if len > self.bytes.len() || len > max_record_bytes {
+        if len > self.len || len > max_record_bytes {
             return Err(refuse(format!(
                 "the record at LSN {lsn:#x} claims {len} bytes, exceeding the log or record budget {max_record_bytes}"
             )));
@@ -462,7 +514,7 @@ impl Log<'_> {
         let mut wrapped = false;
         while data.len() < len {
             home += lps;
-            if home + lps > self.bytes.len() {
+            if home + lps > self.len {
                 // The record continues on the record area's first page.
                 home = self.first_page;
                 wrapped = true;
@@ -478,7 +530,7 @@ impl Log<'_> {
         if lps - next % lps < RECORD_HEADER {
             next = next - next % lps + lps;
         }
-        if next >= self.bytes.len() {
+        if next >= self.len {
             // Past the last page: the next record starts the record area's
             // first page.
             next = self.first_page;
@@ -507,11 +559,26 @@ struct Restart {
     checkpoint: Option<u64>,
 }
 
-fn restart(bytes: &[u8], at: usize, sps: usize) -> Result<Restart, Error> {
-    let mut page = bytes
-        .get(at..at + sps)
-        .ok_or_else(|| refuse(format!("no restart page at {at:#x}")))?
-        .to_vec();
+/// The record page at `at`, its fixups undone, and its last LSN; `None`
+/// when it is not a valid `RCRD` page.
+fn record_page(
+    source: &LogSource<'_>,
+    at: usize,
+    lps: usize,
+) -> Result<Option<(u64, Vec<u8>)>, Error> {
+    let Some(mut page) = source.bytes(at, lps)? else {
+        return Ok(None);
+    };
+    if &page[..4] != b"RCRD" || apply_fixup_on_read_magic(&mut page, LFS_STRIDE, b"RCRD").is_err() {
+        return Ok(None);
+    }
+    Ok(Some((u64_at(&page, 0x08)?, page)))
+}
+
+fn restart(source: &LogSource<'_>, at: usize, sps: usize) -> Result<Restart, Error> {
+    let mut page = source
+        .bytes(at, sps)?
+        .ok_or_else(|| refuse(format!("no restart page at {at:#x}")))?;
     apply_fixup_on_read_magic(&mut page, LFS_STRIDE, b"RSTR")
         .map_err(|e| refuse(format!("restart page at {at:#x}: {e}")))?;
     let ra = u16_at(&page, 0x18)? as usize;
@@ -626,12 +693,20 @@ fn undone_lsn(last_lsn: u64) -> u64 {
 
 /// Shared read-only page selection and fixup validation for replay and inspection.
 pub(crate) fn read_log(log: &[u8]) -> Result<(Log<'_>, Option<u64>), Error> {
+    read_log_from(LogSource::Slice(log))
+}
+
+/// [`read_log`] over a log read a page at a time: the same page selection
+/// and the same refusals, holding only the restart and tail-copy pages.
+pub(crate) fn read_log_from(source: LogSource<'_>) -> Result<(Log<'_>, Option<u64>), Error> {
+    let log_len = source.len();
     // ---- the restart area ------------------------------------------------
-    let sps = u32_at(log, 0x10)? as usize;
+    let head = source.bytes(0, 0x14.min(log_len))?.unwrap_or_default();
+    let sps = u32_at(&head, 0x10)? as usize;
     if !(512..=65536).contains(&sps) || !sps.is_power_of_two() {
         return Err(refuse(format!("a system page size of {sps}")));
     }
-    let ra = match (restart(log, 0, sps), restart(log, sps, sps)) {
+    let ra = match (restart(&source, 0, sps), restart(&source, sps, sps)) {
         (Ok(a), Ok(b)) => {
             if b.current_lsn > a.current_lsn {
                 b
@@ -658,20 +733,20 @@ pub(crate) fn read_log(log: &[u8]) -> Result<(Log<'_>, Option<u64>), Error> {
         || !(3..64).contains(&ra.seq_bits)
         || ra.data_offset < 0x28
         || ra.data_offset >= lps
-        || ra.file_size != log.len() as u64
+        || ra.file_size != log_len as u64
     {
         return Err(refuse(format!(
             "log geometry: page {lps}, data offset {:#x}, {} sequence bits, file size {} of {}",
-            ra.data_offset,
-            ra.seq_bits,
-            ra.file_size,
-            log.len()
+            ra.data_offset, ra.seq_bits, ra.file_size, log_len
         )));
     }
 
     // ---- every valid copy of every record page ---------------------------
+    let whole = matches!(source, LogSource::Slice(_));
+    let record_area = 2 * sps + TAIL_COPY_PAGES * lps;
     let mut l = Log {
-        bytes: log,
+        source,
+        len: log_len,
         log_page: lps,
         seq_bits: ra.seq_bits,
         data_offset: ra.data_offset,
@@ -683,30 +758,29 @@ pub(crate) fn read_log(log: &[u8]) -> Result<(Log<'_>, Option<u64>), Error> {
     // area -- before the record area -- is a copy of another page: in the record area, a page no record starts on
     // carries the LSN of the record spanning into it, which names the page
     // before it.
+    //
+    // Read on demand, a record-area page is kept only for the scan's
+    // newest LSN: [`Log::page`] reads it again at its home when needed.
     let mut pages = Vec::new();
     let mut at = 2 * sps;
-    while at + lps <= log.len() {
-        let mut page = log[at..at + lps].to_vec();
-        if &page[..4] == b"RCRD"
-            && apply_fixup_on_read_magic(&mut page, LFS_STRIDE, b"RCRD").is_ok()
-        {
-            let last = u64_at(&page, 0x08)?;
+    while at + lps <= log_len {
+        if let Some((last, page)) = record_page(&l.source, at, lps)? {
             if u32_at(&page, 0x10)? & PAGE_RECORD_END != 0 {
                 l.newest = l.newest.max(u64_at(&page, 0x20)?);
             }
-            let home = l.offset(last);
-            pages.push((at, home - home % lps, last, page));
+            if whole || at < record_area {
+                let home = l.offset(last);
+                pages.push((at, home - home % lps, last, page));
+            }
         }
         at += lps;
     }
     // The record area is where the layout puts it, not the first page found
     // at its own home: the first page may hold only the continuation of a
     // record that wrapped, its last LSN naming the log's last page (#654).
-    let record_area = 2 * sps + TAIL_COPY_PAGES * lps;
-    if record_area + lps > log.len() {
+    if record_area + lps > log_len {
         return Err(refuse(format!(
-            "log geometry: no record area after the tail copies in a log of {} bytes",
-            log.len()
+            "log geometry: no record area after the tail copies in a log of {log_len} bytes"
         )));
     }
     l.first_page = record_area;
@@ -738,11 +812,11 @@ pub(crate) fn read_log(log: &[u8]) -> Result<(Log<'_>, Option<u64>), Error> {
         // record unreadable, which the walk refuses by name.
         let Ok(len) = l
             .page(start, last)
-            .and_then(|p| u32_at(p, l.offset(last) % lps + 0x18))
+            .and_then(|p| u32_at(&p, l.offset(last) % lps + 0x18))
         else {
             continue;
         };
-        if len as usize > log.len() {
+        if len as usize > log_len {
             continue;
         }
         let Some(on_start) = lps.checked_sub(l.offset(last) % lps + RECORD_HEADER) else {
@@ -752,7 +826,7 @@ pub(crate) fn read_log(log: &[u8]) -> Result<(Log<'_>, Option<u64>), Error> {
         let mut home = start;
         for _ in 0..rest.div_ceil(lps - l.data_offset).max(1) {
             home += lps;
-            if home + lps > log.len() {
+            if home + lps > log_len {
                 home = l.first_page;
             }
         }
@@ -1829,6 +1903,30 @@ pub fn walk_records(
     max_record_bytes: usize,
 ) -> Result<RecordWalk, Error> {
     let (l, checkpoint) = read_log(log)?;
+    walk_log(&l, checkpoint, from, limit, max_record_bytes)
+}
+
+/// [`walk_records`] over a log of `len` bytes that `read` reads at log
+/// offsets, a page at a time: the log is never held whole, and no read is
+/// larger than one of its pages.
+pub fn walk_records_read(
+    len: usize,
+    read: &ReadLog<'_>,
+    from: Option<u64>,
+    limit: usize,
+    max_record_bytes: usize,
+) -> Result<RecordWalk, Error> {
+    let (l, checkpoint) = read_log_from(LogSource::Read { len, read })?;
+    walk_log(&l, checkpoint, from, limit, max_record_bytes)
+}
+
+fn walk_log(
+    l: &Log<'_>,
+    checkpoint: Option<u64>,
+    from: Option<u64>,
+    limit: usize,
+    max_record_bytes: usize,
+) -> Result<RecordWalk, Error> {
     let mut walk = RecordWalk {
         records: Vec::new(),
         complete: false,
