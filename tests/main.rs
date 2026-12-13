@@ -151,6 +151,7 @@ mod mftmirr_extent;
 mod mftmirr_freshness;
 mod mftmirr_windows_oracle;
 mod mkfs_bin_smoke;
+mod mkfs_plan_agreement;
 mod mkfs_quota_matches_windows;
 mod mkfs_roundtrip;
 mod mkfs_small_records;
