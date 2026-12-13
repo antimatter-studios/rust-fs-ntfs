@@ -30,6 +30,7 @@ extern "system" {
         returned: *mut u32,
     ) -> i32;
     fn LookupPrivilegeValueW(system: *const u16, name: *const u16, luid: *mut u64) -> i32;
+    fn MapGenericMask(mask: *mut u32, mapping: *const [u32; 4]);
     fn AccessCheckByType(
         sd: *const c_void,
         principal_self: *mut c_void,
@@ -150,9 +151,15 @@ unsafe fn explicit_token(token: *mut c_void) -> (Token, String) {
     )
 }
 
-unsafe fn windows_access(sd: *const c_void, token: *mut c_void, desired: u32) -> Decision {
+unsafe fn windows_access(sd: *const c_void, token: *mut c_void, asked: u32) -> Decision {
     let m = GenericMapping::FILE;
     let mapping = [m.read, m.write, m.execute, m.all];
+    // Windows' AccessCheck refuses a generic bit with ERROR_GENERIC_NOT_MAPPED
+    // (1360): the caller maps the generic rights first, exactly as
+    // `access_check` does. The mapping handed to both is this crate's, so a
+    // wrong FILE_GENERIC_* value still makes the two sides disagree.
+    let mut desired = asked;
+    MapGenericMask(&mut desired, &mapping);
     let mut privileges = [0u32; 16];
     let mut privileges_len = (privileges.len() * 4) as u32;
     let (mut granted, mut status) = (0u32, 0i32);
@@ -171,7 +178,7 @@ unsafe fn windows_access(sd: *const c_void, token: *mut c_void, desired: u32) ->
             &mut status,
         ),
         0,
-        "Windows AccessCheckByType desired {desired:#x}: {}",
+        "Windows AccessCheckByType desired {asked:#x} (mapped to {desired:#x}): {}",
         std::io::Error::last_os_error()
     );
     Decision {
