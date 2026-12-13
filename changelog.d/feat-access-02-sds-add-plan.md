@@ -11,3 +11,6 @@
   that can refuse is checked before the first byte is written: an invalid descriptor, a damaged
   stream, a `$SDS` this writer cannot place the entry in, an append past the stream's allocation,
   and both index inserts. A step that fails after writing has begun puts back the steps before it.
+- `rust-ntfs security-id <image> <path> sd:<hex>` gives a file a security descriptor written out in
+  hexadecimal. `$Secure` reuses the id of an identical descriptor it already holds, or adds this one,
+  and the file takes that id.

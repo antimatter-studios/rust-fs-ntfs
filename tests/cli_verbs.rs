@@ -202,6 +202,43 @@ fn the_verbs_that_change_a_volume_report_success() {
     );
 }
 
+/// `security-id <image> <path> sd:<hex>` adds a descriptor `$Secure` does
+/// not hold and gives the file its new id, and the same descriptor again is
+/// the id it already has: what the Windows matrix's `mac-add-security` op
+/// drives (#1586). Bytes that are not hex are a usage error, and a
+/// descriptor that does not parse is refused.
+#[test]
+fn security_id_adds_a_descriptor_or_reuses_one() {
+    let img = volume("security_add");
+    // Owner S-1-5-21-1586-2-3-1000, group BUILTIN\Administrators, and a
+    // DACL that grants the owner full control.
+    let owner = "010500000000000515000000320600000200000003000000e8030000";
+    let sd = format!(
+        "0100048014000000300000000000000040000000{owner}\
+         01020000000000052000000020020000\
+         02002c00010000000000240000ff1f00{owner}"
+    );
+    let arg = format!("sd:{sd}");
+    let first = run(&["security-id", &img, "/f.txt", &arg]);
+    assert_eq!(code(&first), 0, "add: {}", stderr(&first));
+    assert_eq!(stdout(&first), "gave /f.txt security id 0x101\n");
+    let again = run(&["security-id", &img, "/d", &arg]);
+    assert_eq!(code(&again), 0, "reuse: {}", stderr(&again));
+    assert_eq!(stdout(&again), "gave /d security id 0x101\n");
+    // The id is in $SII now, so the plain form takes it.
+    assert_eq!(code(&run(&["security-id", &img, "/f.txt", "0x101"])), 0);
+    assert_eq!(
+        code(&run(&["security-id", &img, "/f.txt", "sd:0g"])),
+        2,
+        "a descriptor that is not hex is a usage error"
+    );
+    assert_eq!(
+        code(&run(&["security-id", &img, "/f.txt", "sd:0100"])),
+        1,
+        "a descriptor that does not parse is refused"
+    );
+}
+
 /// `reparse` gives an existing file a relative symbolic link and takes it
 /// away, and `objid --remove` takes an object id away: what the Windows
 /// matrix drives on a file with an `$ATTRIBUTE_LIST` (#810). Taking away
