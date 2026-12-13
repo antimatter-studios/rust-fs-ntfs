@@ -122,6 +122,12 @@ to other operations, while the JSON corpus is unchanged.
 between three directories under non-ASCII and case-only names, onto another
 name of itself, onto a taken name, and a directory; the ntfs-3g hook grades
 its final image with every other seed. Histograms now have fourteen slots.
+`cross_parent_move_replays_on_every_cluster_and_record_pair` replays the
+same seed on all ten cluster/record pairs, each on the volume its boundary
+seed pins (64 to 256 MiB), requires the same accepted and refused operations
+on each, and reads every final image back through the independent parser, a
+fresh remount and, under the ntfs-3g hook, `ntfsfix -n`, `ntfsls` and
+`ntfscat`.
 
 The existing `fuzz.yml` workflow also runs libFuzzer's `operation_sequence`
 target, preserving all byte-decoder targets. `seconds` (1..3600, default 120)

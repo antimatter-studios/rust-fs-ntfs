@@ -373,6 +373,44 @@ fn boundary_corpus_replay(cluster: u32, record: u32) {
     h.finish();
 }
 
+/// The cross-parent move seed (#1591) on every cluster/record pair, each on
+/// the volume its boundary seed pins (64 to 256 MiB): the same operations
+/// are accepted and refused on each, every image is read back through the
+/// independent parser and a fresh remount, and the ntfs-3g hook grades each
+/// final image with its reference tools.
+#[test]
+fn cross_parent_move_replays_on_every_cluster_and_record_pair() {
+    let seed = Path::new(CORPUS).join("cross-parent-move-v1.json");
+    let (operations, _) =
+        generator::decode_regression(&common::read_small_file(&seed).unwrap()).unwrap();
+    assert!(
+        operations
+            .iter()
+            .any(|op| matches!(op, generator::Op::Move { .. })),
+        "the move seed must move"
+    );
+    let mut outcomes: Option<Vec<bool>> = None;
+    for record in [1024, 4096] {
+        for cluster in [512, 1024, 2048, 4096, 65536] {
+            let stem = format!("geometry-c{cluster}-r{record}-v1");
+            let (_, pinned) = generator::decode_regression(
+                &common::read_small_file(Path::new(CORPUS).join(format!("{stem}.json"))).unwrap(),
+            )
+            .unwrap();
+            let geometry = pinned.expect("boundary seed names its geometry").geometry;
+            assert_eq!((geometry.cluster, geometry.record), (cluster, record));
+            let mut h = harness::Harness::on(&format!("move-c{cluster}-r{record}"), &geometry);
+            let run: Vec<bool> = operations.iter().map(|op| h.step(op.clone())).collect();
+            h.finish();
+            // The model decides each outcome, so no geometry may differ.
+            match &outcomes {
+                Some(first) => assert_eq!(&run, first, "c{cluster} r{record} differs"),
+                None => outcomes = Some(run),
+            }
+        }
+    }
+}
+
 #[test]
 fn corpus_c512_r1024_survives_fresh_remount() {
     boundary_corpus_replay(512, 1024);
