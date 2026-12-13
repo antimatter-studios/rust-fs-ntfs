@@ -17,7 +17,9 @@
 use fs_ntfs::attr_io::AttrType;
 use fs_ntfs::block_io::BlockIo;
 use fs_ntfs::logfile_replay::{plan, Plan};
-use fs_ntfs::logfile_write::{append_resident_update, ResidentUpdate};
+use fs_ntfs::logfile_write::{
+    append_abandoned_resident_update, append_resident_update, ResidentUpdate,
+};
 use fs_ntfs::mft_io::{self, BootParams};
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -143,8 +145,24 @@ fn untouched_record(
     panic!("no in-use record with a resident $STANDARD_INFORMATION that replay leaves alone");
 }
 
-#[test]
-fn a_resident_change_appended_to_the_log_is_redone_by_a_restart() {
+/// The capture, its log, the replay of the log as Windows left it, the
+/// record the change goes to (number, offset, record with fixups undone,
+/// `$STANDARD_INFORMATION`'s offset), and the change: its modification
+/// time with every byte flipped.
+struct Prepared {
+    img: Image,
+    params: BootParams,
+    log: Vec<u8>,
+    base: Plan,
+    n: u64,
+    at: u64,
+    rec: Vec<u8>,
+    a: usize,
+    attribute_offset: usize,
+    update: ResidentUpdate,
+}
+
+fn prepared() -> Prepared {
     let mut img = image();
     let params = mft_io::read_boot_params_io(&mut img).unwrap();
     // The log's pages are one cluster each here, and a record lies in one.
@@ -179,9 +197,38 @@ fn a_resident_change_appended_to_the_log_is_redone_by_a_restart() {
         record_size: params.file_record_size as u32,
         record_offset: a as u16,
         attribute_offset: attribute_offset as u16,
-        redo: new.clone(),
+        redo: new,
         undo: old,
     };
+    Prepared {
+        img,
+        params,
+        log,
+        base,
+        n,
+        at,
+        rec,
+        a,
+        attribute_offset,
+        update,
+    }
+}
+
+#[test]
+fn a_resident_change_appended_to_the_log_is_redone_by_a_restart() {
+    let Prepared {
+        mut img,
+        params,
+        mut log,
+        base,
+        n,
+        at,
+        rec,
+        a,
+        attribute_offset,
+        update,
+    } = prepared();
+    let new = update.redo.clone();
     let j = append_resident_update(&mut log, &update).unwrap_or_else(|e| panic!("append: {e}"));
     let ours = replay(&mut img, &params, &log);
 
@@ -207,4 +254,55 @@ fn a_resident_change_appended_to_the_log_is_redone_by_a_restart() {
     let usa = u16_at(&rec, 0x04);
     want[usa..usa + 2].copy_from_slice(&got[usa..usa + 2]);
     assert!(got == want, "record {n} is not the change alone");
+}
+
+#[test]
+fn an_abandoned_resident_change_is_rolled_back_by_a_restart() {
+    let Prepared {
+        mut img,
+        params,
+        mut log,
+        base,
+        n,
+        at,
+        rec,
+        a,
+        attribute_offset,
+        update,
+    } = prepared();
+    let j = append_abandoned_resident_update(&mut log, &update)
+        .unwrap_or_else(|e| panic!("append: {e}"));
+    let ours = replay(&mut img, &params, &log);
+
+    assert_eq!(ours.last_lsn, j.forget);
+    // The update and its compensation are both redone; nothing is undone.
+    assert_eq!(
+        ours.applied,
+        base.applied + 2,
+        "the update and its compensation"
+    );
+    assert!(ours.mft_records.contains(&(n, at)), "record {n} is written");
+    for (block, bytes) in &base.writes {
+        assert!(
+            ours.writes.get(block) == Some(bytes),
+            "block {block:#x} differs once the change is logged"
+        );
+    }
+    assert_eq!(ours.writes.len(), base.writes.len() + 1);
+
+    // The record: its old bytes, and the compensation's LSN.
+    let got = fixed(&ours.writes[&at], params.bytes_per_sector);
+    let mut want = rec.clone();
+    want[0x08..0x10].copy_from_slice(&j.compensation.to_le_bytes());
+    let usa = u16_at(&rec, 0x04);
+    want[usa..usa + 2].copy_from_slice(&got[usa..usa + 2]);
+    assert_eq!(
+        got[a + attribute_offset..a + attribute_offset + 8],
+        update.undo[..],
+        "the old bytes are back"
+    );
+    assert!(
+        got == want,
+        "record {n} is not as it was, at the compensation's LSN"
+    );
 }

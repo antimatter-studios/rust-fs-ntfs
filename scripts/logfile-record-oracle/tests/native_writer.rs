@@ -13,7 +13,9 @@
 
 use std::process::Command;
 
-use fs_ntfs::logfile_write::{append_resident_update, ResidentUpdate};
+use fs_ntfs::logfile_write::{
+    append_abandoned_resident_update, append_resident_update, ResidentUpdate,
+};
 use ntfslog::{Body, LogRecord, Operation};
 use sha2::{Digest, Sha256};
 
@@ -234,4 +236,38 @@ fn the_independent_decoder_reads_native_appends_across_a_page_boundary() {
         }
     }
     panic!("no append ran across a page boundary");
+}
+
+#[test]
+fn the_independent_decoder_reads_a_native_rollback_as_update_compensation_forget() {
+    let before = capture();
+    let mut log = before.clone();
+    let want = update();
+    let j =
+        append_abandoned_resident_update(&mut log, &want).unwrap_or_else(|e| panic!("append: {e}"));
+    assert!(!reads_as_update(&log, &before, j.update, &want));
+    let new = ntfslog::parse(&log);
+
+    let c = only(&new.records, j.compensation, "CompensationLogRecord");
+    assert_eq!(c.transaction_id, j.transaction);
+    assert_eq!(
+        (c.previous_lsn, c.undo_next_lsn),
+        (j.update, 0),
+        "the compensation follows the update and leaves nothing to undo"
+    );
+    let Body::Update(body) = &c.body else {
+        panic!("the compensation decodes as {:#?}", c.body);
+    };
+    assert_eq!(body.redo, Operation::UpdateResidentValue);
+    assert_eq!(body.undo, Operation::CompensationLogRecord);
+    assert_eq!(body.redo_data, want.undo, "it writes the old bytes back");
+    assert!(body.undo_data.is_empty(), "it carries no undo bytes");
+    assert_eq!(body.record_offset, want.record_offset);
+    assert_eq!(body.attribute_offset, want.attribute_offset);
+
+    let f = only(&new.records, j.forget, "ForgetTransaction");
+    assert_eq!(
+        f.previous_lsn, j.compensation,
+        "the forget follows the compensation"
+    );
 }

@@ -8,7 +8,9 @@
 //! (undo), then a `ForgetTransaction` that ends its transaction -- and
 //! appended, in memory, after the last record of an LFS 2.x log.
 //! [`append_resident_update`] returns the LSN the changed record has to
-//! carry once the change itself is written home.
+//! carry once the change itself is written home;
+//! [`append_abandoned_resident_update`] records the same change rolled
+//! back by a compensation record before its transaction ends.
 //!
 //! # What is established, and how
 //!
@@ -47,6 +49,17 @@
 //!   `test-disks/windows-interrupted-logfile-1`, such as LSN `0x3045ed`).
 //! * A transaction's id is the offset of its entry in the transaction
 //!   table: `0x18` for the first, then one 0x28-byte entry after another.
+//! * A change rolled back before its transaction ends
+//!   ([`append_abandoned_resident_update`]) is followed by a
+//!   `CompensationLogRecord`: the original's header fields and LCNs, its
+//!   undo operation and undo bytes as the redo, `0x1` as the undo, an undo
+//!   offset just past the redo with the original's redo length and no bytes
+//!   there, the original's undo-next LSN, and flag `0x2` only when its redo
+//!   is empty. Every compensation Windows wrote whole in
+//!   `test-disks/windows-interrupted-logfile-1`, for six operations, is
+//!   encoded again from the record it rolls back and compared with Windows'
+//!   bytes; Windows wrote none for an `UpdateResidentValue` there, so that
+//!   one follows the rule the six share.
 //!
 //! # What is not written yet, and refused (#581)
 //!
@@ -128,6 +141,22 @@ pub struct Journaled {
     /// The `UpdateResidentValue` record's LSN: the LSN the changed MFT
     /// record carries once the change is written home.
     pub update: u64,
+    /// The `ForgetTransaction` record's LSN, now the log's last.
+    pub forget: u64,
+    /// The byte offset in the log of each page written.
+    pub pages: Vec<usize>,
+}
+
+/// What [`append_abandoned_resident_update`] appended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Abandoned {
+    /// The transaction's id: its entry's offset in the transaction table.
+    pub transaction: u32,
+    /// The `UpdateResidentValue` record's LSN.
+    pub update: u64,
+    /// The `CompensationLogRecord`'s LSN: the LSN the MFT record carries
+    /// once the old bytes are written home again.
+    pub compensation: u64,
     /// The `ForgetTransaction` record's LSN, now the log's last.
     pub forget: u64,
     /// The byte offset in the log of each page written.
@@ -295,6 +324,71 @@ fn forget_transaction(lsn: u64, previous: u64, client: [u8; 4], transaction: u32
     })
     .expect("a ForgetTransaction holds no data to overflow a field");
     record(lsn, previous, 0, client, transaction, FORGET_FLAGS, &data)
+}
+
+/// Record header flag Windows sets on a record whose redo data is empty,
+/// such as a compensation record for a change that had no undo bytes.
+const EMPTY_REDO: u16 = 0x2;
+
+/// The `CompensationLogRecord` that rolls back `original` (its header,
+/// then its client data) at `lsn`, after `previous` in its transaction,
+/// as Windows writes one (`tests` below): the original's header fields and
+/// LCNs; its undo operation and undo bytes as the redo; `0x1` as the undo
+/// operation; an undo offset just past the redo, with the original's redo
+/// length but no bytes there; and the original's undo-next LSN, so that a
+/// restart undoing the transaction steps past the change this already
+/// rolled back.
+fn compensation(lsn: u64, previous: u64, original: &[u8]) -> Result<Vec<u8>, Error> {
+    let (header, data) = original.split_at(RECORD_HEADER.min(original.len()));
+    if header.len() < RECORD_HEADER || data.len() < CLIENT_HEADER {
+        return Err(unwritten(
+            "a compensation for a record shorter than its headers",
+        ));
+    }
+    let lcns = u16_at(data, 0x0E)? as usize;
+    let (undo_offset, undo_len) = (u16_at(data, 0x08)? as usize, u16_at(data, 0x0A)? as usize);
+    let undo = data
+        .get(undo_offset..undo_offset + undo_len)
+        .ok_or_else(|| unwritten("a compensation for a record whose undo runs past it"))?;
+    let lcn_end = CLIENT_HEADER + 8 * lcns.max(1);
+    let lcns_bytes = data
+        .get(CLIENT_HEADER..lcn_end)
+        .ok_or_else(|| unwritten("a compensation for a record whose LCNs run past it"))?;
+    let redo_offset = lcn_end;
+    let next_offset = redo_offset + undo_len.div_ceil(8) * 8;
+    let field = |n: usize, what: &str| {
+        u16::try_from(n).map_err(|_| unwritten(format!("{what} of {n} bytes")))
+    };
+    let mut d = vec![0u8; next_offset];
+    put(&mut d, 0x00, &data[0x02..0x04]);
+    put(&mut d, 0x02, &COMPENSATION.to_le_bytes());
+    put(
+        &mut d,
+        0x04,
+        &field(redo_offset, "a redo offset")?.to_le_bytes(),
+    );
+    put(&mut d, 0x06, &data[0x0A..0x0C]);
+    put(
+        &mut d,
+        0x08,
+        &field(next_offset, "an undo offset")?.to_le_bytes(),
+    );
+    put(&mut d, 0x0A, &data[0x06..0x08]);
+    put(&mut d, 0x0C, &data[0x0C..CLIENT_HEADER]);
+    put(&mut d, CLIENT_HEADER, lcns_bytes);
+    put(&mut d, redo_offset, undo);
+    let mut client = [0u8; 4];
+    client.copy_from_slice(&header[0x1C..0x20]);
+    let flags = if undo.is_empty() { EMPTY_REDO } else { 0 };
+    Ok(record(
+        lsn,
+        previous,
+        u64_at(header, 0x10)?,
+        client,
+        u32_at(header, 0x24)?,
+        flags,
+        &d,
+    ))
 }
 
 /// The allocated entries of the restart table the record at `lsn` dumps,
@@ -486,12 +580,51 @@ fn place(l: &Log<'_>, log_len: usize, lsn: u64, len: usize) -> Result<(Vec<Piece
 /// it was and the refusal says why (see the module documentation for what
 /// is refused).
 pub fn append_resident_update(log: &mut [u8], update: &ResidentUpdate) -> Result<Journaled, Error> {
+    let (transaction, lsns, pages) = append(log, update, false)?;
+    Ok(Journaled {
+        transaction,
+        update: lsns[0],
+        forget: lsns[1],
+        pages,
+    })
+}
+
+/// Record `update` in `log` as [`append_resident_update`] does, and roll
+/// it back before its transaction ends: the `UpdateResidentValue`, then
+/// the `CompensationLogRecord` that writes the old bytes back, then the
+/// `ForgetTransaction`. A restart redoes both, so the record is left as it
+/// was, and undoes neither, wherever the log was cut after the
+/// compensation. In memory: nothing is written to a device.
+///
+/// Either all three records are appended, and read back, or `log` is left
+/// as it was and the refusal says why.
+pub fn append_abandoned_resident_update(
+    log: &mut [u8],
+    update: &ResidentUpdate,
+) -> Result<Abandoned, Error> {
+    let (transaction, lsns, pages) = append(log, update, true)?;
+    Ok(Abandoned {
+        transaction,
+        update: lsns[0],
+        compensation: lsns[1],
+        forget: lsns[2],
+        pages,
+    })
+}
+
+/// Append `update`'s transaction, rolled back first when `abandon`, and
+/// return its id, its records' LSNs in order and the pages written.
+fn append(
+    log: &mut [u8],
+    update: &ResidentUpdate,
+    abandon: bool,
+) -> Result<(u32, Vec<u64>, Vec<usize>), Error> {
     if let LogfileState::Clean(CleanBecause::MarkedClean) = crate::logfile::state(log) {
         return Err(unwritten(
             "the restart area marks the volume clean, so a restart would not read the log",
         ));
     }
-    let (journaled, pages) = {
+    let ((transaction, lsns), pages) = {
         let (l, checkpoint) =
             read_log(log).map_err(|e| unwritten(format!("the log does not read: {e}")))?;
         let checkpoint = checkpoint.ok_or_else(|| unwritten("no client has the log open"))?;
@@ -514,14 +647,24 @@ pub fn append_resident_update(log: &mut [u8], update: &ResidentUpdate) -> Result
             .find(|t| !a.transactions.contains(t))
             .expect("a transaction table has a free entry");
 
-        let update_lsn = a.after;
-        let mut first =
-            update_resident_value(update_lsn, 0, a.client, transaction, target, update)?;
-        let (first_pieces, forget_lsn) = place(&l, log.len(), update_lsn, first.len())?;
-        let mut second = forget_transaction(forget_lsn, update_lsn, a.client, transaction);
-        let (second_pieces, _) = place(&l, log.len(), forget_lsn, second.len())?;
+        // Each record, at the LSN after the one before it.
+        let mut records: Vec<(u64, Vec<u8>, Vec<Piece>)> = Vec::new();
+        let first = update_resident_value(a.after, 0, a.client, transaction, target, update)?;
+        let (pieces, mut next) = place(&l, log.len(), a.after, first.len())?;
+        records.push((a.after, first, pieces));
+        if abandon {
+            let (previous, original, _) = &records[0];
+            let clr = compensation(next, *previous, original)?;
+            let (pieces, after) = place(&l, log.len(), next, clr.len())?;
+            records.push((next, clr, pieces));
+            next = after;
+        }
+        let previous = records.last().expect("the update is recorded").0;
+        let forget = forget_transaction(next, previous, a.client, transaction);
+        let (pieces, _) = place(&l, log.len(), next, forget.len())?;
+        records.push((next, forget, pieces));
         // A record that continues on the next page says so in its header.
-        for (bytes, pieces) in [(&mut first, &first_pieces), (&mut second, &second_pieces)] {
+        for (_, bytes, pieces) in &mut records {
             if pieces.len() > 1 {
                 let flags = u16_at(bytes, 0x28)? | MULTI_PAGE;
                 put(bytes, 0x28, &flags.to_le_bytes());
@@ -534,10 +677,8 @@ pub fn append_resident_update(log: &mut [u8], update: &ResidentUpdate) -> Result
         let template = &*l.page(newest_at - newest_at % l.log_page, l.newest)?;
         let usa = u16_at(template, 0x04)? as usize;
         let mut pages: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
-        for (lsn, bytes, pieces) in [
-            (update_lsn, &first, first_pieces),
-            (forget_lsn, &second, second_pieces),
-        ] {
+        let lsns: Vec<u64> = records.iter().map(|r| r.0).collect();
+        for (lsn, bytes, pieces) in records {
             let last = pieces.len() - 1;
             for (
                 i,
@@ -585,33 +726,37 @@ pub fn append_resident_update(log: &mut [u8], update: &ResidentUpdate) -> Result
             put(page, 0x14, &count.to_le_bytes());
             put(page, 0x16, &(position as u16 + 1).to_le_bytes());
         }
-        let journaled = Journaled {
-            transaction,
-            update: update_lsn,
-            forget: forget_lsn,
-            pages: pages.keys().copied().collect(),
-        };
-        (journaled, pages)
+        ((transaction, lsns), pages)
     };
 
+    let written: Vec<usize> = pages.keys().copied().collect();
     let mut out = log.to_vec();
     for (home, mut page) in pages {
         apply_fixup_on_write_magic(&mut page, LFS_STRIDE, b"RCRD")
             .map_err(|e| unwritten(format!("the log page at {home:#x}: {e}")))?;
         out[home..home + page.len()].copy_from_slice(&page);
     }
-    // Read back as a restart reads it: the update follows the old last
-    // record, and the forget is the new last.
+    // Read back as a restart reads it: each record follows the one before
+    // it, and the forget is the new last.
     let (l, _) = read_log(&out).map_err(|e| unwritten(format!("the log written: {e}")))?;
-    let (_, _, next) = l.record(journaled.update)?;
-    if next != journaled.forget || l.newest != journaled.forget {
+    for pair in lsns.windows(2) {
+        let (_, _, next) = l.record(pair[0])?;
+        if next != pair[1] {
+            return Err(unwritten(format!(
+                "the record after LSN {:#x} is at {next:#x}, not at {:#x}",
+                pair[0], pair[1]
+            )));
+        }
+    }
+    let forget = *lsns.last().expect("a transaction has records");
+    if l.newest != forget {
         return Err(unwritten(format!(
-            "the log written ends at LSN {:#x}, not at {:#x}",
-            l.newest, journaled.forget
+            "the log written ends at LSN {:#x}, not at {forget:#x}",
+            l.newest
         )));
     }
     log.copy_from_slice(&out);
-    Ok(journaled)
+    Ok((transaction, lsns, written))
 }
 
 #[cfg(test)]
@@ -915,6 +1060,95 @@ mod tests {
             (2689, 2),
             "ForgetTransaction records compared"
         );
+    }
+
+    #[test]
+    fn a_compensation_record_is_byte_for_byte_what_windows_writes() {
+        // Every compensation Windows wrote whole in the capture, other than a
+        // forget's and a no-op's, encoded again from the record it rolls
+        // back: the latest record of its transaction before it with its
+        // undo-next LSN and the undo operation it redoes.
+        let log = interrupted_logfile_1();
+        let records = whole_records(&log);
+        let mut ops = BTreeSet::new();
+        for (lsn, header, data) in &records {
+            let redo = u16_at(data, 0).unwrap();
+            if u16_at(data, 2).unwrap() != COMPENSATION || matches!(redo, 0 | FORGET_TRANSACTION) {
+                continue;
+            }
+            let transaction = u32_at(header, 0x24).unwrap();
+            let undo_next = u64_at(header, 0x10).unwrap();
+            let Some((_, oh, od)) = records
+                .iter()
+                .filter(|(o, h, d)| {
+                    o < lsn
+                        && u32_at(h, 0x24).unwrap() == transaction
+                        && u64_at(h, 0x10).unwrap() == undo_next
+                        && u16_at(d, 2).unwrap() == redo
+                })
+                .max_by_key(|r| r.0)
+            else {
+                continue;
+            };
+            let ours = compensation(
+                *lsn,
+                u64_at(header, 0x08).unwrap(),
+                &[&oh[..], &od[..]].concat(),
+            )
+            .unwrap();
+            let windows = [&header[..], &data[..]].concat();
+            assert_eq!(ours, windows, "the compensation at LSN {lsn:#x}");
+            ops.insert(redo);
+        }
+        // CreateAttribute, DeleteAttribute, SetNewAttributeSizes,
+        // AddIndexEntryAllocation and both bitmap operations: six kinds,
+        // each rolled back by Windows.
+        assert_eq!(
+            ops,
+            BTreeSet::from([0x05, 0x06, 0x0B, 0x0E, 0x15, 0x16]),
+            "kinds compared"
+        );
+    }
+
+    #[test]
+    fn an_abandoned_update_is_rolled_back_by_a_compensation_before_its_forget() {
+        let before = interrupted_logfile_1();
+        let mut log = before.clone();
+        let a = append_abandoned_resident_update(&mut log, &update()).unwrap();
+        let (old, _) = read_log(&before).unwrap();
+        let (l, _) = read_log(&log).unwrap();
+        assert_eq!(l.newest, a.forget);
+        assert_eq!(l.record(old.newest).unwrap().2, a.update);
+        assert_eq!(l.record(a.update).unwrap().2, a.compensation);
+        assert_eq!(l.record(a.compensation).unwrap().2, a.forget);
+
+        let (h, d, _) = l.record(a.compensation).unwrap();
+        assert_eq!(u32_at(&h, 0x24).unwrap(), a.transaction);
+        // After the update; nothing left to undo once it is compensated.
+        assert_eq!(
+            (u64_at(&h, 0x08).unwrap(), u64_at(&h, 0x10).unwrap()),
+            (a.update, 0)
+        );
+        assert_eq!(
+            (u16_at(&d, 0).unwrap(), u16_at(&d, 2).unwrap()),
+            (UPDATE_RESIDENT_VALUE, COMPENSATION)
+        );
+        // It writes the old bytes back where the update wrote the new.
+        assert_eq!(redo_data(&h, &d).unwrap(), vec![0x22; 8]);
+        let (_, ud, _) = l.record(a.update).unwrap();
+        assert_eq!(d[0x0C..0x28], ud[0x0C..0x28]);
+
+        let (h, d, _) = l.record(a.forget).unwrap();
+        assert_eq!(
+            (u64_at(&h, 0x08).unwrap(), u16_at(&d, 0).unwrap()),
+            (a.compensation, FORGET_TRANSACTION)
+        );
+        let lps = l.log_page;
+        for at in (0..log.len()).step_by(lps) {
+            if !a.pages.contains(&at) {
+                assert_eq!(log[at..at + lps], before[at..at + lps], "page {at:#x}");
+            }
+        }
     }
 
     fn update() -> ResidentUpdate {
