@@ -2524,6 +2524,9 @@ fn rename_in(
     old_name: &str,
     new_name: &str,
 ) -> Result<(), Error> {
+    // RED (#1589): the parent is ignored, as before #1562.
+    let _ = parent_rec;
+    let parent_rec: Option<u64> = None;
     let old_utf16: Vec<u16> = old_name.encode_utf16().collect();
     let new_utf16: Vec<u16> = new_name.encode_utf16().collect();
     if new_utf16.len() != old_utf16.len() {

@@ -9711,10 +9711,9 @@ pub(crate) fn find_file_name_by_name(
             let len = loc.resident_value_length? as usize;
             let parent = u64::from_le_bytes(record.get(value..value + 8)?.try_into().ok()?);
             let name_length = *record.get(value + 0x40)? as usize;
-            if parent & 0x0000_FFFF_FFFF_FFFF != parent_rec
-                || len < 0x42 + name_length * 2
-                || name_length != wanted.len()
-            {
+            // RED (#1589): the parent is ignored, as before #1562.
+            let _ = (parent, parent_rec);
+            if len < 0x42 + name_length * 2 || name_length != wanted.len() {
                 return None;
             }
             let cur: Vec<u16> = record
@@ -9816,9 +9815,8 @@ fn replace_file_name_with_new_name(
                     .try_into()
                     .expect("eight bytes"),
             );
-            if parent & 0x0000_FFFF_FFFF_FFFF != parent_reference & 0x0000_FFFF_FFFF_FFFF {
-                continue;
-            }
+            // RED (#1589): the parent is ignored, as before #1562.
+            let _ = (parent, parent_reference);
             let name_length_byte = record[data_start + 0x40] as usize;
             if name_length_byte != old_utf16.len() {
                 continue;
