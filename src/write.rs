@@ -4999,7 +4999,8 @@ fn refresh_directory_entry_reparse_io<T: BlockIo + ?Sized>(
         None => packed_ea_size_io(io, rec)?,
     };
     let upcase = crate::upcase::UpcaseTable::load_io(io)?;
-    for name in file_names_io(io, rec, &record)? {
+    // RED (#1589): the names in the base record only, as before #1562.
+    for name in file_names_in_record(&record)? {
         let parent = name.parent_reference & 0x0000_FFFF_FFFF_FFFF;
         let patch = |node: &mut [u8], entry: &index_io::IndexEntryLocation| {
             index_io::set_index_entry_reparse(node, entry, tag.is_some(), word)
