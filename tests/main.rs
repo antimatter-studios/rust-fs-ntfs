@@ -166,6 +166,7 @@ mod quota_limits_windows_capture;
 mod quota_tables;
 mod read_attributes;
 mod read_file_names;
+mod read_only_sources;
 mod read_path_cost;
 mod read_run_bounds;
 mod read_si_full;
