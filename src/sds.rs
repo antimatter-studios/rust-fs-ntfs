@@ -1585,6 +1585,87 @@ mod tests {
             assert_clean(&mut dev);
         }
 
+        /// Passes everything through to `inner`, except that write number
+        /// `fail_at` (counting from 1) fails, once.
+        struct FailOnce<'a> {
+            inner: &'a mut ScratchVolume,
+            writes: usize,
+            fail_at: usize,
+        }
+
+        impl BlockIo for FailOnce<'_> {
+            fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
+                self.inner.read_exact_at(offset, buf)
+            }
+            fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), String> {
+                self.writes += 1;
+                if self.writes == self.fail_at {
+                    return Err(format!("write {} fails, as asked", self.writes));
+                }
+                self.inner.write_all_at(offset, buf)
+            }
+            fn size(&self) -> u64 {
+                self.inner.size()
+            }
+            fn sync(&mut self) -> Result<(), String> {
+                self.inner.sync()
+            }
+        }
+
+        /// A write that fails at any step leaves the volume reading as it
+        /// did: the same `$SDS`, `$SII` and `$SDH`, nothing for `fsck` to
+        /// find, and no byte changed outside `$Secure`'s own record. Inside
+        /// it, putting the record back advances its update sequence number,
+        /// as every record write does. A failure before the record was
+        /// written leaves every byte as it was.
+        #[test]
+        fn a_write_that_fails_at_any_step_leaves_the_volume_as_it_was() {
+            let mut dev = fresh();
+            let image = dev.read(0, SIZE as usize);
+            let stream = sds_stream(&mut dev);
+            let sii = crate::view_index::keys_io(&mut dev, SECURE_RECORD, "$SII").unwrap();
+            let sdh = crate::view_index::keys_io(&mut dev, SECURE_RECORD, "$SDH").unwrap();
+            let (params, _) = crate::mft_io::read_mft_record_io(&mut dev, SECURE_RECORD).unwrap();
+            let rec =
+                crate::mft_io::mft_record_offset_io(&mut dev, &params, SECURE_RECORD).unwrap();
+            let rec_end = rec + params.file_record_size;
+            let wanted = sd(545);
+            let mut fail_at = 1;
+            let id = loop {
+                let mut io = FailOnce {
+                    inner: &mut dev,
+                    writes: 0,
+                    fail_at,
+                };
+                match add_io(&mut io, &wanted) {
+                    Ok(id) => break id,
+                    Err(_) => {
+                        let now = dev.read(0, SIZE as usize);
+                        let outside = (0..image.len())
+                            .find(|&i| image[i] != now[i] && !(rec..rec_end).contains(&(i as u64)));
+                        assert_eq!(outside, None, "write {fail_at} failed");
+                        if fail_at == 1 {
+                            assert!(image == now, "write 1 failed: a byte changed");
+                        }
+                        assert_eq!(sds_stream(&mut dev), stream, "write {fail_at} failed");
+                        let keys = |dev: &mut ScratchVolume, index| {
+                            crate::view_index::keys_io(dev, SECURE_RECORD, index).unwrap()
+                        };
+                        assert_eq!(keys(&mut dev, "$SII"), sii, "write {fail_at} failed");
+                        assert_eq!(keys(&mut dev, "$SDH"), sdh, "write {fail_at} failed");
+                        assert_clean(&mut dev);
+                    }
+                }
+                fail_at += 1;
+                assert!(fail_at < 100, "never succeeded");
+            };
+            assert!(fail_at > 3, "only {} writes could fail", fail_at - 1);
+            assert_eq!(id, 0x101);
+            let stream = sds_stream(&mut dev);
+            assert_eq!(find_descriptor(&stream, id).unwrap(), Some(&wanted[..]));
+            assert_clean(&mut dev);
+        }
+
         #[test]
         fn an_invalid_or_oversized_descriptor_leaves_the_volume_unchanged() {
             let mut dev = fresh();
