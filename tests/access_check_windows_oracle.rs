@@ -6,6 +6,7 @@
 #![cfg(windows)]
 
 use fs_ntfs::access_check::{access_check, Decision, GenericMapping, Privileges, Token};
+use fs_ntfs::descriptor_edit::{authorize, required_access, AuthorizeError, Edit};
 use fs_ntfs::security_descriptor::SecurityDescriptor;
 use std::ffi::c_void;
 use std::ptr;
@@ -275,6 +276,102 @@ fn our_decisions_match_windows_access_check_for_an_explicit_token() {
         }
         assert_eq!(compared, descriptors.len() * desired.len());
         println!("access decisions compared with Windows: {compared}");
+        CloseHandle(token);
+    }
+}
+
+/// A descriptor edit is authorized for a supplied token exactly when Windows'
+/// AccessCheckByType grants that token every right the edit needs (#1586,
+/// ACCESS-04). The edits set the owner to the token's own user (always
+/// assignable), the group, or the DACL; the descriptors decide WRITE_DAC and
+/// WRITE_OWNER apart, through deny ACEs, the owner's implicit WRITE_DAC and
+/// OWNER RIGHTS. A new owner the token does not hold is refused by name.
+#[test]
+fn edits_are_authorized_exactly_when_windows_grants_their_rights() {
+    unsafe {
+        let mut process = ptr::null_mut();
+        assert_ne!(
+            OpenProcessToken(GetCurrentProcess(), 0x0002 | 0x0008, &mut process),
+            0
+        );
+        let mut token = ptr::null_mut();
+        assert_ne!(DuplicateToken(process, 2, &mut token), 0);
+        CloseHandle(process);
+        let (ours, me) = explicit_token(token);
+        let other = "S-1-5-21-1586-3-3-1001";
+        let sy = vec![1u8, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+        let descriptors = [
+            format!("O:{other}G:SYD:(A;;WD;;;WD)"),
+            format!("O:{other}G:SYD:(A;;WO;;;WD)"),
+            format!("O:{other}G:SYD:(D;;WD;;;WD)(A;;0x000c0000;;;WD)"),
+            format!("O:{other}G:SYD:(A;;0x000c0000;;;{me})(D;;WO;;;WD)"),
+            format!("O:{me}G:SYD:"),
+            format!("O:{me}G:SYD:(A;;RC;;;OW)"),
+            format!("O:{other}G:SYD:"),
+        ];
+        let edit_lists: [Vec<Edit>; 4] = [
+            vec![Edit::SetDaclProtected(true)],
+            vec![Edit::SetGroup(sy.clone())],
+            vec![Edit::SetOwner(ours.user.clone())],
+            vec![Edit::SetGroup(sy.clone()), Edit::RemoveDaclAce { index: 0 }],
+        ];
+        let (mut compared, mut allowed, mut denied) = (0, 0, 0);
+        for sddl in &descriptors {
+            let text = wide(sddl);
+            let mut sd = ptr::null_mut();
+            let mut size = 0u32;
+            assert_ne!(
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    text.as_ptr(),
+                    1,
+                    &mut sd,
+                    &mut size
+                ),
+                0,
+                "Windows SDDL {sddl}: {}",
+                std::io::Error::last_os_error()
+            );
+            let bytes = std::slice::from_raw_parts(sd.cast::<u8>(), size as usize);
+            let parsed = SecurityDescriptor::parse(bytes).expect("Windows-made descriptor parses");
+            for edits in &edit_lists {
+                let need = required_access(edits);
+                let windows = windows_access(sd, token, need);
+                let decided = authorize(&parsed, edits, &ours);
+                println!(
+                    "{sddl}\t{need:#x}\twindows={:#x}/{}\tours={decided:?}",
+                    windows.granted, windows.allowed
+                );
+                if windows.allowed {
+                    assert_eq!(decided, Ok(()), "{sddl} edits {edits:?}");
+                    allowed += 1;
+                } else {
+                    assert!(
+                        matches!(decided, Err(AuthorizeError::Denied { required, .. }) if required == need),
+                        "{sddl} edits {edits:?}: Windows denies, ours {decided:?}"
+                    );
+                    denied += 1;
+                }
+                compared += 1;
+            }
+            // An owner the token does not hold is never assignable, even where
+            // Windows grants WRITE_OWNER.
+            if windows_access(sd, token, 0x8_0000).allowed {
+                let foreign = vec![1u8, 1, 0, 0, 0, 0, 0, 5, 7, 0, 0, 0];
+                assert_eq!(
+                    authorize(&parsed, &[Edit::SetOwner(foreign)], &ours),
+                    Err(AuthorizeError::OwnerNotAssignable { edit: 0 }),
+                    "{sddl}"
+                );
+            }
+            LocalFree(sd);
+        }
+        // Negative control: the cases must both allow and deny, or agreement proves nothing.
+        assert!(
+            allowed > 0 && denied > 0,
+            "allowed {allowed}, denied {denied}"
+        );
+        assert_eq!(compared, descriptors.len() * edit_lists.len());
+        println!("edit authorizations compared with Windows: {compared}");
         CloseHandle(token);
     }
 }

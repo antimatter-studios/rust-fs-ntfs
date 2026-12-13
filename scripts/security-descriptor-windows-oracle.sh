@@ -53,6 +53,7 @@ echo "descriptor evidence verified: $hash"
 # an explicit token read from this process's token, over every case and mask.
 bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored access-check access-check 400 60000 -- \
   cargo test --locked --test main -- access_check_windows_oracle:: --nocapture
-grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' tmp/logs/access-check.log
+grep -Eq '^test result: ok\. 2 passed; 0 failed; 0 ignored;' tmp/logs/access-check.log
 grep -Eq '^access decisions compared with Windows: 130$' tmp/logs/access-check.log || { echo "not observed: 130 compared decisions"; exit 1; }
+grep -Eq '^edit authorizations compared with Windows: 28$' tmp/logs/access-check.log || { echo "not observed: 28 compared edit authorizations"; exit 1; }
 echo "access decisions verified against Windows AccessCheckByType"
