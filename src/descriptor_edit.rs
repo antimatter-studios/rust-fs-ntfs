@@ -207,9 +207,8 @@ pub fn plan(current: &[u8], edits: &[Edit]) -> Result<EditPlan, EditError> {
             }
         }
     }
-    // Red: the edits are checked but not yet written.
-    let after = original.encode();
-    verify(&original, &original, &after)?;
+    let after = parts.encode();
+    verify(&original, &parts, &after)?;
     Ok(EditPlan {
         before: current.to_vec(),
         after,
