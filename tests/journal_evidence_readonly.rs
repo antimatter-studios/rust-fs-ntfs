@@ -25,11 +25,13 @@ use crate::common;
 
 use fs_core::BlockRead;
 use fs_ntfs::evidence::{
-    logfile_state, read_usn_records, replay_logfile_in_memory, usn_journal_state, walk_logfile,
+    logfile_state, read_logfile, read_usn_records, replay_logfile_in_memory, usn_journal_state,
+    walk_logfile,
 };
 use fs_ntfs::facade::Filesystem;
 use fs_ntfs::file::NtfsFileAPI;
 use fs_ntfs::fsck;
+use fs_ntfs::logfile_replay::walk_records;
 use fs_ntfs::usn::{UsnDecodeError, UsnRecordV2};
 use fs_ntfs::usn_cursor::{CursorAdmission, InvalidBound, UsnCursor};
 use fs_ntfs::usn_image::{ImageJournal, JournalReadError, JournalState};
@@ -37,6 +39,7 @@ use fs_ntfs::volume::Volume;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const USN_IMG: &str = "test-disks/ntfs-usnjrnl.img";
 const USN_QUERY: &str = "test-disks/ntfs-usnjrnl.query.txt";
@@ -284,6 +287,59 @@ fn the_log_windows_left_is_walked_from_a_read_only_device() {
                 .windows(2)
                 .all(|pair| pair[0].view.lsn < pair[1].view.lsn),
             "{capture}: the walk is not in LSN order"
+        );
+    }
+}
+
+/// A device that remembers the largest single read made of it.
+struct PeakRead<'a> {
+    device: &'a Image,
+    peak: AtomicUsize,
+}
+
+impl BlockRead for PeakRead<'_> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> fs_core::Result<()> {
+        self.peak.fetch_max(buf.len(), Ordering::Relaxed);
+        self.device.read_at(offset, buf)
+    }
+    fn size_bytes(&self) -> u64 {
+        self.device.size_bytes()
+    }
+}
+
+/// The largest log page LFS allows: a walk reads `$LogFile` no more than
+/// one of these at a time, never the whole log.
+const LOG_PAGE_CEILING: usize = 64 * 1024;
+
+#[test]
+fn walking_the_log_reads_it_a_page_at_a_time_and_finds_what_a_whole_read_finds() {
+    for (index, capture) in CAPTURES.into_iter().enumerate() {
+        let device = Image::open(interrupted_capture(index)).unwrap();
+        let whole = read_logfile(&device).unwrap();
+        assert!(
+            whole.bytes.len() > LOG_PAGE_CEILING,
+            "{capture}: a log of {} bytes cannot show a bounded read",
+            whole.bytes.len()
+        );
+        let expected = walk_records(&whole.bytes, None, 1_000_000, 1024 * 1024).unwrap();
+        drop(whole);
+
+        let counted = PeakRead {
+            device: &device,
+            peak: AtomicUsize::new(0),
+        };
+        let walk = walk_logfile(&counted, None, 1_000_000, 1024 * 1024).unwrap();
+        assert!(
+            counted.peak.load(Ordering::Relaxed) <= LOG_PAGE_CEILING,
+            "{capture}: the walk read {} bytes at once, over {LOG_PAGE_CEILING}",
+            counted.peak.load(Ordering::Relaxed)
+        );
+        assert_eq!(walk.records, expected.records, "{capture}");
+        assert_eq!(walk.complete, expected.complete, "{capture}");
+        assert_eq!(
+            walk.stopped.map(|e| e.to_string()),
+            expected.stopped.map(|e| e.to_string()),
+            "{capture}"
         );
     }
 }
