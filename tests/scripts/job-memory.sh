@@ -55,6 +55,28 @@ case "$out" in
 *) fail "expected the cgroup peak line, got: $out" ;;
 esac
 
+# A peak names the processes that held it: a reading just over a limit says
+# nothing about which step held the memory, and the three heads that failed that
+# way (4165, 4177 and 4233 MiB) all passed every check.
+stat 100 0 10 0
+sleep 30 &
+sleeper=$!
+printf '%s\n' "$sleeper" >"$cg/cgroup.procs"
+jm start >/dev/null
+stat 3000 100 40 0
+sleep 0.5
+out="$(jm report)"
+kill "$sleeper" 2>/dev/null || true
+rm -f "$cg/cgroup.procs"
+case "$out" in
+*"the largest processes when it peaked (RSS KiB, pid, command):"*) ok "the peak names the processes that held it" ;;
+*) fail "expected the peak's largest processes, got: $out" ;;
+esac
+case "$out" in
+*" sleep 30"*) ok "and their command lines" ;;
+*) fail "expected the sleeping process's command line, got: $out" ;;
+esac
+
 # Over the limit fails, naming the issue.
 stat 100 0 10 0
 jm start >/dev/null
