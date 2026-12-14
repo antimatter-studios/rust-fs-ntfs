@@ -109,10 +109,16 @@ class FixtureProcess(unittest.TestCase):
         marker = self.work / "descendant-survived"
         ready = self.work / "descendant-started"
         leaf = self.work / "leaf.py"
+        # The leaf writes `ready` as soon as it starts, and a busy Windows runner
+        # takes seconds to start it: run 49249238541's fixed harness phase timed
+        # out at 3 s before the leaf had written anything, so "the descendant
+        # never started" was the runner's speed, not the watchdog's. The phase
+        # deadline fits a slow start now, and the leaf's own marker is beyond it,
+        # so the kill still lands before the marker and after `ready`.
         leaf.write_text(
             "import pathlib,sys,time\n"
             "pathlib.Path(sys.argv[1]).write_text('ready')\n"
-            "time.sleep(12)\n"
+            "time.sleep(40)\n"
             "pathlib.Path(sys.argv[2]).write_text('alive')\n",
             encoding="utf-8",
         )
@@ -120,7 +126,7 @@ class FixtureProcess(unittest.TestCase):
             "$ErrorActionPreference = 'Stop'\n"
             f". {quoted(ROOT / 'test-disks/windows-fixture.ps1')}\n"
             "Write-FixturePhase test-fixture attach\n"
-            "Invoke-FixturePhase -PhaseName attach -PhaseTimeoutSeconds 3 -PhaseAction {\n"
+            "Invoke-FixturePhase -PhaseName attach -PhaseTimeoutSeconds 20 -PhaseAction {\n"
             "    $start = [Diagnostics.ProcessStartInfo]::new()\n"
             f"    $start.FileName = {quoted(sys.executable)}\n"
             "    $start.UseShellExecute = $false\n"
@@ -131,15 +137,17 @@ class FixtureProcess(unittest.TestCase):
         )
         # The overall deadline leaves room for a slow runner to start PowerShell
         # and load the helper before the phase begins: run 47443583897 spent
-        # 22 s there and hit the overall deadline first. The phase (3 s plus
-        # the watchdog's grace) still ends the producer long before 40 s.
-        result = self.run_child(source, timeout=40, executable=pwsh, watch_phases=True)
+        # 22 s there and hit the overall deadline first. The phase (20 s plus
+        # the watchdog's grace) still ends the producer well before 70 s.
+        result = self.run_child(source, timeout=70, executable=pwsh, watch_phases=True)
         self.assertEqual(result.returncode, 124, result.stdout + result.stderr)
         self.assertEqual(self.report().get("timed_out_phase"), "attach", self.report())
-        self.assertLess(self.report()["elapsed_seconds"], 38)
+        self.assertLess(self.report()["elapsed_seconds"], 68)
         self.assertIn("test-fixture attach", self.lifecycle.read_text())
         self.assertTrue(ready.exists(), "the descendant never started, so nothing was proven")
-        time.sleep(13)
+        # The leaf's own marker is at 40 s; the wait runs past it so a survivor
+        # would have written by now.
+        time.sleep(25)
         self.assertFalse(marker.exists(), "the blocked phase's descendant outlived the watchdog")
 
     def test_finished_phases_leave_a_normal_run_and_its_artifact(self):
@@ -200,17 +208,22 @@ class FixtureProcess(unittest.TestCase):
     def test_timeout_kills_descendants_not_just_the_parent(self):
         marker = self.work / "descendant survived"
         ready = self.work / "descendant started"
-        descendant = f"import pathlib,time; time.sleep(3); pathlib.Path({str(marker)!r}).write_text('alive')"
+        # A busy Windows runner starts the fixture's interpreter in seconds, and
+        # the kill must still land before the descendant's marker: run 49294275692
+        # gave the child 1 s to spawn and write `ready`, and it had not. The
+        # deadline and the descendant's own sleep move together, so the kill stays
+        # well before the marker (8 s against 15 s) whatever the runner's speed.
+        descendant = f"import pathlib,time; time.sleep(15); pathlib.Path({str(marker)!r}).write_text('alive')"
         source = (
             "import pathlib,subprocess,sys,time\n"
             f"subprocess.Popen([sys.executable, '-c', {descendant!r}])\n"
             f"pathlib.Path({str(ready)!r}).write_text('ready')\n"
             "time.sleep(30)\n"
         )
-        result = self.run_child(source, timeout=1)
+        result = self.run_child(source, timeout=8)
         self.assertEqual(result.returncode, 124, result.stdout + result.stderr)
         self.assertTrue(ready.exists())
-        time.sleep(3.5)
+        time.sleep(12)
         self.assertFalse(marker.exists(), "the owned descendant outlived the watchdog")
 
     def test_timeout_kills_orphans_started_up_to_the_deadline(self):
