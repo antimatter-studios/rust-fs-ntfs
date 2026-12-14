@@ -68,6 +68,24 @@ else
     fail "status $status over the limit: $out"
 fi
 
+# AN UNCAPPED CGROUP IS NOT JUDGED. Where the runner caps the job at the limit
+# the workflow names, the cgroup is the measurement; where it does not, the cgroup
+# is a parent summing every job in it, and the figure is not this job's. Five
+# heads failed that way at 4165-4233 MiB with every step passing.
+echo max >"$cg/memory.max"
+stat 100 0 10 0
+jm start >/dev/null
+stat 4200 200 100 0
+sleep 0.5
+out="$(jm report 4096 2>&1)"
+status=$?
+if [ "$status" -eq 0 ] && [[ "$out" == *"cgroup uncapped"* ]]; then
+    ok "an uncapped cgroup's figure is printed, not judged"
+else
+    fail "status $status on an uncapped cgroup: $out"
+fi
+echo $((4096 * mib)) >"$cg/memory.max"
+
 # An OOM kill fails, whatever the sample.
 stat 100 0 10 0
 printf 'max 9\noom 1\noom_kill 1\n' >"$cg/memory.events"
