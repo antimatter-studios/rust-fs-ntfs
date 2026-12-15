@@ -849,6 +849,20 @@ jobs:
               test -s "$NTFS_DIRECTORY_GROWTH_CAPTURE/$stage.$suffix"
             done
           done
+      - name: ntfs-3g replays the single-directory regression at /c/1522
+        timeout-minutes: 10
+        env:
+          NTFS_DIRECTORY_GROWTH_CAPTURE: tmp/directory-growth
+        run: |
+          test_name=directory_growth_independent_reader::ntfs_3g_reads_the_single_directory_from_the_1522_regression
+          read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
+          bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
+            single-directory-growth single-directory-growth "$lines" "$bytes" -- \
+            cargo test --profile test-opt --locked --test main "$test_name" -- --exact
+          grep -Fxq "test $test_name ... ok" tmp/logs/single-directory-growth.log
+          for suffix in img sha256 tsv; do
+            test -s "$NTFS_DIRECTORY_GROWTH_CAPTURE/single-directory.$suffix"
+          done
       - name: Keep the images and expected file hashes for Windows
         uses: actions/upload-artifact@v4
         with:

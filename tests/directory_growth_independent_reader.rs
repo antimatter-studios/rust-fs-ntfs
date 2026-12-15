@@ -222,6 +222,80 @@ fn ntfs_3g_lists_a_directory_grown_past_sixty_four_index_blocks() {
 }
 
 #[test]
+fn ntfs_3g_reads_the_single_directory_from_the_1522_regression() {
+    use common::{counted_saves::UnsyncedIo, ScratchVolume};
+
+    // The original split-extents setup (#1346) put 1,800 one-cluster
+    // files under /c on a 64 MiB image with 4 KiB FILE records.
+    const FILES: usize = 1800;
+    let names: Vec<_> = (1..=FILES).map(|i| i.to_string()).collect();
+    let payload = vec![0xc5; CLUSTER as usize];
+    let image = ScratchVolume::new("index-growth-1522-ntfs-3g", VOL_SIZE);
+    let img = image.path_str();
+    let read_bitmap = || ntfs_3g("ntfscat", &["-a", "0xb0", "-n", "$I30", img, "/c"]).stdout;
+    let mut io = UnsyncedIo::open_scratch(image.path()).expect("open scratch volume");
+    format_filesystem(
+        &mut io,
+        VOL_SIZE,
+        CLUSTER,
+        CLUSTER,
+        Some("CLI SPLIT"),
+        Some(1346),
+    )
+    .expect("format");
+    prepare_write(&mut io);
+    let directory = write::mkdir_io(&mut io, "/", "c").expect("mkdir /c");
+    for (i, name) in names.iter().enumerate() {
+        write::create_file_io(&mut io, "/c", name)
+            .unwrap_or_else(|error| panic!("create /c/{name}: {error}"));
+        write::replace_file_contents_io(&mut io, &format!("/c/{name}"), &payload)
+            .unwrap_or_else(|error| panic!("write /c/{name}: {error}"));
+        io.assert_saved();
+        if i == 499 {
+            io.persist()
+                .expect("persist before checking the initial bitmap");
+            assert_eq!(read_bitmap().len(), 8, "initial $Bitmap:$I30");
+        }
+    }
+
+    let index = idx_block::load_for_directory_io(&mut io, directory).expect("load the grown index");
+    let reachable = index
+        .tree_block_vcns(&mut io)
+        .expect("walk the grown index");
+    assert_eq!(reachable, index.allocated_block_vcns());
+    assert!(
+        reachable.len() > 64,
+        "the directory never used more than 64 blocks"
+    );
+    io.persist().expect("persist before ntfs-3g readback");
+
+    let bitmap = read_bitmap();
+    assert!(bitmap.len() > 8, "the directory never grew its bitmap");
+    assert_eq!(bitmap, index.bitmap, "ntfs-3g read a different bitmap");
+    let mut listed = ntfsls(img, "/c");
+    listed.sort_unstable();
+    let mut expected = names;
+    expected.sort_unstable();
+    assert_eq!(listed, expected, "ntfs-3g listing after /c grows");
+    for name in &expected {
+        let out = ntfs_3g("ntfscat", &[img, &format!("/c/{name}")]);
+        assert!(
+            out.stdout == payload,
+            "ntfs-3g read the wrong bytes for /c/{name}"
+        );
+    }
+    if let Some(out) = std::env::var_os("NTFS_DIRECTORY_GROWTH_CAPTURE") {
+        capture_for_windows(
+            Path::new(&out),
+            image.path(),
+            "single-directory",
+            &expected,
+            &vec![payload; FILES],
+        );
+    }
+}
+
+#[test]
 fn ntfs_3g_reads_fragmented_index_growth_and_collapse_with_a_nonresident_bitmap() {
     use common::{counted_saves::UnsyncedIo, ScratchVolume};
 

@@ -9,7 +9,12 @@ $harness = Join-Path $PSScriptRoot '../../scripts/fs-windows-test-harness'
 
 $capturePath = (Resolve-Path -LiteralPath $Capture).Path
 $failed = @()
-foreach ($stage in @('grown', 'collapsed')) {
+$directories = [ordered]@{
+    'grown' = 'd'
+    'collapsed' = 'd'
+    'single-directory' = 'c'
+}
+foreach ($stage in $directories.Keys) {
     $image = Join-Path $capturePath "$stage.img"
     $digest = (Get-Content -LiteralPath (Join-Path $capturePath "$stage.sha256") -Raw).Trim()
     $rows = @(Import-Csv -LiteralPath (Join-Path $capturePath "$stage.tsv") -Delimiter "`t" -Header Name,Length,Sha256)
@@ -29,7 +34,7 @@ foreach ($stage in @('grown', 'collapsed')) {
         $state = Initialize-VhdFromImg -ImagePath $image -Diag $diag `
             -ScratchVhd $vhd -ExpectedImageSha256 $digest
         $letter = Mount-VhdAndGetLetter -Vhd $state.Vhd
-        $entries = @(Get-ChildItem -LiteralPath "${letter}:\d" -Force)
+        $entries = @(Get-ChildItem -LiteralPath "${letter}:\$($directories[$stage])" -Force)
         $actual = @(
             foreach ($entry in $entries) {
                 if ($entry.PSIsContainer) { throw "$($entry.FullName) is a directory" }
