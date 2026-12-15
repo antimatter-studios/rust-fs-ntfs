@@ -33,6 +33,7 @@ extern "system" {
         control: *mut u16,
         revision: *mut u32,
     ) -> i32;
+    fn GetSecurityDescriptorLength(sd: *const c_void) -> u32;
     fn GetSecurityDescriptorDacl(
         sd: *const c_void,
         present: *mut i32,
@@ -634,6 +635,21 @@ fn windows_accepts_zero_flag_object_ace_through_add_ace() {
             0
         );
         assert_eq!(view.sid.as_bytes(), &native[12..]);
+
+        // Windows reports the descriptor's length separately from the size
+        // of the receiving buffer. Give the decoder a nonzero EOF tail beyond
+        // that native boundary and require it back exactly once.
+        let native_len = GetSecurityDescriptorLength(rel) as usize;
+        assert!((1..=bytes.len()).contains(&native_len));
+        let mut with_tail = bytes[..native_len].to_vec();
+        let tail = [0x93, 0x7e, 0x11, 0x42, 0xc5];
+        with_tail.extend_from_slice(&tail);
+        let decoded = SecurityDescriptor::parse(&with_tail).expect("Windows descriptor with tail");
+        let parts = DescriptorParts::from_descriptor(&decoded);
+        assert_eq!(parts.tail, tail);
+        let rebuilt = parts.encode();
+        assert_eq!(rebuilt, with_tail);
+        assert!(windows_accepts(&rebuilt));
     }
 }
 
