@@ -358,6 +358,7 @@ fn grow_io<T: BlockIo + ?Sized>(io: &mut T, old: &MftBitmap) -> Result<(), Error
         taken.push((lcn, n));
     }
 
+    let mut publication_started = false;
     let result = result.and_then(|()| {
         // Every new record is zero on the disk before record zero's run
         // list names it.
@@ -497,11 +498,23 @@ fn grow_io<T: BlockIo + ?Sized>(io: &mut T, old: &MftBitmap) -> Result<(), Error
                     u64::from_le_bytes(record[field.clone()].try_into().expect("eight bytes"));
                 record[field].copy_from_slice(&current.max(new_bitmap_bytes).to_le_bytes());
             }
+            // The updater writes and syncs the primary and its mirror after
+            // this closure. An error from there can leave the new runs live.
+            publication_started = true;
             Ok(())
         })
     });
 
     if let Err(error) = result {
+        if publication_started {
+            if let Err(rollback) =
+                crate::mft_io::restore_mft_record_io(io, MFT_RECORD_NUMBER, &record0)
+            {
+                return Err(error.map_message(|m| {
+                    format!("{m}; could not restore $MFT record zero, so its growth remains allocated: {rollback}")
+                }));
+            }
+        }
         for &(lcn, n) in &taken {
             if let Err(rollback) = crate::bitmap::free_io(io, &volume_bitmap, lcn, n) {
                 return Err(error.map_message(|m| {
@@ -511,10 +524,7 @@ fn grow_io<T: BlockIo + ?Sized>(io: &mut T, old: &MftBitmap) -> Result<(), Error
         }
         return Err(error);
     }
-    // Record zero now owns the new extent. Never free it after this point;
-    // a mirror-sync error is reportable, but rolling back only the cluster
-    // bits would make the live run list point at free space.
-    crate::mft_io::sync_mftmirr_record_io(io, MFT_RECORD_NUMBER)
+    Ok(())
 }
 
 /// Count free MFT record slots in `$MFT:$Bitmap`.
