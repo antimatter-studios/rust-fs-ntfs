@@ -312,9 +312,12 @@ fn ntfs_3g_reads_fragmented_index_growth_and_collapse_with_a_nonresident_bitmap(
         let (ntfs, mut reader) = common::open(img);
         let ordered = common::list_names(&ntfs, &mut reader, "/d");
         assert!(ordered == expected, "tree key order disagrees {stage}");
-        for (name, payload) in expected.iter().zip(&payloads) {
+        // Check the empty files too. The Windows manifest describes every
+        // listed file, so both readers must grade the same set of contents.
+        for (i, name) in expected.iter().enumerate() {
+            let payload = payloads.get(i).map_or(&[][..], Vec::as_slice);
             let out = ntfs_3g("ntfscat", &[img, &format!("/d/{name}")]);
-            assert!(out.stdout == *payload, "ntfs-3g content of {name} {stage}");
+            assert!(out.stdout == payload, "ntfs-3g content of {name} {stage}");
         }
         (index, allocated.len())
     };
