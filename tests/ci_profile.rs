@@ -861,20 +861,24 @@ fn ci_ok_covers_every_gating_job_and_preserves_windows_filter() {
             .and_then(Yaml::as_str),
         Some("${{ steps.code.outputs.code }}")
     );
-    assert_eq!(
-        needs(job("validate-mkfs-windows-run")),
-        ["changes", "validate-mkfs-windows-run-gate"]
-    );
-    assert!(field(job("validate-mkfs-windows-run"), "if")
-        .and_then(Yaml::as_str)
-        .is_some_and(|condition| condition.contains("needs.changes.outputs.mkfs == 'true'")));
+    for shard in ["validate-mkfs-windows-run", "validate-mkfs-windows-matrix"] {
+        assert_eq!(
+            needs(job(shard)),
+            ["changes".to_string(), format!("{shard}-gate")]
+        );
+        assert!(field(job(shard), "if")
+            .and_then(Yaml::as_str)
+            .is_some_and(|condition| condition.contains("needs.changes.outputs.mkfs == 'true'")));
+    }
+    let windows_needs = [
+        "changes",
+        "validate-mkfs-windows-run",
+        "validate-mkfs-windows-matrix",
+    ];
+    assert_eq!(needs(job("validate-mkfs-windows-gate")), windows_needs);
     assert_eq!(
         needs(job("validate-mkfs-windows")),
-        [
-            "changes",
-            "validate-mkfs-windows-run",
-            "validate-mkfs-windows-gate"
-        ]
+        [windows_needs.as_slice(), &["validate-mkfs-windows-gate"]].concat()
     );
     assert_eq!(
         field(job("validate-mkfs-windows"), "if").and_then(Yaml::as_str),

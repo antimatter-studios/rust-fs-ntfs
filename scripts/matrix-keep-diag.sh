@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # matrix-keep-diag.sh keep          -- carry the last group's diagnostics aside
-# matrix-keep-diag.sh seal STATUS   -- make what is about to be uploaded fit
+# matrix-keep-diag.sh seal STATUS   -- check a job's diagnostics and report its totals
+# matrix-keep-diag.sh check-combined -- apply the budget and floor across both jobs
 #
 # The harness runner removes test-diagnostics/matrix/ when a run starts, and
 # the Windows ops write their evidence to the VM, so a job of many run-matrix.sh
@@ -20,6 +21,8 @@
 # and with STATUS `success` it fails unless every scenario kept its step output
 # and, where a step ran on the VM, its VM report. A green run is then proof of
 # what it kept. A failed run stops early, so a partial artifact is what it has.
+# The Windows aggregate checks the original total byte budget and distinct
+# scenario floor using the successful seals from both jobs.
 #
 # Neither says anything about a scenario: run-matrix.sh ignores what `keep`
 # returns, and the job reads `seal` as a verdict of its own.
@@ -43,7 +46,7 @@ MAX_BYTES=6000000
 # image in test-matrix.json is 32 MiB, so this cannot catch a report and does
 # catch an image under any name.
 MAX_FILE_BYTES=4194304
-# Distinct scenarios the job's filters select from test-matrix.json, measured
+# Distinct scenarios the Windows jobs select from test-matrix.json, measured
 # at 64d52604: 27 filters, 66 runs, 65 scenarios. A group that was lost leaves no
 # failure to read, only fewer scenarios. Raise it with the matrix.
 MIN_SCENARIOS=65
@@ -67,6 +70,34 @@ keep() {
     printf '%s\n' "$fetched" > "$MATRIX/fetch.txt"
     mv "$MATRIX" "$dest" || return 1
     echo "[run-matrix] kept the last group as ${dest#"$REPO"/}: ${fetched##*$'\n'}"
+}
+
+check_budget() {
+    local bytes="$1"
+    if [ "$bytes" -gt "$MAX_BYTES" ]; then
+        echo "::error::the diagnostics are $bytes bytes, over the budget of $MAX_BYTES in scripts/matrix-keep-diag.sh"
+        return 1
+    fi
+}
+
+check_combined() {
+    local run_bytes="$1" matrix_bytes="$2" run_names="$3" matrix_names="$4"
+    if ! [[ "$run_bytes" =~ ^(0|[1-9][0-9]{0,6})$ && "$matrix_bytes" =~ ^(0|[1-9][0-9]{0,6})$ &&
+            -n "$run_names" && -n "$matrix_names" ]]; then
+        echo '::error::a required Windows job did not report its diagnostic byte count and scenarios'
+        return 1
+    fi
+
+    local bytes=$((run_bytes + matrix_bytes)) count bad=0
+    echo "combined diagnostics: $bytes bytes, budget $MAX_BYTES"
+    check_budget "$bytes" || bad=1
+    count="$(printf '%s\n' "$run_names" "$matrix_names" | tr ' ' '\n' | sort -u | awk 'NF { n++ } END { print n+0 }')"
+    echo "combined diagnostics: $count distinct scenario(s) kept, floor $MIN_SCENARIOS"
+    if [ "$count" -lt "$MIN_SCENARIOS" ]; then
+        echo "::error::the Windows jobs kept $count distinct scenarios, below the floor of $MIN_SCENARIOS"
+        bad=1
+    fi
+    [ "$bad" -eq 0 ]
 }
 
 seal() {
@@ -96,10 +127,7 @@ seal() {
     bytes="$(find "${trees[@]}" -type f -exec cat {} + | wc -c | tr -d ' ')"
     files="$(find "${trees[@]}" -type f | wc -l | tr -d ' ')"
     echo "diagnostics: $bytes bytes in $files file(s), budget $MAX_BYTES"
-    if [ "$bytes" -gt "$MAX_BYTES" ]; then
-        echo "::error::the diagnostics are $bytes bytes, over the budget of $MAX_BYTES in scripts/matrix-keep-diag.sh"
-        bad=1
-    fi
+    check_budget "$bytes" || bad=1
 
     if [ "$status" = success ]; then
         local recipe dir name names=""
@@ -118,12 +146,13 @@ seal() {
                 bad=1
             fi
         done < <(find "${trees[@]}" -type f -name recipe.json)
-        local count
-        count="$(printf '%s' "$names" | sort -u | grep -c .)"
-        echo "diagnostics: $count scenario(s) kept, floor $MIN_SCENARIOS"
-        if [ "$count" -lt "$MIN_SCENARIOS" ]; then
-            echo "::error::a green job kept $count scenario(s), below the floor of $MIN_SCENARIOS in scripts/matrix-keep-diag.sh"
+        names="$(printf '%s' "$names" | sort -u | paste -sd ' ' -)"
+        if [ -z "$names" ]; then
+            echo '::error::a green Windows job kept no scenario diagnostics'
             bad=1
+        fi
+        if [ "$bad" -eq 0 ]; then
+            printf 'bytes=%s\nscenarios=%s\n' "$bytes" "$names" >> "${GITHUB_OUTPUT:?GITHUB_OUTPUT is required}" || bad=1
         fi
     fi
     [ "$bad" -eq 0 ]
@@ -135,8 +164,12 @@ case "${1:-}" in
         shift
         seal "$@"
         ;;
+    check-combined)
+        shift
+        check_combined "$@"
+        ;;
     *)
-        echo "usage: matrix-keep-diag.sh keep | seal JOB_STATUS" >&2
+        echo "usage: matrix-keep-diag.sh keep | seal JOB_STATUS | check-combined RUN_BYTES MATRIX_BYTES RUN_SCENARIOS MATRIX_SCENARIOS" >&2
         exit 2
         ;;
 esac

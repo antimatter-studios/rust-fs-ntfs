@@ -129,7 +129,8 @@ assert picked(ci, "test-linux-x64-gate") == ["linux-x64"], "the x86_64 job runs 
 assert picked(ci, "test-linux-arm64-gate") == ["linux-arm64"], "the ARM job stays native ARM"
 for gate in ("test-linux-x64-gate", "test-linux-arm64-gate"):
     assert set(ci[gate]["outputs"]) == {"runner"}, gate
-for job in ("windows-native-read-fixtures", "windows-4kn-fixture", "op-sequence-chkdsk", "validate-mkfs-windows-run"):
+for job in ("windows-native-read-fixtures", "windows-4kn-fixture", "op-sequence-chkdsk",
+            "validate-mkfs-windows-run", "validate-mkfs-windows-matrix"):
     assert picked(ci, f"{job}-gate") == ["windows-x64"], job
 for job in ("integration", "cli", "kernel"):
     assert picked(ci, f"{job}-gate") == ["linux-x64-kvm"], job

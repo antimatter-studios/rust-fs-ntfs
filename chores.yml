@@ -183,11 +183,12 @@ tasks:
         --not-covered "changes: GitHub event and diff classification"
         --not-covered "ci-ok: GitHub job aggregation"
         --not-covered "test-linux-arm64: native arm64 tiers require an arm64 Linux host"
-        --not-covered "validate-mkfs-windows: verdict over the Windows matrix job"
+        --not-covered "validate-mkfs-windows: verdict over both Windows matrix jobs"
         --not-covered "op-sequence-chkdsk: Windows chkdsk grading requires Windows"
         --not-covered "windows-native-read-fixtures: Windows-authored fixtures require Windows"
         --not-covered "windows-4kn-fixture: Windows 4Kn fixtures require Windows"
         --not-covered "validate-mkfs-windows-run: the Windows matrix requires Windows"
+        --not-covered "validate-mkfs-windows-matrix: the Windows matrix requires Windows"
         --not-covered "cargo-cache: GitHub cache seeding, which builds but runs no test"
         dependencies lint clippy test:logfile-oracle test:scripts test:pwsh-scripts test:unit
         test:repair-journal test:mkfs test:repair-plan-copy test:op-sequence-models

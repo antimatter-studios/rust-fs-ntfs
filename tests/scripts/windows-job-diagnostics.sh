@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# A green `Windows chkdsk execution` job has to keep what every scenario said
+# The Windows chkdsk jobs have to keep what every scenario said
 # (#1245). The harness runner removes test-diagnostics/matrix/ at the start of
 # every run, and the Windows ops write their evidence to the VM, so a job of
 # many run-matrix.sh steps keeps only what is carried out of the way first.
 #
-# This reads ci.yml as data and runs the job's own bash steps, in the job's
+# This reads ci.yml as data and runs each job's own bash steps, in the job's
 # order and under the job's own `if:`, in a sandbox: the real run-matrix.sh and
 # the real diagnostics scripts, over a stand-in harness that replaces
 # test-diagnostics/matrix/ as the runner does and a stand-in scp over a stand-in
@@ -49,73 +49,84 @@ def fail(message):
     print(f"FAIL {message}")
 
 
-job = yaml.safe_load(open(f"{root}/.github/workflows/ci.yml", encoding="utf-8"))["jobs"][
-    "validate-mkfs-windows-run"
-]
-steps = job["steps"]
-job_env = job.get("env") or {}
-keep = job_env.get("MATRIX_KEEP_DIAG")
+jobs = yaml.safe_load(open(f"{root}/.github/workflows/ci.yml", encoding="utf-8"))["jobs"]
+run_job_id = "validate-mkfs-windows-run"
+matrix_job_id = "validate-mkfs-windows-matrix"
 
-TOUCHES = ("run-matrix.sh", "matrix-fetch-diag.sh", "matrix-keep-diag.sh", "quota-enforce.txt")
-bash_steps = [
-    s for s in steps if s.get("shell") == "bash" and any(t in s.get("run", "") for t in TOUCHES)
-]
-matrix_steps = [s for s in bash_steps if "run-matrix.sh" in s["run"]]
-upload = next(
-    (
-        s
-        for s in steps
-        if "upload-artifact" in s.get("uses", "")
-        and s.get("with", {}).get("name", "").startswith("ntfs-windows-diag")
-    ),
-    None,
-)
-seal = next((s for s in bash_steps if "matrix-keep-diag.sh seal" in s["run"]), None)
 
-# The job, as data.
-if not matrix_steps:
-    fail("the job has no run-matrix.sh step, so this test reads nothing")
-if not keep:
-    fail("the job does not set MATRIX_KEEP_DIAG, so each run-matrix.sh step replaces the last")
-elif not str(keep).startswith("test-diagnostics/"):
-    fail(f"MATRIX_KEEP_DIAG is {keep!r}, outside test-diagnostics/")
-for s in steps:
-    if "MATRIX_KEEP_DIAG" in (s.get("env") or {}):
-        fail(f"step {s.get('name')!r} overrides MATRIX_KEEP_DIAG")
-    if "run-tests.sh" in s.get("run", ""):
-        fail(f"step {s.get('name')!r} runs the harness past run-matrix.sh")
-    if keep and str(keep) in s.get("run", ""):
-        fail(f"step {s.get('name')!r} touches the kept groups by name")
-if upload is None:
-    fail("the job has no diagnostics upload")
-else:
-    paths = upload["with"]["path"].split()
-    if "always()" not in str(upload.get("if", "")):
-        fail("the diagnostics upload does not run whatever the job did")
-    if "test-diagnostics/matrix/" not in paths:
-        fail("the upload omits the last group, test-diagnostics/matrix/")
-    if keep and f"{keep}/" not in paths:
-        fail(f"the upload omits the kept groups, {keep}/")
-    if not {"!**/*.img*", "!**/*.vhd*"} <= set(paths):
-        fail("the upload does not exclude disk images by name")
-    if "retention-days" not in upload["with"]:
-        fail("the upload has no retention bound")
-    if steps.index(upload) < max(steps.index(s) for s in bash_steps):
-        fail("a matrix step runs after the diagnostics upload, so the upload cannot hold it")
-if seal is None:
-    fail("no step holds the artifact to its size and to no disk image before the upload")
-else:
-    if "always()" not in str(seal.get("if", "")):
-        fail("the seal step does not run whatever the job did")
-    if seal.get("continue-on-error") is not True or not seal.get("id"):
-        fail("the seal step can stop the upload: it needs continue-on-error and an id")
-    if upload is not None and steps.index(seal) > steps.index(upload):
-        fail("the seal step runs after the upload, so an image would already have left")
-    gate = next((s for s in steps if s.get("name", "").startswith("Fail the job")), {})
-    if seal.get("id") and f"steps.{seal['id']}.outcome" not in str(gate.get("if", "")):
-        fail("the job's final gate does not read the seal step's verdict")
-if any(s.get("with", {}).get("name") == "ntfs-quota-enforce-measurement" for s in steps):
-    fail("ntfs-quota-enforce-measurement is a second upload beside the job's diagnostics")
+def inspect_job(job):
+    steps = job["steps"]
+    keep = (job.get("env") or {}).get("MATRIX_KEEP_DIAG")
+
+    touches = ("run-matrix.sh", "matrix-fetch-diag.sh", "matrix-keep-diag.sh", "quota-enforce.txt")
+    bash_steps = [
+        s for s in steps if s.get("shell") == "bash" and any(t in s.get("run", "") for t in touches)
+    ]
+    matrix_steps = [s for s in bash_steps if "run-matrix.sh" in s["run"]]
+    upload = next(
+        (
+            s
+            for s in steps
+            if "upload-artifact" in s.get("uses", "")
+            and s.get("with", {}).get("name", "").startswith("ntfs-windows-diag")
+        ),
+        None,
+    )
+    seal = next((s for s in bash_steps if "matrix-keep-diag.sh seal" in s["run"]), None)
+
+    # The job, as data.
+    if not matrix_steps:
+        fail("the job has no run-matrix.sh step, so this test reads nothing")
+    if not keep:
+        fail("the job does not set MATRIX_KEEP_DIAG, so each run-matrix.sh step replaces the last")
+    elif not str(keep).startswith("test-diagnostics/"):
+        fail(f"MATRIX_KEEP_DIAG is {keep!r}, outside test-diagnostics/")
+    for s in steps:
+        if "MATRIX_KEEP_DIAG" in (s.get("env") or {}):
+            fail(f"step {s.get('name')!r} overrides MATRIX_KEEP_DIAG")
+        if "run-tests.sh" in s.get("run", ""):
+            fail(f"step {s.get('name')!r} runs the harness past run-matrix.sh")
+        if keep and str(keep) in s.get("run", ""):
+            fail(f"step {s.get('name')!r} touches the kept groups by name")
+    if upload is None:
+        fail("the job has no diagnostics upload")
+    else:
+        paths = upload["with"]["path"].split()
+        if "always()" not in str(upload.get("if", "")):
+            fail("the diagnostics upload does not run whatever the job did")
+        if "test-diagnostics/matrix/" not in paths:
+            fail("the upload omits the last group, test-diagnostics/matrix/")
+        if keep and f"{keep}/" not in paths:
+            fail(f"the upload omits the kept groups, {keep}/")
+        if not {"!**/*.img*", "!**/*.vhd*"} <= set(paths):
+            fail("the upload does not exclude disk images by name")
+        if "retention-days" not in upload["with"]:
+            fail("the upload has no retention bound")
+        if steps.index(upload) < max(steps.index(s) for s in bash_steps):
+            fail("a matrix step runs after the diagnostics upload, so the upload cannot hold it")
+    if seal is None:
+        fail("no step holds the artifact to its size and to no disk image before the upload")
+    else:
+        if "always()" not in str(seal.get("if", "")):
+            fail("the seal step does not run whatever the job did")
+        if seal.get("continue-on-error") is not True or not seal.get("id"):
+            fail("the seal step can stop the upload: it needs continue-on-error and an id")
+        if upload is not None and steps.index(seal) > steps.index(upload):
+            fail("the seal step runs after the upload, so an image would already have left")
+        gate = next((s for s in steps if s.get("name", "").startswith("Fail the job")), {})
+        if seal.get("id") and f"steps.{seal['id']}.outcome" not in str(gate.get("if", "")):
+            fail("the job's final gate does not read the seal step's verdict")
+    if any(s.get("with", {}).get("name") == "ntfs-quota-enforce-measurement" for s in steps):
+        fail("ntfs-quota-enforce-measurement is a second upload beside the job's diagnostics")
+    return bash_steps, matrix_steps, upload, seal
+
+
+job = jobs[run_job_id]
+bash_steps, matrix_steps, upload, seal = inspect_job(job)
+matrix_job = jobs[matrix_job_id]
+other_steps, _, other_upload, _ = inspect_job(matrix_job)
+if upload["with"]["name"] == other_upload["with"]["name"]:
+    fail("the Windows jobs share an artifact name")
 
 STANDIN_HARNESS = r"""
 import json, os, shutil, sys
@@ -222,7 +233,7 @@ def should_run(step, failed, outcomes):
     return True
 
 
-def run_job(name, scenarios=(), **extra):
+def run_job(name, scenarios=(), job=job, bash_steps=bash_steps, **extra):
     """Run the job's matrix steps, with `scenarios` added to the sandbox's matrix.
 
     Returns (sandbox dir, consumer dir, step name -> (outcome, output)).
@@ -235,7 +246,8 @@ def run_job(name, scenarios=(), **extra):
         with open(f"{consumer}/test-matrix.json", "w", encoding="utf-8") as f:
             json.dump(matrix, f)
     env = base_env(box)
-    env.update({k: str(v) for k, v in job_env.items()})
+    env.update({k: str(v) for k, v in job["env"].items()})
+    env["GITHUB_OUTPUT"] = f"{box}/outputs"
     env.update(extra)
     failed = False
     outcomes, results = {}, {}
@@ -267,7 +279,7 @@ def run_job(name, scenarios=(), **extra):
     return box, consumer, results
 
 
-def artifact(consumer):
+def artifact(consumer, upload=upload):
     """The files the job's Upload step would take, by its own include and exclude paths."""
     if upload is None:
         return {}
@@ -303,23 +315,63 @@ def step_named(needle):
     return next((s["name"] for s in bash_steps if needle in s["run"]), None)
 
 
-# ── A green job: every run of every scenario, its step output and its VM report.
-box, consumer, results = run_job("green")
-held = artifact(consumer)
-runs = harness_runs(box)
-if not runs:
-    fail("green job: the stand-in harness never ran")
-for name, (outcome, output) in results.items():
-    if outcome != "success":
-        fail(f"green job: step {name!r} ended {outcome}:\n{output[-600:]}")
-lost_step = [f"{n}:{s}" for n, s in runs if not holds_run(held, s, n, "step-00/stdout.txt")]
-lost_vm = [f"{n}:{s}" for n, s in runs if not holds_run(held, s, n, "vm/report.txt")]
-if lost_step:
-    fail(f"green job: the artifact lost the step output of {len(lost_step)} of {len(runs)} runs, first {lost_step[0]}")
-if lost_vm:
-    fail(f"green job: the artifact holds no VM report for {len(lost_vm)} of {len(runs)} runs, first {lost_vm[0]}")
-if not any(rel.endswith("quota-enforce.txt") for rel in held):
-    fail("green job: the artifact does not hold quota-enforce.txt")
+# ── Each green job keeps every run's step output and its VM report.
+reports = []
+for job_id, workflow_job, commands, artifact_step in (
+    (run_job_id, job, bash_steps, upload),
+    (matrix_job_id, matrix_job, other_steps, other_upload),
+):
+    box, consumer, results = run_job(job_id, job=workflow_job, bash_steps=commands)
+    held = artifact(consumer, artifact_step)
+    runs = harness_runs(box)
+    if not runs:
+        fail(f"{job_id}: the stand-in harness never ran")
+    for name, (outcome, output) in results.items():
+        if outcome != "success":
+            fail(f"{job_id}: step {name!r} ended {outcome}:\n{output[-600:]}")
+    for leaf in ("step-00/stdout.txt", "vm/report.txt"):
+        lost = [f"{n}:{s}" for n, s in runs if not holds_run(held, s, n, leaf)]
+        if lost:
+            fail(f"{job_id}: the artifact lost {leaf} of {len(lost)} runs, first {lost[0]}")
+    if job_id == run_job_id and not any(rel.endswith("quota-enforce.txt") for rel in held):
+        fail("green job: the artifact does not hold quota-enforce.txt")
+
+    with open(f"{box}/outputs", encoding="utf-8") as f:
+        report = dict(line.rstrip("\n").split("=", 1) for line in f)
+    if set(report["scenarios"].split()) != {s for _, s in runs}:
+        fail(f"{job_id}: the seal did not report precisely the run's distinct scenarios")
+    if int(report["bytes"]) != sum(os.stat(path).st_size for path in held.values()):
+        fail(f"{job_id}: the seal reported the wrong byte count")
+    for name in ("bytes", "scenarios"):
+        if workflow_job["outputs"].get(f"diagnostic_{name}") != f"${{{{ steps.seal.outputs.{name} }}}}":
+            fail(f"{job_id}: the aggregate cannot see the diagnostic {name}")
+    reports.append(report)
+
+# The same budget and distinct-scenario floor apply to the sum of both jobs.
+combined = next(step for step in jobs["validate-mkfs-windows"]["steps"]
+                if "matrix-keep-diag.sh check-combined" in step.get("run", ""))
+
+
+def check_combined(run_report, matrix_report, expected=""):
+    env = dict(os.environ)
+    for shard, job_id, report in (("RUN", run_job_id, run_report), ("MATRIX", matrix_job_id, matrix_report)):
+        for name in ("bytes", "scenarios"):
+            key = f"{shard}_{name.upper()}"
+            if combined["env"].get(key) != f"${{{{ needs.{job_id}.outputs.diagnostic_{name} }}}}":
+                fail(f"aggregate: {key} does not read the Windows job's report")
+            env[key] = report[name]
+    result = subprocess.run(["bash", "-eo", "pipefail", "-c", combined["run"]], cwd=root,
+                            env=env, capture_output=True, text=True)
+    if bool(result.returncode) != bool(expected) or expected not in result.stdout:
+        fail(f"combined diagnostics: expected {expected or 'success'}, got {result.stdout}{result.stderr}")
+
+
+check_combined(*reports)
+check_combined(dict(reports[0], bytes="3000000"), dict(reports[1], bytes="3000001"), "over the budget")
+first_64 = sorted(set((reports[0]["scenarios"] + " " + reports[1]["scenarios"]).split()))[:64]
+check_combined(dict(reports[0], scenarios=" ".join(first_64[:33])),
+               dict(reports[1], scenarios=" ".join(first_64[32:])), "below the floor of 65")
+check_combined(reports[0], dict(reports[1], scenarios=""), "did not report")
 
 # ── A scenario in two groups that are both kept: neither run overwrites the
 # other. The job's one scenario that runs twice has its second run in the last
@@ -370,7 +422,7 @@ if seal is not None and results[seal["name"]][0] != "success":
 # scenarios passed: the scenario's step stays green, and the seal step names it.
 LITTER = "win-format-win-quota-mac-write-win-chkdsk"
 REFUSED = "win-format-win-quota-mac-create-win-chkdsk"
-LARGE = "mac-format-mkdir-rmdir-win-chkdsk win-format-win-quota-mac-delete-win-chkdsk mac-format-mac-objid-win-chkdsk"
+LARGE = "win-format-win-quota-mac-delete-win-chkdsk win-format-win-quota-mac-write-win-chkdsk"
 box, consumer, results = run_job("bad", VM_LITTER=LITTER, SCP_REFUSES=REFUSED, VM_LARGE=LARGE)
 held = artifact(consumer)
 if results.get(step_named(LITTER), ("",))[0] != "success":
