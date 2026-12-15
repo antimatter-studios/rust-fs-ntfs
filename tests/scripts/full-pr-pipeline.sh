@@ -94,7 +94,7 @@ def validate(configuration):
         require("pull_request" in triggers, f"{name}: pull_request trigger is missing")
         require(triggers["pull_request"] in (None, "", {}, READY_TYPES), f"{name}: PR trigger must be unfiltered")
         for job_name, job in workflow["jobs"].items():
-            if name == "ci.yml" and job_name in ("box-cache", "box-cache-gate", "cargo-cache", "cargo-cache-gate"):
+            if name == "ci.yml" and job_name in ("cargo-cache", "cargo-cache-gate"):
                 continue
             if name == "slate-oracle.yml" and job_name in ("slate-writes-windows-gate", "slate-writes-windows"):
                 require(job.get("if") == slate_write_gate,

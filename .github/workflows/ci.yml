@@ -73,9 +73,7 @@ permissions:
 #                    and in ci-ok's needs because ci-ok takes its runner from it.
 #
 # `asan` needs no entry: job-level `continue-on-error:` is what makes it
-# advisory, and that already says so where the checker reads it. `box-cache`
-# and `box-cache-gate` are main-only and outside the merge path, so neither is
-# in ci-ok's needs and the checker does not ask for them to be named.
+# advisory, and that already says so where the checker reads it.
 env:
   # Every package install runs through core's one script, with the
   # escalation this runner needs.
@@ -3504,80 +3502,6 @@ jobs:
         if: always()
         shell: bash
         run: scripts/job-memory.sh report 4096
-  box-cache-gate:
-    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (github.event_name == 'push' && github.ref == 'refs/heads/main')
-    runs-on: antimatter-vps-gate
-    timeout-minutes: 1
-    outputs:
-      runner: ${{ steps.pick.outputs.runner }}
-    steps:
-      - id: pick
-        run: runner-gate pick linux-x64-kvm
-
-  box-cache:
-    name: pinned Vagrant box cache on main
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: box-cache-gate
-    runs-on: ${{ needs.box-cache-gate.outputs.runner }}
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      # Every job has 4 GiB, guest included (#855): sampled from here on.
-      - name: Sample the memory the job holds
-        shell: bash
-        run: scripts/job-memory.sh start
-      - name: Install chore
-        uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
-        if: runner.os != 'Windows'
-      - name: chore siblings
-        run: |
-          chore siblings
-      - name: C toolchain for the gated runner
-        # Only a self-hosted Linux runner lacks it; the hosted image has it.
-        run: |
-          if [ "$RUNNER_OS" = Linux ] && [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
-            bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
-          fi
-      - name: Pinned box cache key
-        id: vm-host
-        run: echo "box-cache-key=$(bash ../fs-linux-test-harness/scripts/ci-setup-linux.sh --box-cache-key)" >> "$GITHUB_OUTPUT"
-      - name: Cache the Vagrant box
-        id: box
-        uses: actions/cache@v4
-        with:
-          path: ~/.vagrant.d/boxes
-          key: ${{ steps.vm-host.outputs.box-cache-key }}
-      - name: Upstream virtiofsd 1.14.0
-        if: steps.box.outputs.cache-hit != 'true'
-        # Ubuntu 24.04 packages virtiofsd 1.10.0, which never answers a
-        # non-UTF-8 xattr name (fs-linux-test-harness #274), and the harness's
-        # ci-setup-linux.sh no longer installs it. The tag must match
-        # LINUX_HARNESS_REF in chores.yml.
-        uses: antimatter-studios/fs-linux-test-harness/.github/actions/install-virtiofsd@latest
-      - name: KVM, QEMU, virtiofsd and Vagrant
-        if: steps.box.outputs.cache-hit != 'true'
-        run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
-      - name: Fetch the pinned box without booting a VM
-        if: steps.box.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          # The harness pins each guest's box in a map, read here the way its
-          # ci-setup-linux.sh --box-cache-key reads it, so the box fetched is
-          # the one the cache key names. This repository's [vm] names no
-          # guest, so it boots debian-12.
-          vagrantfile=../fs-linux-test-harness/vagrant/Vagrantfile
-          pin="$(grep -E '^ *"debian-12" => \["cloud-image/' "$vagrantfile" | head -1)"
-          box="$(sed -n 's/.*=> \["\(cloud-image[^"]*\)", "\([^"]*\)"\].*/\1/p' <<<"$pin")"
-          box_version="$(sed -n 's/.*=> \["\(cloud-image[^"]*\)", "\([^"]*\)"\].*/\2/p' <<<"$pin")"
-          test -n "$box"
-          test -n "$box_version"
-          vagrant box add "$box" --box-version "$box_version" --provider libvirt --architecture amd64
-
-      - name: Memory the job held
-        if: always()
-        shell: bash
-        run: scripts/job-memory.sh report 4096
   kernel-gate:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -3602,6 +3526,7 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: "0"
+      FLTH_ENGINE: qemu
       # 1536 MiB is what the job's 3072 MiB QEMU budget (harness #354) admits
       # beside the runner's 1024 MiB, and what the kernel tests run in.
       FLTH_SHARED_MEMORY: 1536M
@@ -3628,14 +3553,8 @@ jobs:
         # ci-setup-linux.sh no longer installs it. The tag must match
         # LINUX_HARNESS_REF in chores.yml.
         uses: antimatter-studios/fs-linux-test-harness/.github/actions/install-virtiofsd@latest
-      - name: KVM, QEMU, virtiofsd and Vagrant
-        id: vm-host
+      - name: Set up KVM and QEMU
         run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
-      - name: Cache the Vagrant box
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.vagrant.d/boxes
-          key: ${{ steps.vm-host.outputs.box-cache-key }}
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
         with:

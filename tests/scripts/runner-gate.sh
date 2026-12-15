@@ -131,7 +131,7 @@ for gate in ("test-linux-x64-gate", "test-linux-arm64-gate"):
     assert set(ci[gate]["outputs"]) == {"runner"}, gate
 for job in ("windows-native-read-fixtures", "windows-4kn-fixture", "op-sequence-chkdsk", "validate-mkfs-windows-run"):
     assert picked(ci, f"{job}-gate") == ["windows-x64"], job
-for job in ("integration", "cli", "kernel", "box-cache"):
+for job in ("integration", "cli", "kernel"):
     assert picked(ci, f"{job}-gate") == ["linux-x64-kvm"], job
 for job in ("changes", "interrupted-bootstrap", "python-abi", "readonly-file-name", "darwin-cross", "asan", "semver"):
     assert picked(ci, f"{job}-gate") == ["linux-x64"], job

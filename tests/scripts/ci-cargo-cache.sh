@@ -9,7 +9,7 @@
 #   - only the main-only `cargo-cache` job saves a Cargo cache;
 #   - every other job restores, with the same paths and the same key;
 #   - `cargo-cache` removes this crate's own artifacts before it saves;
-#   - the kernel job restores the Vagrant box that `box-cache` saves;
+#   - the kernel job restores Cargo's registry and Git dependencies;
 #   - no job runs one identical step twice.
 set -euo pipefail
 
@@ -100,10 +100,10 @@ def validate(jobs):
     require(all(i < saves[0] for i, _ in cleans), "cargo-cache must clean before it saves")
     require("cargo-cache" not in jobs["ci-ok"]["needs"], "cargo-cache must not lengthen the queue")
 
-    box = [s for s in jobs["kernel"]["steps"]
-           if "~/.vagrant.d/boxes" in paths(s)]
-    require(len(box) == 1 and action(box[0]) == "actions/cache/restore",
-            "kernel restores the Vagrant box and leaves saving to box-cache")
+    kernel_cache = [s for s in jobs["kernel"]["steps"] if action(s).startswith("actions/cache")]
+    require(len(kernel_cache) == 1 and action(kernel_cache[0]) == "actions/cache/restore"
+            and paths(kernel_cache[0]) == PATHS[:2],
+            "kernel restores only the Cargo registry and Git dependencies")
 
 
 validate(jobs)
