@@ -1213,4 +1213,22 @@ fn windows_authored_descriptors_round_trip_through_owned_parts() {
     let edited = parts.encode();
     assert_ne!(edited, bytes);
     assert_eq!(windows_sddl(&edited), "D:(A;;FA;;;WD)");
+
+    // Two independently readable SIDs overlap at different offsets. Their
+    // normalization can move either SID, while only the marker is EOF data.
+    let tail = [0x93, 0x7e, 0x11];
+    let mut overlapping = vec![0; 36];
+    overlapping[0] = 1;
+    overlapping[2..4].copy_from_slice(&0x8000u16.to_le_bytes());
+    overlapping[4..8].copy_from_slice(&24u32.to_le_bytes());
+    overlapping[8..12].copy_from_slice(&20u32.to_le_bytes());
+    overlapping[20..24].copy_from_slice(&[1, 1, 0, 0]);
+    overlapping[24..32].copy_from_slice(&[1, 1, 0, 0, 0, 0, 0, 5]);
+    overlapping[32..36].copy_from_slice(&42u32.to_le_bytes());
+    overlapping.extend_from_slice(&tail);
+    let parts = DescriptorParts::from_descriptor(&SecurityDescriptor::parse(&overlapping).unwrap());
+    assert_eq!(parts.tail, tail, "only bytes after both SIDs belong to EOF");
+    let rebuilt = parts.encode();
+    assert_eq!(&rebuilt[44..], tail);
+    assert_eq!(windows_sddl(&rebuilt), windows_sddl(&overlapping));
 }

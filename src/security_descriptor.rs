@@ -950,6 +950,26 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_sids_leave_only_the_bytes_after_both_in_the_tail() {
+        let mut b = descriptor();
+        b.resize(36, 0);
+        b[24..32].copy_from_slice(&[1, 1, 0, 0, 0, 0, 0, 5]);
+        b[4..8].copy_from_slice(&24u32.to_le_bytes());
+        b[8..12].copy_from_slice(&20u32.to_le_bytes());
+        b[32..36].copy_from_slice(&42u32.to_le_bytes());
+        let tail = [0x93, 0x7e, 0x11];
+        b.extend_from_slice(&tail);
+
+        let parts = DescriptorParts::from_descriptor(&SecurityDescriptor::parse(&b).unwrap());
+        assert_eq!(parts.tail, tail);
+        let rebuilt = parts.encode();
+        let decoded = SecurityDescriptor::parse(&rebuilt).unwrap();
+        assert_eq!(decoded.owner.unwrap().as_bytes(), &b[24..36]);
+        assert_eq!(decoded.group.unwrap().as_bytes(), &b[20..32]);
+        assert_eq!(&rebuilt[44..], tail);
+    }
+
+    #[test]
     fn ace_extending_past_declared_acl_size_is_an_error() {
         // DACL at 32: AclSize 8, AceCount 1, but the ACE claims 16 bytes at 40.
         let mut b = descriptor();
