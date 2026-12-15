@@ -786,13 +786,11 @@ pub(super) fn ntfs_error(path: &str, e: Error) -> CliError {
     CliError::failed(format!("{path}: {e}"))
 }
 
-/// A reading verb's error resolving its path: a path that is not there is
+/// An error resolving a path for a reading verb or `write`: a missing path is
 /// the CLI contract's `not_found` kind, still exit 1, which a script
 /// matches whatever the message says; every other error is
 /// [`ntfs_error`]'s. Only path resolution maps this way, so metadata that
-/// turns out missing part-way through a read is not taken for a missing path.
-/// [`write`] reports through it too, because a parent that is not there is
-/// the same missing path and keeps its exit 1.
+/// turns out missing after lookup retains its ordinary error.
 pub(super) fn read_error(path: &str, e: Error) -> CliError {
     match e.kind() {
         Kind::NotFound => CliError::not_found(format!("{path}: {e}")),
@@ -1860,7 +1858,9 @@ fn edit<T>(
     what: &str,
     edit: impl FnOnce(&mut Device) -> Result<T, Error>,
 ) -> Result<T, CliError> {
-    edit_reporting(target, offset, what, ntfs_error, edit)
+    edit_reporting(target, offset, what, |dev| {
+        edit(dev).map_err(|e| ntfs_error(what, e))
+    })
 }
 
 /// [`edit`] for a namespace verb: a refusal the volume's state gives the
@@ -1871,18 +1871,19 @@ fn edit_namespace<T>(
     what: &str,
     edit: impl FnOnce(&mut Device) -> Result<T, Error>,
 ) -> Result<T, CliError> {
-    edit_reporting(target, offset, what, state_error, edit)
+    edit_reporting(target, offset, what, |dev| {
+        edit(dev).map_err(|e| state_error(what, e))
+    })
 }
 
 fn edit_reporting<T>(
     target: &OsString,
     offset: u64,
     what: &str,
-    report: fn(&str, Error) -> CliError,
-    edit: impl FnOnce(&mut Device) -> Result<T, Error>,
+    edit: impl FnOnce(&mut Device) -> Result<T, CliError>,
 ) -> Result<T, CliError> {
     let (mut dev, _) = device::mount(target, offset, true)?;
-    let done = prepared_reporting(&mut dev, what, report, edit)?;
+    let done = prepared_reporting(&mut dev, what, edit)?;
     fs_ntfs::block_io::BlockIo::sync(&mut dev)
         .map_err(|e| CliError::failed(format!("{what}: {e}")))?;
     Ok(done)
@@ -1895,7 +1896,7 @@ pub(super) fn prepared<D: BlockIo, T>(
     what: &str,
     edit: impl FnOnce(&mut D) -> Result<T, Error>,
 ) -> Result<T, CliError> {
-    prepared_reporting(dev, what, ntfs_error, edit)
+    prepared_reporting(dev, what, |dev| edit(dev).map_err(|e| ntfs_error(what, e)))
 }
 
 /// [`prepared`] for a namespace verb: a refusal the volume's state gives
@@ -1906,14 +1907,13 @@ fn prepared_namespace<D: BlockIo, T>(
     what: &str,
     edit: impl FnOnce(&mut D) -> Result<T, Error>,
 ) -> Result<T, CliError> {
-    prepared_reporting(dev, what, state_error, edit)
+    prepared_reporting(dev, what, |dev| edit(dev).map_err(|e| state_error(what, e)))
 }
 
 fn prepared_reporting<D: BlockIo, T>(
     dev: &mut D,
     what: &str,
-    report: fn(&str, Error) -> CliError,
-    edit: impl FnOnce(&mut D) -> Result<T, Error>,
+    edit: impl FnOnce(&mut D) -> Result<T, CliError>,
 ) -> Result<T, CliError> {
     fs_ntfs::fsck::prepare_rw_mount_io(dev)
         .map_err(|e| CliError::failed(format!("{what}: {e}")))?;
@@ -1921,7 +1921,7 @@ fn prepared_reporting<D: BlockIo, T>(
         .map_err(|e| CliError::failed(format!("{what}: upgrade the volume version: {e}")))?;
     fs_ntfs::fsck::retire_usn_journal_io(dev)
         .map_err(|e| CliError::failed(format!("{what}: retire the change journal: {e}")))?;
-    edit(dev).map_err(|e| report(what, e))
+    edit(dev)
 }
 
 /// Create or replace a regular file with everything on stdin. The whole
@@ -1935,23 +1935,30 @@ fn write(target: &OsString, offset: u64, path: &str) -> Result<Outcome, CliError
     let mut data = Vec::new();
     std::io::Read::read_to_end(&mut std::io::stdin().lock(), &mut data)
         .map_err(|e| CliError::failed(format!("read stdin: {e}")))?;
-    let (created, size) = edit_reporting(target, offset, path, read_error, |dev| {
+    let write_error = |e| ntfs_error(path, e);
+    let (created, size) = edit_reporting(target, offset, path, |dev| {
         let created = match read::resolve_path(dev, path) {
             Ok(record) => {
-                if read::read_stat(dev, record)?.is_dir {
-                    return Err(Error::is_directory("is a directory"));
+                if read::read_stat(dev, record).map_err(write_error)?.is_dir {
+                    return Err(write_error(Error::is_directory("is a directory")));
                 }
                 false
             }
             Err(e) if e.kind() == Kind::NotFound => {
-                let parent_record = read::resolve_path(dev, &parent)?;
-                if !read::read_stat(dev, parent_record)?.is_dir {
-                    return Err(Error::not_directory(format!("{parent} is not a directory")));
+                let parent_record =
+                    read::resolve_path(dev, &parent).map_err(|e| read_error(path, e))?;
+                if !read::read_stat(dev, parent_record)
+                    .map_err(write_error)?
+                    .is_dir
+                {
+                    return Err(write_error(Error::not_directory(format!(
+                        "{parent} is not a directory"
+                    ))));
                 }
-                fs_ntfs::write::create_file_io(dev, &parent, name)?;
+                fs_ntfs::write::create_file_io(dev, &parent, name).map_err(write_error)?;
                 true
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(write_error(e)),
         };
         let size = match fs_ntfs::write::replace_file_contents_io(dev, path, &data) {
             Ok(size) => size,
@@ -1961,14 +1968,15 @@ fn write(target: &OsString, offset: u64, path: &str) -> Result<Outcome, CliError
             Err(e) if created => {
                 let undone = fs_ntfs::write::unlink_io(dev, path)
                     .and_then(|()| Ok(fs_ntfs::block_io::BlockIo::sync(dev)?));
-                return Err(match undone {
+                let error = match undone {
                     Ok(()) => e.map_message(|m| format!("{m} (the new file was removed again)")),
                     Err(u) => {
                         e.map_message(|m| format!("{m}; and removing the new file failed: {u}"))
                     }
-                });
+                };
+                return Err(write_error(error));
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(write_error(e)),
         };
         Ok((created, size))
     })?;
