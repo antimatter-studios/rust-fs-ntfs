@@ -1,0 +1,51 @@
+name: Cargo registry cache
+
+# The QEMU kernel job only restores downloads. It needs a cache with the same
+# paths, separate from the archive that includes compiled dependencies.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-registry-cache-gate:
+    runs-on: antimatter-vps-gate
+    timeout-minutes: 1
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+    steps:
+      - id: pick
+        run: runner-gate pick linux-x64
+
+  cargo-registry-cache:
+    needs: cargo-registry-cache-gate
+    runs-on: ${{ needs.cargo-registry-cache-gate.outputs.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sample the memory the job holds
+        run: scripts/job-memory.sh start
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95.0"
+      - uses: actions/cache/restore@v4
+        id: registry
+        with:
+          path: &registry_paths |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: &registry_key cargo-registry-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: cargo-registry-${{ runner.os }}-${{ runner.arch }}-
+      - name: Fetch dependencies for the kernel runner
+        if: steps.registry.outputs.cache-hit != 'true'
+        run: cargo fetch --locked --target x86_64-unknown-linux-gnu
+      - uses: actions/cache/save@v4
+        if: steps.registry.outputs.cache-hit != 'true'
+        with:
+          path: *registry_paths
+          key: *registry_key
+      - name: Memory the job held
+        if: always()
+        run: scripts/job-memory.sh report 4096
