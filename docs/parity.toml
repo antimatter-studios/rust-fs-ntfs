@@ -133,10 +133,10 @@ evidence = [
   "Directories: `$INDEX_ROOT` and `$INDEX_ALLOCATION`, looked up by B+tree descent",
   "Directories past `$INDEX_ROOT`: entries added and removed, index blocks split",
   "A directory index leaf that a removal or a rename empties is refilled",
-  "A directory whose index bitmap outgrows its MFT record",
+  "Directory index growth that needs a larger resident bitmap",
 ]
 crash = "none yet: index splits are not journaled"
-note = "A non-resident $Bitmap:$I30 is refused when an insert needs a new block."
+note = "A nonresident $Bitmap:$I30 can grow within the existing allocation of a single extent. Growth beyond that allocation is refused."
 
 [[row]]
 capability = "Derived ObjId/Reparse index edits and their spilled-index cases"

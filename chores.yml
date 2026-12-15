@@ -192,7 +192,8 @@ tasks:
         --not-covered "cargo-cache: GitHub cache seeding, which builds but runs no test"
         dependencies lint clippy test:logfile-oracle test:scripts test:pwsh-scripts test:unit
         test:repair-journal test:mkfs test:repair-plan-copy test:op-sequence-models
-        test:op-sequence-oracle check:op-sequence-samples test:unit:debug build:darwin-cross
+        test:op-sequence-oracle test:directory-growth test:single-directory-growth
+        check:op-sequence-samples test:unit:debug build:darwin-cross
         test:readonly-file-name test:python-abi test:python-volume-info-windows
         test:interrupted-bootstrap test:ignored test:suite test:integration-oracles test:asan
         test:kernel test:staged-cli test:cli:host test:cli:oracle check:semver
@@ -875,6 +876,44 @@ tasks:
     deps: [siblings:gate]
     cmds:
       - bash scripts/test-op-sequence-oracle.sh
+
+  test:directory-growth:
+    desc: Grade fragmented directory growth and collapse with ntfs-3g
+    deps: [siblings:gate]
+    env:
+      NTFS_DIRECTORY_GROWTH_CAPTURE: tmp/directory-growth
+    cmds:
+      - |
+        set -e
+        test_name=directory_growth_independent_reader::ntfs_3g_reads_fragmented_index_growth_and_collapse_with_a_nonresident_bitmap
+        read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
+        bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
+          directory-growth directory-growth "$lines" "$bytes" -- \
+          cargo test --profile test-opt --locked --test main "$test_name" -- --exact
+        grep -Fxq "test $test_name ... ok" tmp/logs/directory-growth.log
+        for stage in grown collapsed; do
+          for suffix in img sha256 tsv; do
+            test -s "$NTFS_DIRECTORY_GROWTH_CAPTURE/$stage.$suffix"
+          done
+        done
+
+  test:single-directory-growth:
+    desc: Replay the /c/1522 regression with ntfs-3g
+    deps: [siblings:gate]
+    env:
+      NTFS_DIRECTORY_GROWTH_CAPTURE: tmp/directory-growth
+    cmds:
+      - |
+        set -e
+        test_name=directory_growth_independent_reader::ntfs_3g_reads_the_single_directory_from_the_1522_regression
+        read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
+        bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
+          single-directory-growth single-directory-growth "$lines" "$bytes" -- \
+          cargo test --profile test-opt --locked --test main "$test_name" -- --exact
+        grep -Fxq "test $test_name ... ok" tmp/logs/single-directory-growth.log
+        for suffix in img sha256 tsv; do
+          test -s "$NTFS_DIRECTORY_GROWTH_CAPTURE/single-directory.$suffix"
+        done
 
   test:kernel:
     desc: "The kernel oracle: Linux's ntfs3 mounts what this crate wrote, in the fs-linux-test-harness VM, and this crate reads what ntfs3 wrote"
