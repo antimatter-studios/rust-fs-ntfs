@@ -156,4 +156,56 @@ no change lands without the fast gate green and the lints clean.
 
 ---
 
+## Auditing CI's Cargo caches
+
+Use the cache usage endpoint for the repository total. List all cache pages to
+attribute the bytes to refs and identify same-key entries with different archive
+versions. Both requests are read-only.
+
+```bash
+set -o pipefail
+repo=antimatter-studios/rust-fs-ntfs
+gh api "repos/$repo/actions/cache/usage" \
+  --jq '{bytes: .active_caches_size_in_bytes, entries: .active_caches_count}'
+gh api --paginate --slurp "repos/$repo/actions/caches?per_page=100" |
+  jq '[.[].actions_caches[]] as $caches |
+      {by_ref_type: ($caches | map(. + {scope: (
+          if .ref == "refs/heads/main" then "main"
+          elif (.ref | startswith("refs/pull/")) then "pull request"
+          elif (.ref | startswith("refs/heads/gh-readonly-queue/")) then "merge queue"
+          else "other" end)}) | group_by(.scope) |
+          map({scope: .[0].scope, entries: length, bytes: (map(.size_in_bytes) | add)})),
+       main_cargo: ($caches | map(select(.ref == "refs/heads/main" and
+                    (.key | test("^cargo-(deps|registry)-")))) |
+                    map({key, version, bytes: .size_in_bytes}))}'
+```
+
+On 2026-12-15 at 22:39 UTC, GitHub reported **10,712,267,701 bytes**, which is
+712,267,701 bytes above the 10 GB threshold in the acceptance criteria. The
+paginated list summed to the same byte count. [#1592](https://github.com/antimatter-studios/rust-fs-ntfs/issues/1592)
+
+| Cache scope | Listed bytes |
+| --- | ---: |
+| Pull request refs | 4,298,270,484 |
+| Merge queue refs | 2,205,942,444 |
+| `main` | 4,200,339,496 |
+| Other refs | 7,715,277 |
+
+The `main` entries included 14 compiled Cargo archives and zero `cargo-registry-`
+archives. Two Windows X64 keys appeared twice with different versions. Applying
+the action's version calculation to `~/.cargo/registry`, `~/.cargo/git`, and
+`target` gives `4d2f6901…` for gzip and `c8248306…` for zstd without long mode,
+matching the inventory. Both versions of the newer key had been accessed that
+day. A matching key string alone cannot establish that two jobs can restore the
+same archive. [Cache action version calculation](https://github.com/actions/cache/blob/v4/dist/restore/index.js)
+
+After the registry seeder lands, record the first `main` save for
+`cargo-registry-Linux-X64-…`. In the next merge-group run, retain the restore
+line from each Cargo reader and match its key to a `main` entry. The QEMU kernel
+job should report the registry key. The full suite and CLI should report
+compiled dependency keys. Compare the seed logs for duplicate save attempts
+and remeasure the repository total.
+
+---
+
 **Back to:** [the index →](README.md)
