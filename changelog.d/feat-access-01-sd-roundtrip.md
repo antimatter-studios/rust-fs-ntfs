@@ -1,0 +1,3 @@
+### Added
+
+- **A security descriptor taken apart rebuilds byte for byte (part of #1586, ACCESS-01).** `security_descriptor::DescriptorParts` holds the header and raw control, owner and group SIDs, each ACL's header, padding and ACEs in stored order, and each ACE's decoded fields or exact opaque payload. `encode` preserves stored order, shared offsets, gaps and the single tail beyond every stored component. Absent, null and empty ACLs stay distinct. Components that overlap at different offsets rebuild in canonical order. Windows reads the same SDDL from twelve rebuilt descriptors and reads an edited mask as the edit. The Windows oracle also checks that the bytes beyond the native descriptor length survive as one tail.

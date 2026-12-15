@@ -17,6 +17,7 @@
 # The contract held here:
 #   * success leaves the final image at full size, the VHD detached and
 #     the scratch VHD removed, for downstream steps to consume;
+#   * a read-only capture runs on the exported volume before its cleanup;
 #   * a phase that stalls past FIXTURE_PHASE_TIMEOUT_SECONDS fails on its
 #     own, naming that phase, detaches the VHD and removes this run's
 #     partial image and scratch VHD;
@@ -69,7 +70,28 @@ if ($Scenario) {
             while ($true) { Start-Sleep -Seconds 1 }
         }
     }
-    function Sync-VhdToImg { param($Vhd, $ImagePath) Write-Host 'mock sync' }
+    function Sync-VhdToImg {
+        param($Vhd, $ImagePath)
+        if ($Scenario -eq 'capture') { $script:Attached = $false }
+        Write-Host 'mock sync'
+    }
+    function Mount-DiskImage {
+        param($ImagePath, $Access, [switch]$PassThru)
+        if ($script:Attached -or $ImagePath -ne $script:VhdPath -or $Access -ne 'ReadOnly') {
+            throw 'capture must remount the synced fixture read-only'
+        }
+        $script:Attached = $true
+        [pscustomobject]@{ Number = 42 }
+    }
+    function Get-Disk {
+        param([Parameter(ValueFromPipeline)] $InputObject)
+        $InputObject
+    }
+    function Get-Partition {
+        param($DiskNumber)
+        if ($DiskNumber -ne 42) { throw 'capture queried the wrong disk' }
+        [pscustomobject]@{ Type = 'Basic'; DriveLetter = 'R' }
+    }
     function Get-DiskImage {
         [CmdletBinding()] param([string]$ImagePath)
         if (Test-Path $ImagePath) {
@@ -95,8 +117,16 @@ if ($Scenario) {
 
     $image = [IO.Path]::Combine($Work, 'fixture.img')
     $code = 0
+    $capture = @{}
+    if ($Scenario -eq 'capture') {
+        $capture.CaptureReadOnly = {
+            param($root)
+            if (-not $script:Attached -or $root -ne 'R:\') { throw 'capture got the wrong volume' }
+            Write-Host 'mock capture on the read-only volume'
+        }
+    }
     try {
-        New-WindowsFixture -ImagePath $image -Label 'LIFECYCLE' -Populate $populate
+        New-WindowsFixture -ImagePath $image -Label 'LIFECYCLE' -Populate $populate @capture
         Write-Host 'scenario-result returned'
     } catch {
         Write-Host "scenario-result threw $($_.Exception.Message)"
@@ -152,6 +182,13 @@ Check ($ok.Out -match 'mock-state attached=False vhd-present=False image-present
 Check ((Test-Path $ok.Image) -and (Get-Item $ok.Image).Length -eq 256MB) `
     'success: the final image is retained at 256 MiB'
 
+$capture = Invoke-Scenario 'capture'
+Check ($capture.Finished -and $capture.Exit -eq 0) "capture: the fixture is built (exit $($capture.Exit))"
+Check ($capture.Out -match '(?s)mock sync.*mock capture on the read-only volume.*mock detach') `
+    'capture: Windows reads the fixture after sync and before cleanup'
+Check ($capture.Out -match 'mock-state attached=False vhd-present=False image-present=True') `
+    'capture: the read-only VHD is detached and only the final image is kept'
+
 $stall = Invoke-Scenario 'stall'
 Check $stall.Finished "stall: a phase stalled past FIXTURE_PHASE_TIMEOUT_SECONDS fails on its own within $limitSeconds s instead of hanging"
 Check ($stall.Finished -and $stall.Exit -ne 0) "stall: the fixture fails (exit $($stall.Exit))"
@@ -182,7 +219,7 @@ Check ((Test-Path ([IO.Path]::Combine($cleanup.Work, 'unrelated.vhd'))) -and `
     ([Convert]::ToHexString([IO.File]::ReadAllBytes([IO.Path]::Combine($cleanup.Work, 'unrelated.vhd'))) -eq '090807')) `
     'cleanup-stall: an unrelated VHD is preserved byte for byte'
 
-foreach ($w in $ok.Work, $stall.Work, $native.Work, $cleanup.Work) {
+foreach ($w in $ok.Work, $capture.Work, $stall.Work, $native.Work, $cleanup.Work) {
     Remove-Item -LiteralPath $w -Recurse -Force -ErrorAction SilentlyContinue
 }
 

@@ -752,6 +752,10 @@ New-WindowsFixture -ImagePath 'test-disks/ntfs-ls-recursive.img' -Label 'LSRECUR
     New-Item -ItemType SymbolicLink -Path (Join-Path $root 'a/back') -Value '..' | Out-Null
     New-Item -ItemType SymbolicLink -Path (Join-Path $root 'dangling') -Value 'missing' | Out-Null
     New-Item -ItemType Junction -Path (Join-Path $root 'junction') -Value (Join-Path $root 'a') | Out-Null
+} -CaptureReadOnly {
+    param($root)
+    # Windows can create IndexerVolumeGuid between a writable walk and
+    # detach (#1594). Record the same frozen volume the CLI will read.
     # Include root's empty directories too; never follow a reparse point.
     $items = @(Get-ChildItem -LiteralPath $root -Force) +
         @(Get-ChildItem -LiteralPath $root -Recurse -Force -Attributes !ReparsePoint) +
