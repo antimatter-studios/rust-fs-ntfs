@@ -659,6 +659,27 @@ fn ntfs_3g_reads_a_directory_that_outgrows_its_full_base_record() {
     write::create_file_io(&mut image, &parent, "Zebra.txt").expect("insert a mixed-case name");
     image.sync().expect("persist before ntfs-3g readback");
     let img = image.path_str();
+    let info = ntfs_3g("ntfsinfo", &["-F", &parent, img]);
+    let info = String::from_utf8_lossy(&info.stdout);
+    let bitmap_record = info
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("Dumping attribute $BITMAP (0xb0) from mft record ")?
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+        })
+        .unwrap_or_else(|| panic!("ntfsinfo did not report the directory bitmap:\n{info}"));
+    assert!(
+        bitmap_record != directory
+            && entries.iter().any(|entry| {
+                entry.type_code == AttrType::Bitmap as u32
+                    && entry.name.as_deref() == Some("$I30")
+                    && entry.record_number == bitmap_record
+            }),
+        "ntfsinfo must find $Bitmap:$I30 in the listed extension, got record {bitmap_record}"
+    );
     let mut names = ntfsls(img, &parent);
     names.sort_unstable();
     assert_eq!(names, ["Zebra.txt", earlier_name, &added]);
