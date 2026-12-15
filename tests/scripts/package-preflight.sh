@@ -119,6 +119,35 @@ for extra in volume.img COPYING-GPL; do
         fail "the release preflight failed without naming $extra: $(cat "$scratch/err")"
     fi
 done
+
+# Keep the manifest and payload paths valid while replacing each static
+# license text in turn. The control must fail on the contents of that file.
+release_root="$scratch/reviewed-release"
+if mkdir -p "$release_root/packaging" \
+    && cp "$scratch/release.toml" "$release_root/Cargo.toml" \
+    && cp "$ROOT"/{LICENSE-APACHE,LICENSE-MIT,NOTICE,THIRD-PARTY-LICENSES.md} "$release_root/" \
+    && cp "$ROOT/packaging/CAVEATS" "$release_root/packaging/"; then
+    if python3 "$payload_check" "$release_root/Cargo.toml" >"$scratch/out" 2>"$scratch/err"; then
+        ok "the release preflight accepts the reviewed payloads"
+    else
+        fail "the release preflight refused the reviewed payloads: $(cat "$scratch/err")"
+    fi
+    for license in LICENSE-APACHE LICENSE-MIT; do
+        if ! printf 'SPDX-License-Identifier: GPL-3.0-only\nGNU GENERAL PUBLIC LICENSE\n' >"$release_root/$license"; then
+            fail "could not substitute text into $license"
+        elif python3 "$payload_check" "$release_root/Cargo.toml" >"$scratch/out" 2>"$scratch/err"; then
+            fail "the release preflight accepted copyleft text in $license"
+        elif grep -Fq "$license" "$scratch/err"; then
+            ok "the release preflight refuses copyleft text in $license"
+        else
+            fail "the release preflight failed without naming $license: $(cat "$scratch/err")"
+        fi
+        cp "$ROOT/$license" "$release_root/$license" || fail "could not restore $license"
+    done
+else
+    fail "could not assemble the reviewed release payloads for the content controls"
+fi
+
 printf 'caveats = "volume.img"\n' >>"$scratch/release.toml"
 if python3 "$payload_check" "$scratch/release.toml" >"$scratch/out" 2>"$scratch/err"; then
     fail "the release preflight accepted volume.img as caveats"
