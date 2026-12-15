@@ -100,9 +100,30 @@ check_combined() {
     [ "$bad" -eq 0 ]
 }
 
+report_cancelled_scenarios() {
+    local dir found=0
+    local steps=()
+    for dir in "$MATRIX"/*; do
+        [ -d "$dir" ] || continue
+        [ ! -s "$dir/result.json" ] || continue
+        # The harness creates the scenario directory while it queues. A
+        # step directory appears only after the scenario begins executing.
+        steps=("$dir"/step-*/)
+        [ -d "${steps[0]}" ] || continue
+        printf '::error::Windows matrix cancelled before scenario %s produced a verdict\n' "${dir##*/}"
+        found=1
+    done
+    if [ "$found" -eq 0 ]; then
+        echo '::error::Windows matrix job cancelled with no unfinished scenario recorded; see the cancelled workflow step'
+    fi
+}
+
 seal() {
     local status="${1:?usage: matrix-keep-diag.sh seal JOB_STATUS}"
     local kept="$REPO/${MATRIX_KEEP_DIAG:?MATRIX_KEEP_DIAG names where to keep diagnostics}"
+    if [ "$status" = cancelled ]; then
+        report_cancelled_scenarios
+    fi
     local trees=() tree bad=0 f
     for tree in "$REPO/diag" "$MATRIX" "$kept"; do
         [ -d "$tree" ] && trees+=("$tree")
