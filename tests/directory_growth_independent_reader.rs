@@ -337,9 +337,9 @@ fn ntfs_3g_reads_fragmented_index_growth_and_collapse_with_a_nonresident_bitmap(
         "expected physically fragmented index blocks, got {:?}",
         runs
     );
-    // Negative control: the reachable-equals-allocated check above has to be
-    // able to fail. A copy of the grown volume gets one interior entry routed
-    // to a VCN the bitmap does not allocate, and the tree walk must refuse it.
+    // On a copy, send an interior route to an unallocated VCN. Both the
+    // tree walk and a create must refuse, and the create must leave every
+    // byte of the damaged volume as it found it.
     refuses_a_corrupted_routing_entry(image.path(), directory, &grown);
     let root_children = grown.root_children.expect("read root routing entries");
     assert!(
@@ -375,7 +375,7 @@ fn ntfs_3g_reads_fragmented_index_growth_and_collapse_with_a_nonresident_bitmap(
 
 /// Rewrites, on a copy of `source`, the child VCN of the first entry of an
 /// interior block the root routes to, pointing it past every allocated block,
-/// and requires the driver's tree walk to refuse the index, naming that VCN.
+/// and requires the tree walk and the writer to refuse the index.
 fn refuses_a_corrupted_routing_entry(
     source: &Path,
     directory: u64,
@@ -442,5 +442,15 @@ fn refuses_a_corrupted_routing_entry(
     assert!(
         error.to_string().contains(&format!("VCN {bogus}")),
         "the refusal names the unallocated VCN {bogus}: {error}"
+    );
+
+    prepare_write(&mut copy);
+    let before = copy.snapshot();
+    let result = write::create_file_io(&mut copy, "/d", "refused-write.txt");
+    copy.assert_unchanged(&before, "create in the damaged directory");
+    let error = result.expect_err("create must refuse an unallocated child VCN");
+    assert!(
+        error.to_string().contains(&format!("VCN {bogus}")),
+        "create must report the unallocated VCN {bogus}: {error}"
     );
 }
