@@ -337,6 +337,10 @@ fn ntfs_3g_reads_fragmented_index_growth_and_collapse_with_a_nonresident_bitmap(
         "expected physically fragmented index blocks, got {:?}",
         runs
     );
+    // Negative control: the reachable-equals-allocated check above has to be
+    // able to fail. A copy of the grown volume gets one interior entry routed
+    // to a VCN the bitmap does not allocate, and the tree walk must refuse it.
+    refuses_a_corrupted_routing_entry(image.path(), directory, &grown);
     let root_children = grown.root_children.expect("read root routing entries");
     assert!(
         root_children.len() < grown_blocks,
@@ -367,4 +371,76 @@ fn ntfs_3g_reads_fragmented_index_growth_and_collapse_with_a_nonresident_bitmap(
             &payloads,
         );
     }
+}
+
+/// Rewrites, on a copy of `source`, the child VCN of the first entry of an
+/// interior block the root routes to, pointing it past every allocated block,
+/// and requires the driver's tree walk to refuse the index, naming that VCN.
+fn refuses_a_corrupted_routing_entry(
+    source: &Path,
+    directory: u64,
+    grown: &idx_block::IndexAllocation,
+) {
+    use common::ScratchVolume;
+
+    const HEADER: usize = 0x18;
+    const NODE_HAS_CHILDREN: u8 = 0x01;
+    const ENTRY_HAS_SUBNODE: u16 = 0x01;
+
+    let le16 = |b: &[u8], at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
+    let le32 = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+
+    let mut copy = ScratchVolume::copy_of("fragmented-index-corrupt-route", source);
+    let index = idx_block::load_for_directory_io(&mut copy, directory).expect("load copied index");
+    let allocated = index.allocated_block_vcns();
+    assert_eq!(
+        allocated,
+        grown.allocated_block_vcns(),
+        "the copy holds the grown index"
+    );
+    let bogus = allocated.last().expect("allocated blocks") + 1;
+
+    // The root reaches fewer blocks than are allocated, so one of its
+    // children is interior.
+    let interior = index
+        .root_children
+        .clone()
+        .expect("read root routing entries")
+        .into_iter()
+        .find(|&vcn| {
+            let block = idx_block::read_indx_block_io(&mut copy, &index, vcn).expect("read block");
+            block[HEADER + 12] & NODE_HAS_CHILDREN != 0
+        })
+        .expect("an interior block below the root");
+
+    let mut previous = None;
+    idx_block::update_indx_block_io(&mut copy, &index, interior, |block| {
+        let entry = HEADER + le32(block, HEADER) as usize;
+        assert_ne!(
+            le16(block, entry + 12) & ENTRY_HAS_SUBNODE,
+            0,
+            "an interior block's first entry routes to a child"
+        );
+        let child = entry + le16(block, entry + 8) as usize - 8;
+        previous = Some(u64::from_le_bytes(
+            block[child..child + 8].try_into().unwrap(),
+        ));
+        block[child..child + 8].copy_from_slice(&bogus.to_le_bytes());
+        Ok(())
+    })
+    .expect("corrupt the routing entry");
+    let previous = previous.expect("the routing entry was read");
+    assert!(
+        allocated.binary_search(&previous).is_ok(),
+        "before corruption the entry routed to allocated VCN {previous}"
+    );
+
+    let index = idx_block::load_for_directory_io(&mut copy, directory).expect("reload index");
+    let error = index
+        .tree_block_vcns(&mut copy)
+        .expect_err("a route to an unallocated block must be refused");
+    assert!(
+        error.to_string().contains(&format!("VCN {bogus}")),
+        "the refusal names the unallocated VCN {bogus}: {error}"
+    );
 }
