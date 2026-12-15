@@ -89,7 +89,8 @@ jq_check "mkdir of an existing path says so" '.code == 4 and (.error | test("alr
 echo x | fs.ntfs "$img" write /missing/f >"$SANDBOX/y.out" 2>"$SANDBOX/y.err"
 check "write under a missing parent exits 1" test $? -eq 1
 check "write under a missing parent prints nothing on stdout" test ! -s "$SANDBOX/y.out"
-jq_check "write under a missing parent is a structured error" '.code == 1 and (.error | test("not found"))' "$SANDBOX/y.err"
+jq_check "write under a missing parent reports the not_found kind" \
+    '.code == 1 and .kind == "not_found"' "$SANDBOX/y.err"
 echo x | fs.ntfs "$img" write /d >/dev/null 2>"$SANDBOX/z.err"
 jq_check "write over a directory is refused" '.code == 1 and (.error | test("is a directory"))' "$SANDBOX/z.err"
 check "the refusals left the image as it was" cmp -s "$img" "$SANDBOX/before.img"
@@ -288,7 +289,8 @@ check "mkdir -p of a path not from the root prints nothing on stdout" test ! -s 
 # Plain mkdir is unchanged: its parent must exist.
 fs.ntfs "$pimg" mkdir /m1/m2 >"$SANDBOX/p.out" 2>"$SANDBOX/p.err"
 check "plain mkdir under a missing parent exits 4" test $? -eq 4
-jq_check "plain mkdir under a missing parent says so" '.code == 4 and (.error | test("not found"))' "$SANDBOX/p.err"
+jq_check "plain mkdir under a missing parent reports the not_found kind" \
+    '.code == 4 and .kind == "not_found"' "$SANDBOX/p.err"
 
 # --offset: the same volume 1 MiB into a whole-disk image, the first MiB
 # left alone.

@@ -117,6 +117,41 @@ fn a_missing_stream_or_ea_on_a_present_file_is_not_not_found() {
 }
 
 #[test]
+fn write_does_not_report_missing_file_data_as_a_missing_path() {
+    use fs_ntfs::attr_io::{attr_off, find_attribute, AttrType};
+    use fs_ntfs::{mft_io, read};
+
+    let img = volume("missing_file_data");
+    let mut dev = fs_ntfs::block_io::PathIo::open_rw(Path::new(&img)).unwrap();
+    let record = read::resolve_path(&mut dev, "/d/f").unwrap();
+    mft_io::update_mft_record_io(&mut dev, record, |record| {
+        // Model a damaged listed file whose directory entry still resolves.
+        // Replace its resident $DATA with an empty $ATTRIBUTE_LIST.
+        let data = find_attribute(record, AttrType::Data, None).unwrap();
+        assert!(data.is_resident);
+        let start = data.attr_offset;
+        record[start..start + 4].copy_from_slice(&(AttrType::AttributeList as u32).to_le_bytes());
+        let length = start + attr_off::RESIDENT_VALUE_LENGTH;
+        record[length..length + 4].copy_from_slice(&0u32.to_le_bytes());
+        Ok(())
+    })
+    .unwrap();
+    drop(dev);
+    let before = crate::common::image_digest(&img).unwrap();
+    let out = fs_ntfs(&img, &["write", "/d/f", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "{}", said(&out));
+    let err: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert!(
+        err["error"].as_str().unwrap().contains("$DATA"),
+        "{}",
+        said(&out)
+    );
+    assert!(err.get("kind").is_none(), "{}", said(&out));
+    assert_eq!(crate::common::image_digest(&img).unwrap(), before);
+    std::fs::remove_file(&img).unwrap();
+}
+
+#[test]
 fn namespace_verbs_refuse_a_missing_path_with_exit_4_and_not_found() {
     let img = volume("missing_namespace");
     let before = crate::common::image_digest(&img).unwrap();

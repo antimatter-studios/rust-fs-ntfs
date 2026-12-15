@@ -112,6 +112,20 @@ refused() {
     check "mv $* leaves the image byte-identical" cmp -s "$img" "$SANDBOX/before.img"
 }
 
+# missing ARG...: fs.ntfs IMG mv ARG... refuses a path that is not there
+# with exit 4 and the CLI contract's `not_found` kind, whatever the human
+# message says, and the image byte-identical.
+missing() {
+    copy_image "$img" "$SANDBOX/before.img"
+    fs.ntfs "$img" mv "$@" >"$SANDBOX/x.out" 2>"$SANDBOX/x.err"
+    local rc=$?
+    check "mv $* exits 4 (got $rc: $(cat "$SANDBOX/x.err"))" test "$rc" -eq 4
+    check "mv $* prints nothing on stdout" test ! -s "$SANDBOX/x.out"
+    jq_check "mv $* reports the not_found kind" \
+        '.code == 4 and .kind == "not_found"' "$SANDBOX/x.err"
+    check "mv $* leaves the image byte-identical" cmp -s "$img" "$SANDBOX/before.img"
+}
+
 # A directory into another directory is a move this driver cannot make:
 # exit 3, by name.
 refused 3 'not implemented.*director' /docs /e/docs
@@ -123,8 +137,8 @@ refused 4 'already exists' /S.TXT /LARGE-RENAMED.BIN
 refused 4 'already exists' /docs /E
 refused 4 'already exists' /S.TXT /e/TAKEN.TXT
 # What is not there, and a parent that is not a directory.
-refused 4 'not found' /missing.txt /other.txt
-refused 4 'not found' /S.TXT /nowhere/S.TXT
+missing /missing.txt /other.txt
+missing /S.TXT /nowhere/S.TXT
 refused 4 'not a directory' /S.TXT /S.TXT/x
 # Names Windows cannot address.
 refused 1 'cannot address' /S.TXT '/a:b'
