@@ -38,7 +38,9 @@ fn decode(data: &[u8]) -> (u32, String, String) {
         let bytes = &data[12 + off..12 + off + len];
         String::from_utf16(
             &bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect::<Vec<_>>(),
         )

@@ -267,7 +267,9 @@ fn file_name_value(record: &[u8], name: &str) -> Option<usize> {
             let value = loc.attr_offset + loc.resident_value_offset? as usize;
             let length = record[value + 0x40] as usize;
             let units: Vec<u16> = record[value + 0x42..value + 0x42 + length * 2]
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
             (units == wanted).then_some(value)

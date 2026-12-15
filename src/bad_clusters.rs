@@ -237,7 +237,9 @@ fn file_name(record: &[u8]) -> Option<(u64, String)> {
         let length = usize::from(*value.get(0x40)?);
         let units: Vec<u16> = value
             .get(0x42..0x42 + 2 * length)?
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         let name = String::from_utf16_lossy(&units);

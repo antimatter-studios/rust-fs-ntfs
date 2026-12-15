@@ -5474,7 +5474,9 @@ pub(crate) fn file_names_in_record(record: &[u8]) -> Result<Vec<FileNameRecord>,
             continue;
         }
         let utf16: Vec<u16> = record[v + 0x42..name_bytes_end]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         let name = String::from_utf16_lossy(&utf16);
@@ -5840,7 +5842,9 @@ pub fn read_volume_label_io<T: BlockIo + ?Sized>(io: &mut T) -> Result<String, E
         )));
     }
     let utf16: Vec<u16> = record[val_off..val_off + val_len]
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
     Ok(String::from_utf16_lossy(&utf16))
@@ -9906,7 +9910,9 @@ pub(crate) fn find_file_name_by_name(
             }
             let cur: Vec<u16> = record
                 .get(value + 0x42..value + 0x42 + name_length * 2)?
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
             let namespace = record[value + 0x41];
@@ -10012,7 +10018,9 @@ fn replace_file_name_with_new_name(
             }
             let name_start = data_start + 0x42;
             let cur: Vec<u16> = record[name_start..name_start + name_length_byte * 2]
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
             if cur == old_utf16 {
@@ -10452,7 +10460,9 @@ fn stored_file_name_io<T: BlockIo + ?Sized>(
             }
             let stored: Vec<u16> = record
                 .get(value + 0x42..value + 0x42 + name_length * 2)?
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
             (upcase.cmp_names(&stored, &wanted) == std::cmp::Ordering::Equal)

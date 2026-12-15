@@ -119,7 +119,9 @@ pub fn attr_name_equals(record: &[u8], loc: &AttrLocation, want: &str) -> bool {
     }
     let slice = &record[name_bytes_start..name_bytes_start + name_bytes_len];
     let u16s: Vec<u16> = slice
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
     match String::from_utf16(&u16s) {
@@ -197,7 +199,9 @@ pub fn decode_attr_name(record: &[u8], loc: &AttrLocation) -> String {
         return format!("<out-of-record: off={start}, len={nbytes}>");
     }
     let u16s: Vec<u16> = record[start..start + nbytes]
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
     String::from_utf16_lossy(&u16s)

@@ -1790,7 +1790,9 @@ fn report_unindexed_names(
 
 fn display_link_name(name: &[u8]) -> String {
     char::decode_utf16(
-        name.chunks_exact(2)
+        name.as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| u16::from_le_bytes([pair[0], pair[1]])),
     )
     .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
@@ -1904,7 +1906,9 @@ fn check_quota_usage<T: FsckIo>(
         let mut child = None;
         visit_directory_index_for_check(io, quota_rec, |reference, name| {
             let units: Vec<_> = name
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
                 .collect();
             if upcase.cmp_names(&wanted, &units).is_eq() {
@@ -2220,7 +2224,9 @@ fn check_list_records<T: FsckIo>(
             if !found {
                 let name = String::from_utf16_lossy(
                     &name
-                        .chunks_exact(2)
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
                         .map(|p| u16::from_le_bytes([p[0], p[1]]))
                         .collect::<Vec<_>>(),
                 );
@@ -2301,7 +2307,9 @@ fn check_extension_list<T: FsckIo>(
         if !found {
             let name = String::from_utf16_lossy(
                 &name
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|p| u16::from_le_bytes([p[0], p[1]]))
                     .collect::<Vec<_>>(),
             );

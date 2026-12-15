@@ -39,7 +39,7 @@ impl<I: BlockIo> BlockIo for RecordUndo<'_, I> {
         // A block starts on a sector; its LSN sits at offset 8 and its
         // allocated size at offset 0x20 of its first sector, which fixups
         // never touch.
-        for (i, s) in buf.chunks_exact(512).enumerate() {
+        for (i, s) in buf.as_chunks::<512>().0.iter().enumerate() {
             if &s[..4] == b"INDX" && u64::from_le_bytes(s[8..16].try_into().unwrap()) == self.stamp
             {
                 let alloc = u32::from_le_bytes(s[0x20..0x24].try_into().unwrap()) as usize;
@@ -87,7 +87,9 @@ mod tests {
         );
         let block = output
             .stdout
-            .chunks_exact(4096)
+            .as_chunks::<4096>()
+            .0
+            .iter()
             .find(|block| &block[..4] == b"INDX" && block[0x24..0x28] == [0; 4])
             .expect("a Windows-authored leaf index block");
         assert_eq!(u16::from_le_bytes(block[6..8].try_into().unwrap()), 9);

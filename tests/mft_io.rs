@@ -247,8 +247,5 @@ fn in_usa_or_sector_end(i: usize, usa_offset: usize, usa_count: usize, bps: usiz
     }
     // Sector-end 2-byte slots.
     let pos_in_sector = i % bps;
-    if pos_in_sector == bps - 2 || pos_in_sector == bps - 1 {
-        return true;
-    }
-    false
+    pos_in_sector == bps - 2 || pos_in_sector == bps - 1
 }

@@ -563,7 +563,9 @@ fn decode_list(value: &[u8]) -> (Vec<ListEntry>, Option<String>) {
             );
         };
         let name: Vec<u16> = name_bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
             .collect();
         let field = |offset: usize| {

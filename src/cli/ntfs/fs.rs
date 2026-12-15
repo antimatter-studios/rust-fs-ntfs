@@ -1221,7 +1221,9 @@ fn file_names(dev: &mut Device, record: u64) -> Result<Vec<Json>, Error> {
                 .ok_or_else(|| {
                     Error::io(format!("record {holder}: a $FILE_NAME's name is cut short"))
                 })?
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
             let u64_at = |off: usize| u64::from_le_bytes(value[off..off + 8].try_into().unwrap());
@@ -1305,7 +1307,9 @@ fn index_bytes(dev: &mut Device, record: u64) -> Result<u64, Error> {
             let name: Vec<u16> = bytes
                 .get(start..start + 2 * usize::from(loc.name_length))
                 .unwrap_or_default()
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
             let first = bytes

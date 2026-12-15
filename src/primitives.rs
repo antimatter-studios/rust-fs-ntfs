@@ -166,7 +166,9 @@ pub(crate) fn decode_file_name(
     let characters = usize::from(value[64]);
     let name_bytes = value.get(FILE_NAME_FIXED_BYTES..FILE_NAME_FIXED_BYTES + characters * 2)?;
     let units: Vec<u16> = name_bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
         .collect();
     let mut name_valid = true;
@@ -258,7 +260,9 @@ impl RecordEvidence {
                 return None;
             };
             let units: Vec<u16> = value
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
                 .collect();
             Some(String::from_utf16_lossy(&units))
