@@ -97,17 +97,36 @@ else
 fi
 
 # 3. What the release tarball carries beside the binary.
-python3 - "$ROOT/Cargo.toml" >"$scratch/shipped" 2>"$scratch/err" <<'EOF' || fail "reading [package.metadata.package-cli]: $(cat "$scratch/err")"
-import sys, tomllib
-print("\n".join(tomllib.load(open(sys.argv[1], "rb"))["package"]["metadata"]["package-cli"]["licenses"]))
+payload_check="$ROOT/scripts/check-release-payload.py"
+python3 "$payload_check" "$ROOT/Cargo.toml" 2>"$scratch/err" \
+    || fail "the release tarball: $(cat "$scratch/err")"
+
+# package-cli copies each declared licence into the tarball and copies the
+# caveats source under a fixed output name. Keep the four required files in
+# every control so their presence cannot hide an extra payload.
+cat >"$scratch/release.toml" <<'EOF'
+[package.metadata.package-cli]
+names = { "fs.ntfs" = 1 }
+licenses = ["LICENSE-APACHE", "LICENSE-MIT", "NOTICE", "THIRD-PARTY-LICENSES.md"]
 EOF
-for f in LICENSE-APACHE LICENSE-MIT NOTICE THIRD-PARTY-LICENSES.md; do
-    if grep -qx "$f" "$scratch/shipped"; then
-        ok "the release tarball ships $f"
+for extra in volume.img COPYING-GPL; do
+    sed "s/\"\]$/\", \"$extra\"]/" "$scratch/release.toml" >"$scratch/release-control.toml"
+    if python3 "$payload_check" "$scratch/release-control.toml" >"$scratch/out" 2>"$scratch/err"; then
+        fail "the release preflight accepted $extra as a licence"
+    elif grep -Fq "$extra" "$scratch/err"; then
+        ok "the release preflight refuses $extra as a licence"
     else
-        fail "the release tarball does not ship $f ([package.metadata.package-cli] licenses)"
+        fail "the release preflight failed without naming $extra: $(cat "$scratch/err")"
     fi
 done
+printf 'caveats = "volume.img"\n' >>"$scratch/release.toml"
+if python3 "$payload_check" "$scratch/release.toml" >"$scratch/out" 2>"$scratch/err"; then
+    fail "the release preflight accepted volume.img as caveats"
+elif grep -Fq volume.img "$scratch/err"; then
+    ok "the release preflight refuses volume.img as caveats"
+else
+    fail "the release preflight failed without naming volume.img: $(cat "$scratch/err")"
+fi
 
 # 4. The third-party notices: current, and no copyleft.
 if python3 "$ROOT/scripts/third-party-licenses.py" check >"$scratch/out" 2>&1; then
