@@ -668,12 +668,23 @@ fn ntfs_3g_reads_a_directory_that_outgrows_its_full_base_record() {
         common::list_names(&ntfs, &mut reader, &parent),
         [earlier_name, &added, "Zebra.txt"]
     );
-    assert_eq!(
-        ntfs_3g("ntfscat", &[img, &earlier]).stdout,
-        b"earlier contents"
-    );
-    assert_eq!(
-        ntfs_3g("ntfscat", &[img, &new_path]).stdout,
-        b"new contents"
-    );
+    let names = [earlier_name.to_owned(), added, "Zebra.txt".to_owned()];
+    let payloads = [
+        b"earlier contents".to_vec(),
+        b"new contents".to_vec(),
+        Vec::new(),
+    ];
+    for (name, payload) in names.iter().zip(&payloads) {
+        let path = format!("{parent}/{name}");
+        assert_eq!(ntfs_3g("ntfscat", &[img, &path]).stdout, *payload, "{path}");
+    }
+    if let Some(out) = std::env::var_os("NTFS_DIRECTORY_GROWTH_CAPTURE") {
+        capture_for_windows(
+            Path::new(&out),
+            image.path(),
+            "full-base-record",
+            &names,
+            &payloads,
+        );
+    }
 }

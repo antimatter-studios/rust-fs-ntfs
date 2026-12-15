@@ -13,6 +13,7 @@ $directories = [ordered]@{
     'grown' = 'd'
     'collapsed' = 'd'
     'single-directory' = 'c'
+    'full-base-record' = 'd' * 180
 }
 foreach ($stage in $directories.Keys) {
     $image = Join-Path $capturePath "$stage.img"

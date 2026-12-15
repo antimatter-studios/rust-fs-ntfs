@@ -878,7 +878,7 @@ tasks:
       - bash scripts/test-op-sequence-oracle.sh
 
   test:directory-growth:
-    desc: Grade fragmented directory growth and collapse with ntfs-3g
+    desc: Grade fragmented directory growth, collapse, and full base record spill with ntfs-3g
     deps: [siblings:gate]
     env:
       NTFS_DIRECTORY_GROWTH_CAPTURE: tmp/directory-growth
@@ -891,7 +891,12 @@ tasks:
           directory-growth directory-growth "$lines" "$bytes" -- \
           cargo test --profile test-opt --locked --test main "$test_name" -- --exact
         grep -Fxq "test $test_name ... ok" tmp/logs/directory-growth.log
-        for stage in grown collapsed; do
+        test_name=directory_growth_independent_reader::ntfs_3g_reads_a_directory_that_outgrows_its_full_base_record
+        bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
+          full-base-record full-base-record "$lines" "$bytes" -- \
+          cargo test --profile test-opt --locked --test main "$test_name" -- --exact
+        grep -Fxq "test $test_name ... ok" tmp/logs/full-base-record.log
+        for stage in grown collapsed full-base-record; do
           for suffix in img sha256 tsv; do
             test -s "$NTFS_DIRECTORY_GROWTH_CAPTURE/$stage.$suffix"
           done

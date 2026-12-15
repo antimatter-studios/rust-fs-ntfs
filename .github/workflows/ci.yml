@@ -833,7 +833,7 @@ jobs:
         timeout-minutes: 10
         run: chore test:op-sequence-oracle
 
-      - name: ntfs-3g grades fragmented directory growth and collapse
+      - name: ntfs-3g grades fragmented directory growth, collapse, and full base record spill
         timeout-minutes: 10
         run: chore test:directory-growth
       - name: ntfs-3g replays the single-directory regression at /c/1522
