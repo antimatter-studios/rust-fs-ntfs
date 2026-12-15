@@ -10569,6 +10569,110 @@ mod tests {
         dev.assert_unchanged(&before, "refused mkdir changed the volume");
     }
 
+    #[test]
+    fn a_leaf_split_refuses_a_split_index_bitmap_without_writing() {
+        const INDEX: &str = "$I30";
+        let mut dev = fresh_vol();
+        let directory = mkdir_io(&mut dev, "/", "d").unwrap();
+        let suffix = "x".repeat(200);
+        for i in 0..8 {
+            create_file_io(&mut dev, "/d", &format!("f_{i:04}_{suffix}")).unwrap();
+        }
+        let index = idx_block::load_for_directory_io(&mut dev, directory).unwrap();
+        assert_eq!(index.tree_block_vcns(&mut dev).unwrap(), [0]);
+
+        let cluster_size = index.params.cluster_size;
+        let logical_size = index.bitmap.len() as u64;
+        // Give the bitmap two allocated clusters while keeping its logical
+        // value at eight bytes. The continuation maps preallocated space.
+        let mut value = index.bitmap.clone();
+        value.resize(cluster_size as usize + 1, 0);
+        promote_attribute_to_nonresident_io(&mut dev, "/d", AttrType::Bitmap, Some(INDEX), &value)
+            .unwrap();
+        let mut first_lcn = None;
+        update_mft_record_io(&mut dev, directory, |record| {
+            let loc = attr_io::find_attribute(record, AttrType::Bitmap, Some(INDEX)).unwrap();
+            let bitmap = NonresidentIndexBitmap::of(record, &loc, cluster_size)?.unwrap();
+            assert_eq!(bitmap.allocated, 2 * cluster_size);
+            assert_eq!(bitmap.runs.len(), 1);
+            first_lcn = bitmap.runs[0].lcn;
+            NonresidentIndexBitmap::set_length(record, &loc, index.bitmap.len());
+            Ok(())
+        })
+        .unwrap();
+        let first_lcn = first_lcn.unwrap();
+
+        let next = format!("f_0008_{suffix}");
+        let mut control = ScratchVolume::copy_of("whole-index-bitmap", dev.path());
+        create_file_io(&mut control, "/d", &next).expect("the unsplit bitmap can grow");
+        let grown = idx_block::load_for_directory_io(&mut control, directory).unwrap();
+        assert!(
+            grown.data_length > index.data_length,
+            "the insert splits the leaf"
+        );
+
+        let make_extent = |lcn, last_vcn, allocated, size| {
+            let mapping = crate::data_runs::encode_runs(&[DataRun {
+                starting_vcn: 0,
+                length: 1,
+                lcn: Some(lcn),
+            }])
+            .unwrap();
+            crate::record_build::build_nonresident_attribute(
+                AttrType::Bitmap as u32,
+                Some(INDEX),
+                0,
+                size,
+                allocated,
+                size,
+                last_vcn,
+                &mapping,
+            )
+            .unwrap()
+        };
+        let mut file = crate::attr_list::ListedFile::open(&mut dev, directory).unwrap();
+        let head = make_extent(first_lcn, 0, 2 * cluster_size, logical_size);
+        file.replace(&mut dev, AttrType::Bitmap, INDEX, head)
+            .unwrap();
+        let mut tail = make_extent(first_lcn + 1, 1, 0, 0);
+        let start = attr_off::NONRES_FIRST_VCN;
+        tail[start..start + 8].copy_from_slice(&1u64.to_le_bytes());
+        let (_, record) = read_mft_record_io(&mut dev, directory).unwrap();
+        let id = attr_io::find_attribute(&record, AttrType::Bitmap, Some(INDEX))
+            .unwrap()
+            .attribute_id;
+        file.add_extent(&mut dev, tail, id).unwrap();
+        file.commit(&mut dev).unwrap();
+
+        let list =
+            crate::read::read_attribute_value(&mut dev, directory, AttrType::AttributeList, None)
+                .unwrap();
+        let extents: Vec<_> = crate::read::parse_attribute_list(&list)
+            .unwrap()
+            .into_iter()
+            .filter(|entry| {
+                entry.type_code == AttrType::Bitmap as u32 && entry.name.as_deref() == Some(INDEX)
+            })
+            .collect();
+        assert_eq!(extents.len(), 2);
+        assert_eq!((extents[0].starting_vcn, extents[1].starting_vcn), (0, 1));
+        assert_ne!(extents[0].record_number, extents[1].record_number);
+        assert_eq!(
+            crate::read::read_attribute_value(&mut dev, directory, AttrType::Bitmap, Some(INDEX))
+                .unwrap(),
+            index.bitmap
+        );
+
+        let before = dev.snapshot();
+        let result = create_file_io(&mut dev, "/d", &next);
+        dev.assert_unchanged(&before, "a leaf split with a split index bitmap");
+        let error = result.expect_err("the writer cannot update a split bitmap");
+        assert!(
+            error.contains("index bitmap's runs do not map its allocation"),
+            "{error}"
+        );
+    }
+
     // ---------------------------------------------------------------
     // A non-resident header has to agree with its own run list
     // ---------------------------------------------------------------
