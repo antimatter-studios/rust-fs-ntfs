@@ -73,9 +73,7 @@ permissions:
 #                    and in ci-ok's needs because ci-ok takes its runner from it.
 #
 # `asan` needs no entry: job-level `continue-on-error:` is what makes it
-# advisory, and that already says so where the checker reads it. `box-cache`
-# and `box-cache-gate` are main-only and outside the merge path, so neither is
-# in ci-ok's needs and the checker does not ask for them to be named.
+# advisory, and that already says so where the checker reads it.
 env:
   # Every package install runs through core's one script, with the
   # escalation this runner needs.
@@ -2668,7 +2666,7 @@ jobs:
         if: always()
         shell: bash
         run: scripts/job-memory.sh report 4096
-  validate-mkfs-windows-run-gate:
+  validate-mkfs-windows-matrix-gate:
     needs: [changes]
     if: needs.changes.outputs.mkfs == 'true'
     runs-on: antimatter-vps-gate
@@ -2679,33 +2677,33 @@ jobs:
       - id: pick
         run: runner-gate pick windows-x64
 
-  validate-mkfs-windows-run:
-    name: Windows chkdsk execution
-    runs-on: ${{ needs.validate-mkfs-windows-run-gate.outputs.runner }}
-    # Run 43117610604 hit the 85-minute limit with the CLI matrix still
-    # progressing (last heartbeat: 26/34 complete), without a failed scenario.
-    # Earlier steps took 69.6 minutes before CLI validation started. Budget
-    # 70 before CLI, 30 for CLI, and 20 for trailing chkdsk/round-trip checks
-    # and runner variance, retaining a finite hung-runner bound (#388).
+  validate-mkfs-windows-matrix:
+    name: Windows chkdsk execution (attributes and directories)
+    runs-on: ${{ needs.validate-mkfs-windows-matrix-gate.outputs.runner }}
+    # These groups took 53m 23s in run 49509346042 attempt 2 (#1645).
     timeout-minutes: 120
-    needs: [changes, validate-mkfs-windows-run-gate]
+    needs: [changes, validate-mkfs-windows-matrix-gate]
     if: needs.changes.outputs.mkfs == 'true'
-    # Every run-matrix.sh step replaces test-diagnostics/matrix/, so each one
-    # first carries the group before it here, with its VM report. Set on the job
-    # so a step added later is covered (tests/scripts/windows-job-diagnostics.sh,
-    # #1245). A scenario's scp took under a second in run 41558177459; 66 runs of
-    # them add about a minute to the job.
+    # Save the previous group's VM report before each matrix invocation
+    # replaces test-diagnostics/matrix/ (#1245).
     env:
       MATRIX_KEEP_DIAG: test-diagnostics/matrix-groups
+    outputs:
+      diagnostic_bytes: ${{ steps.seal.outputs.bytes }}
+      diagnostic_scenarios: ${{ steps.seal.outputs.scenarios }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Sample the memory the job holds
+      - &windows_chkdsk_checkout
+        uses: actions/checkout@v4
+      - &windows_chkdsk_memory_start
+        name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
-      - name: Install chore
+      - &windows_chkdsk_chore
+        name: Install chore
         uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
         if: runner.os != 'Windows'
-      - name: check out sibling repos
+      - &windows_chkdsk_siblings
+        name: check out sibling repos
         # Replaces `submodules: recursive`. The pins live in chores.yml,
         # so CI and a developer's machine read the same declaration
         # instead of restating it in YAML.
@@ -2739,11 +2737,13 @@ jobs:
             git clone --quiet --depth 1 --branch "$harness_ref" \
               https://github.com/antimatter-studios/fs-windows-test-harness.git ../fs-windows-test-harness
           fi
-      - name: Install Rust
+      - &windows_chkdsk_rust
+        name: Install Rust
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
-      - name: Install rust-img-vhd
+      - &windows_chkdsk_vhd
+        name: Install rust-img-vhd
         # Builds the in-house VHD writer (~30 s with no cache). The binary
         # lands in ~/.cargo/bin which is on PATH after
         # dtolnay/rust-toolchain.
@@ -2759,7 +2759,8 @@ jobs:
           $vhd = (Select-String -Path chores.yml -Pattern '^\s*IMG_VHD_REF:\s*(\S+)').Matches[0].Groups[1].Value
           git clone --depth 1 --branch $vhd https://github.com/antimatter-studios/rust-img-vhd.git $env:RUNNER_TEMP/rust-img-vhd
           cargo install --locked --path $env:RUNNER_TEMP/rust-img-vhd --features cli --bin rust-img-vhd
-      - name: Make this runner its own Windows VM (sshd, key auth, PowerShell)
+      - &windows_chkdsk_sshd
+        name: Make this runner its own Windows VM (sshd, key auth, PowerShell)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -2810,14 +2811,16 @@ jobs:
       # What a set of chkdsk passes means, driven with chkdsk's real reports
       # and no VM (#419). Both shells: the matrix runs win-chkdsk.ps1 under
       # Windows PowerShell 5.1 over SSH, a developer runs the test under pwsh.
-      - name: Test the chkdsk verdict
+      - &windows_chkdsk_verdict
+        name: Test the chkdsk verdict
         shell: pwsh
         run: |
           pwsh -NoProfile -File tests/scripts/chkdsk-verdict.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           powershell -NoProfile -ExecutionPolicy Bypass -File tests/scripts/chkdsk-verdict.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Build rust-ntfs (Windows)
+      - &windows_chkdsk_build
+        name: Build rust-ntfs (Windows)
         run: cargo build --profile test-opt --locked --features harness --bin rust-ntfs
       - name: Validate rmdir matrix scenarios
         shell: bash
@@ -2951,6 +2954,86 @@ jobs:
             --vm-host="${USERNAME}@localhost" \
             --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
             --vm-workdir=C:/rust-fs-ntfs-matrix
+      # The last group's VM report, green or not: each earlier group's came home
+      # when the next one started. It stays at test-diagnostics/matrix/.
+      - &windows_chkdsk_fetch
+        name: Capture Windows matrix diagnostics
+        if: always()
+        shell: bash
+        run: bash scripts/matrix-fetch-diag.sh
+      # No disk image in the artifact, the artifact within its measured size,
+      # and on a green job every scenario's step output and VM report in it.
+      # Deferred like the verdicts below, so the upload still fires.
+      - &windows_chkdsk_seal
+        name: Hold the diagnostics to what the artifact may carry
+        id: seal
+        if: always()
+        shell: bash
+        continue-on-error: true
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: bash scripts/matrix-keep-diag.sh seal "$JOB_STATUS"
+      - name: Upload diagnostics
+        # Always upload — successful runs also benefit from having the
+        # baseline metadata captured for cross-commit comparison.
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ntfs-windows-diag-${{ github.run_id }}-matrix
+          path: &windows_chkdsk_diagnostic_paths |
+            diag/
+            test-diagnostics/matrix/
+            test-diagnostics/matrix-groups/
+            !**/*.img*
+            !**/*.vhd*
+          if-no-files-found: warn
+          retention-days: 90
+      - name: Fail the job if the diagnostics seal failed
+        if: steps.seal.outcome != 'success'
+        shell: bash
+        run: |
+          echo '::error::Windows matrix diagnostics failed the seal (see Hold the diagnostics to what the artifact may carry)'
+          exit 1
+      - &windows_chkdsk_memory_report
+        name: Memory the job held
+        if: always()
+        shell: bash
+        run: scripts/job-memory.sh report 4096
+
+  validate-mkfs-windows-run-gate:
+    needs: [changes]
+    if: needs.changes.outputs.mkfs == 'true'
+    runs-on: antimatter-vps-gate
+    timeout-minutes: 1
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+    steps:
+      - id: pick
+        run: runner-gate pick windows-x64
+
+  validate-mkfs-windows-run:
+    name: Windows chkdsk execution (quotas, CLI and round-trip)
+    runs-on: ${{ needs.validate-mkfs-windows-run-gate.outputs.runner }}
+    # These groups took 51m 33s before the CLI step started in run
+    # 49509346042 attempt 2 (#1645). Both jobs keep the 120-minute bound.
+    timeout-minutes: 120
+    needs: [changes, validate-mkfs-windows-run-gate]
+    if: needs.changes.outputs.mkfs == 'true'
+    env:
+      MATRIX_KEEP_DIAG: test-diagnostics/matrix-groups
+    outputs:
+      diagnostic_bytes: ${{ steps.seal.outputs.bytes }}
+      diagnostic_scenarios: ${{ steps.seal.outputs.scenarios }}
+    steps:
+      - *windows_chkdsk_checkout
+      - *windows_chkdsk_memory_start
+      - *windows_chkdsk_chore
+      - *windows_chkdsk_siblings
+      - *windows_chkdsk_rust
+      - *windows_chkdsk_vhd
+      - *windows_chkdsk_sshd
+      - *windows_chkdsk_verdict
+      - *windows_chkdsk_build
       # Windows refusing a write past an owner's enforced hard limit: the
       # error, the file's length, the owner's usage and fsutil's view of the
       # volume before and after land in the diagnostics, measured before a
@@ -3115,12 +3198,7 @@ jobs:
             --vm-host="${USERNAME}@localhost" \
             --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
             --vm-workdir=C:/rust-fs-ntfs-matrix
-      # The last group's VM report, green or not: each earlier group's came home
-      # when the next one started. It stays at test-diagnostics/matrix/.
-      - name: Capture Windows matrix diagnostics
-        if: always()
-        shell: bash
-        run: bash scripts/matrix-fetch-diag.sh
+      - *windows_chkdsk_fetch
       # The measurement is that scenario's whole output, so a run without it
       # fails. It travels in the job's artifact like every other scenario's
       # (tests/scripts/quota-enforce-measurement.sh).
@@ -3290,17 +3368,7 @@ jobs:
         shell: pwsh
         run: |
           Dismount-DiskImage -ImagePath "$pwd\wrapper.vhd" -ErrorAction SilentlyContinue | Out-Null
-      # No disk image in the artifact, the artifact within its measured size,
-      # and on a green job every scenario's step output and VM report in it.
-      # Deferred like the verdicts below, so the upload still fires.
-      - name: Hold the diagnostics to what the artifact may carry
-        id: seal
-        if: always()
-        shell: bash
-        continue-on-error: true
-        env:
-          JOB_STATUS: ${{ job.status }}
-        run: bash scripts/matrix-keep-diag.sh seal "$JOB_STATUS"
+      - *windows_chkdsk_seal
       - name: Upload diagnostics
         # Always upload — successful runs also benefit from having the
         # baseline metadata captured for cross-commit comparison.
@@ -3308,12 +3376,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ntfs-windows-diag-${{ github.run_id }}
-          path: |
-            diag/
-            test-diagnostics/matrix/
-            test-diagnostics/matrix-groups/
-            !**/*.img*
-            !**/*.vhd*
+          path: *windows_chkdsk_diagnostic_paths
           if-no-files-found: warn
           retention-days: 90
       - name: Fail the job if chkdsk or the round-trip found issues
@@ -3364,10 +3427,7 @@ jobs:
           chkdsk_after_outcome: ${{ steps.chkdsk_after.outcome }}
           chkdsk_after_exit: ${{ steps.chkdsk_after.outputs.scan_exit }}
           seal_outcome: ${{ steps.seal.outcome }}
-      - name: Memory the job held
-        if: always()
-        shell: bash
-        run: scripts/job-memory.sh report 4096
+      - *windows_chkdsk_memory_report
 
   cli-gate:
     needs: [changes, windows-native-read-fixtures]
@@ -3504,80 +3564,6 @@ jobs:
         if: always()
         shell: bash
         run: scripts/job-memory.sh report 4096
-  box-cache-gate:
-    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (github.event_name == 'push' && github.ref == 'refs/heads/main')
-    runs-on: antimatter-vps-gate
-    timeout-minutes: 1
-    outputs:
-      runner: ${{ steps.pick.outputs.runner }}
-    steps:
-      - id: pick
-        run: runner-gate pick linux-x64-kvm
-
-  box-cache:
-    name: pinned Vagrant box cache on main
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: box-cache-gate
-    runs-on: ${{ needs.box-cache-gate.outputs.runner }}
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      # Every job has 4 GiB, guest included (#855): sampled from here on.
-      - name: Sample the memory the job holds
-        shell: bash
-        run: scripts/job-memory.sh start
-      - name: Install chore
-        uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
-        if: runner.os != 'Windows'
-      - name: chore siblings
-        run: |
-          chore siblings
-      - name: C toolchain for the gated runner
-        # Only a self-hosted Linux runner lacks it; the hosted image has it.
-        run: |
-          if [ "$RUNNER_OS" = Linux ] && [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
-            bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
-          fi
-      - name: Pinned box cache key
-        id: vm-host
-        run: echo "box-cache-key=$(bash ../fs-linux-test-harness/scripts/ci-setup-linux.sh --box-cache-key)" >> "$GITHUB_OUTPUT"
-      - name: Cache the Vagrant box
-        id: box
-        uses: actions/cache@v4
-        with:
-          path: ~/.vagrant.d/boxes
-          key: ${{ steps.vm-host.outputs.box-cache-key }}
-      - name: Upstream virtiofsd 1.14.0
-        if: steps.box.outputs.cache-hit != 'true'
-        # Ubuntu 24.04 packages virtiofsd 1.10.0, which never answers a
-        # non-UTF-8 xattr name (fs-linux-test-harness #274), and the harness's
-        # ci-setup-linux.sh no longer installs it. The tag must match
-        # LINUX_HARNESS_REF in chores.yml.
-        uses: antimatter-studios/fs-linux-test-harness/.github/actions/install-virtiofsd@latest
-      - name: KVM, QEMU, virtiofsd and Vagrant
-        if: steps.box.outputs.cache-hit != 'true'
-        run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
-      - name: Fetch the pinned box without booting a VM
-        if: steps.box.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          # The harness pins each guest's box in a map, read here the way its
-          # ci-setup-linux.sh --box-cache-key reads it, so the box fetched is
-          # the one the cache key names. This repository's [vm] names no
-          # guest, so it boots debian-12.
-          vagrantfile=../fs-linux-test-harness/vagrant/Vagrantfile
-          pin="$(grep -E '^ *"debian-12" => \["cloud-image/' "$vagrantfile" | head -1)"
-          box="$(sed -n 's/.*=> \["\(cloud-image[^"]*\)", "\([^"]*\)"\].*/\1/p' <<<"$pin")"
-          box_version="$(sed -n 's/.*=> \["\(cloud-image[^"]*\)", "\([^"]*\)"\].*/\2/p' <<<"$pin")"
-          test -n "$box"
-          test -n "$box_version"
-          vagrant box add "$box" --box-version "$box_version" --provider libvirt --architecture amd64
-
-      - name: Memory the job held
-        if: always()
-        shell: bash
-        run: scripts/job-memory.sh report 4096
   kernel-gate:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -3602,6 +3588,7 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: "0"
+      FLTH_ENGINE: qemu
       # 1536 MiB is what the job's 3072 MiB QEMU budget (harness #354) admits
       # beside the runner's 1024 MiB, and what the kernel tests run in.
       FLTH_SHARED_MEMORY: 1536M
@@ -3628,14 +3615,8 @@ jobs:
         # ci-setup-linux.sh no longer installs it. The tag must match
         # LINUX_HARNESS_REF in chores.yml.
         uses: antimatter-studios/fs-linux-test-harness/.github/actions/install-virtiofsd@latest
-      - name: KVM, QEMU, virtiofsd and Vagrant
-        id: vm-host
+      - name: Set up KVM and QEMU
         run: ../fs-linux-test-harness/scripts/ci-setup-linux.sh
-      - name: Cache the Vagrant box
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.vagrant.d/boxes
-          key: ${{ steps.vm-host.outputs.box-cache-key }}
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
         with:
@@ -3734,7 +3715,7 @@ jobs:
         shell: bash
         run: scripts/job-memory.sh report 4096
   validate-mkfs-windows-gate:
-    needs: [changes, validate-mkfs-windows-run]
+    needs: [changes, validate-mkfs-windows-run, validate-mkfs-windows-matrix]
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && always()
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
@@ -3749,7 +3730,7 @@ jobs:
     runs-on: ${{ needs.validate-mkfs-windows-gate.outputs.runner || 'ubuntu-24.04' }}
     timeout-minutes: 3
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && always()
-    needs: [changes, validate-mkfs-windows-run, validate-mkfs-windows-gate]
+    needs: [changes, validate-mkfs-windows-run, validate-mkfs-windows-matrix, validate-mkfs-windows-gate]
     steps:
       - uses: actions/checkout@v4
       - name: Sample the memory the job holds
@@ -3761,6 +3742,19 @@ jobs:
           REF: ${{ github.ref }}
           GATE_NEEDS_JSON: ${{ toJSON(needs) }}
         run: bash scripts/ci-verdict.sh windows
+      # Validate the original byte budget and distinct-scenario floor over
+      # the reports from both Windows jobs, before publishing a green verdict.
+      - name: Check the combined Windows diagnostics
+        if: needs.changes.outputs.mkfs == 'true'
+        shell: bash
+        env:
+          RUN_BYTES: ${{ needs.validate-mkfs-windows-run.outputs.diagnostic_bytes }}
+          MATRIX_BYTES: ${{ needs.validate-mkfs-windows-matrix.outputs.diagnostic_bytes }}
+          RUN_SCENARIOS: ${{ needs.validate-mkfs-windows-run.outputs.diagnostic_scenarios }}
+          MATRIX_SCENARIOS: ${{ needs.validate-mkfs-windows-matrix.outputs.diagnostic_scenarios }}
+        run: |
+          bash scripts/matrix-keep-diag.sh check-combined \
+            "$RUN_BYTES" "$MATRIX_BYTES" "$RUN_SCENARIOS" "$MATRIX_SCENARIOS"
       - name: Memory the job held
         if: always()
         shell: bash

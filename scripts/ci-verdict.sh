@@ -16,12 +16,13 @@ set -euo pipefail
 
 case "${1:-}" in
     windows)
-        filter='(.changes.result == "success") and
-            ((.changes.outputs.mkfs == "true" and
-              .["validate-mkfs-windows-run"].result == "success") or
+        filter='def windows($result):
+                .["validate-mkfs-windows-run"].result == $result and
+                .["validate-mkfs-windows-matrix"].result == $result;
+            (.changes.result == "success") and
+            ((.changes.outputs.mkfs == "true" and windows("success")) or
              ($event == "push" and $ref == "refs/heads/main" and
-              .changes.outputs.mkfs == "false" and
-              .["validate-mkfs-windows-run"].result == "skipped"))'
+              .changes.outputs.mkfs == "false" and windows("skipped")))'
         ;;
     aggregate)
         # Two halves. EVERY job in `needs` must be green, so a job added to
@@ -58,5 +59,10 @@ esac
 
 if ! printf '%s' "${GATE_NEEDS_JSON:-}" | jq -e --arg code "${CODE:-}" --arg event "${EVENT:-}" --arg ref "${REF:-}" ". as \$needs | $filter" >/dev/null; then
     echo "CI $1 verdict failed: a required job failed, was cancelled, or was unexpectedly skipped" >&2
+    if [ "$1" = windows ]; then
+        printf '%s' "${GATE_NEEDS_JSON:-}" | jq -r '
+            ["validate-mkfs-windows-run", "validate-mkfs-windows-matrix"][] as $job |
+            "\($job): \(.[$job].result // "missing")"' >&2
+    fi
     exit 1
 fi

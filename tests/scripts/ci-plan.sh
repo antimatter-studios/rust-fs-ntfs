@@ -74,30 +74,6 @@ for job in validate-mkfs-windows ci-ok; do
     grep -Fq 'REF: ${{ github.ref }}' <<<"$verdict" && ok || bad "$job does not bind skipped-job exceptions to main"
 done
 
-# THE JOB BLOCK IS MATCHED WITH A HERE-STRING, NOT A PIPE. `grep -q` exits
-# at its first match and closes the pipe it reads; the writer then gets EPIPE,
-# and `pipefail` reports that as the pipeline's status, so a match it found
-# reads as a failure. Seen on a runner as `printf: write error: Broken pipe`
-# above a `FAIL` for an assertion that had matched.
-box_cache="$(sed -n '/^  box-cache:/,/^  kernel-gate:/p' "$CI")"
-# Every job carries the draft guard in front of its condition: a push to a
-# draft allocates nothing. Strip it before reading what the job is gated on.
-draft_guard="github.event_name != 'pull_request' || !github.event.pull_request.draft"
-box_cache_if="$(sed -n 's/^    if: //p' <<<"$box_cache" | head -1)"
-box_cache_if="$(sed -e "s/^($draft_guard) && (//" -e 's/)$//' <<<"$box_cache_if")"
-[ "$box_cache_if" = "github.event_name == 'push' && github.ref == 'refs/heads/main'" ] && ok || bad "box cache must run only on a push to main"
-grep -q '^          chore siblings$' <<<"$box_cache" && ok || bad "box cache does not use the pinned siblings"
-grep -q 'ci-setup-linux.sh --box-cache-key' <<<"$box_cache" && ok || bad "box cache key does not come from the pinned harness"
-grep -q 'key: \${{ steps.vm-host.outputs.box-cache-key }}' <<<"$box_cache" && ok || bad "box cache key differs from the kernel job"
-grep -q 'path: ~/.vagrant.d/boxes' <<<"$box_cache" && ok || bad "box cache path differs from the kernel job"
-grep -q 'vagrant box add "$box" --box-version "$box_version" --provider libvirt --architecture amd64' <<<"$box_cache" && ok || bad "box cache does not fetch the pinned Linux box"
-# Its only `needs:` is its own runner gate: the gate reads nothing from a suite.
-box_cache_without_gate="$(grep -v '^    needs: box-cache-gate$' <<<"$box_cache")"
-if grep -Eq 'needs:|vagrant up|chore (test|linux:up|vm:up)' <<<"$box_cache_without_gate"; then
-    bad "box cache must not depend on a suite or boot a VM"
-else
-    ok
-fi
 # WHICH JOBS MAY BE SKIPPED IS DECLARED IN THE WORKFLOW, not on the chore
 # task. ci-gate reads ci.yml's top-level env as CI inherits it, and a value on
 # the task's command line is a process override that takes precedence -- so a
@@ -108,13 +84,6 @@ if grep -q 'CI_GATE_NON_GATING=' "$ROOT/chores.yml"; then
 else
     ok
 fi
-ci_ok="$(sed -n '/^  ci-ok:/,$p' "$CI")"
-if grep -q 'needs:.*box-cache' <<<"$ci_ok"; then
-    bad "box cache must not lengthen the merge queue path"
-else
-    ok
-fi
-
 oversized_job="$(printf 'first match\n%1048576s\n' '')"
 legacy_output="$({
     export LC_ALL=C

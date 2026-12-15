@@ -20,8 +20,8 @@ check() {
     fi
 }
 
-windows_true='{"changes":{"result":"success","outputs":{"mkfs":"true"}},"validate-mkfs-windows-run":{"result":"success"}}'
-windows_false='{"changes":{"result":"success","outputs":{"mkfs":"false"}},"validate-mkfs-windows-run":{"result":"skipped"}}'
+windows_true='{"changes":{"result":"success","outputs":{"mkfs":"true"}},"validate-mkfs-windows-run":{"result":"success"},"validate-mkfs-windows-matrix":{"result":"success"}}'
+windows_false='{"changes":{"result":"success","outputs":{"mkfs":"false"}},"validate-mkfs-windows-run":{"result":"skipped"},"validate-mkfs-windows-matrix":{"result":"skipped"}}'
 aggregate='{"test-linux-x64":{"result":"success"},"test-linux-arm64":{"result":"success"},"windows-native-read-fixtures":{"result":"success"},"integration":{"result":"success"},"changes":{"result":"success"},"validate-mkfs-windows":{"result":"success"},"cli":{"result":"success"},"kernel":{"result":"success"},"semver":{"result":"success"}}'
 
 check windows-required-ran windows pass "$windows_true"
@@ -29,7 +29,14 @@ check windows-unneeded-skipped windows pass "$windows_false"
 check windows-pull-request-skipped windows fail "$windows_false" true pull_request refs/pull/1/merge
 check windows-merge-queue-skipped windows fail "$windows_false" true merge_group refs/heads/gh-readonly-queue/main/pr-1-abc
 check windows-unknown-event-skipped windows fail "$windows_false" false '' ''
-check windows-required-skipped windows fail "$(jq -c '.["validate-mkfs-windows-run"].result="skipped"' <<< "$windows_true")"
+for job in validate-mkfs-windows-run validate-mkfs-windows-matrix; do
+    for result in failure cancelled skipped; do
+        check "windows-$job-$result" windows fail \
+            "$(jq -c --arg job "$job" --arg result "$result" '.[$job].result=$result' <<< "$windows_true")"
+    done
+    check "windows-$job-missing" windows fail \
+        "$(jq -c --arg job "$job" 'del(.[$job])' <<< "$windows_true")"
+done
 check windows-unneeded-failed windows fail "$(jq -c '.["validate-mkfs-windows-run"].result="failure"' <<< "$windows_false")"
 check windows-filter-failed windows fail "$(jq -c '.changes.result="failure"' <<< "$windows_true")"
 check windows-missing-run windows fail '{"changes":{"result":"success","outputs":{"mkfs":"true"}}}'
