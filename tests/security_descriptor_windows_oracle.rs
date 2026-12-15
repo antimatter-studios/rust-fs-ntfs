@@ -653,6 +653,8 @@ extern "system" {
         defaulted: i32,
     ) -> i32;
     fn SetSecurityDescriptorControl(sd: *mut c_void, mask: u16, bits: u16) -> i32;
+    fn SetSecurityDescriptorRMControl(sd: *mut c_void, control: *const u8) -> u32;
+    fn GetSecurityDescriptorRMControl(sd: *const c_void, control: *mut u8) -> u32;
     fn GetSecurityDescriptorSacl(
         sd: *const c_void,
         present: *mut i32,
@@ -725,6 +727,8 @@ enum Role {
 
 #[test]
 fn windows_built_acl_presence_states_match_both_roles() {
+    const RM_CONTROL: u8 = 0xa5;
+    const RM_CONTROL_VALID: u16 = 0x4000;
     let world = wide("WD");
     let mut world_sid = ptr::null_mut();
     assert_ne!(
@@ -770,6 +774,7 @@ fn windows_built_acl_presence_states_match_both_roles() {
                     assert_ne!(SetSecurityDescriptorSacl(abs, sp, sa, defaulted), 0);
                     if flags != 0 {
                         assert_ne!(SetSecurityDescriptorControl(abs, flags, flags), 0);
+                        assert_eq!(SetSecurityDescriptorRMControl(abs, &RM_CONTROL), 0);
                     }
                     let rel = relative.as_mut_ptr().cast::<c_void>();
                     assert_ne!(
@@ -789,6 +794,8 @@ fn windows_built_acl_presence_states_match_both_roles() {
                     );
                     assert_eq!(decoded.header.control, control, "{dacl:?}/{sacl:?}");
                     assert_eq!(control & flags, flags, "protected bits retained");
+                    assert_eq!(control & RM_CONTROL_VALID != 0, flags != 0);
+                    assert_eq!(u32::from(decoded.header.revision), revision);
                     let h = decoded.header;
                     let wd = windows_role(rel, false);
                     let ws = windows_role(rel, true);
@@ -825,6 +832,27 @@ fn windows_built_acl_presence_states_match_both_roles() {
                             let at = w.offset.unwrap();
                             assert_eq!(acl.as_bytes(), &bytes[at..at + w.acl_size as usize]);
                         }
+                    }
+                    // This matrix also covers the null SACL absent from the SDDL cases.
+                    let rebuilt = DescriptorParts::from_descriptor(&decoded).encode();
+                    assert_eq!(rebuilt, bytes, "round trip {dacl:?}/{sacl:?} {flags:#x}");
+                    let mut rebuilt_aligned = [0u64; 64];
+                    let rebuilt_ptr = rebuilt_aligned.as_mut_ptr().cast::<c_void>();
+                    ptr::copy_nonoverlapping(
+                        rebuilt.as_ptr(),
+                        rebuilt_ptr.cast::<u8>(),
+                        rebuilt.len(),
+                    );
+                    assert_ne!(IsValidSecurityDescriptor(rebuilt_ptr), 0);
+                    assert_eq!(windows_role(rebuilt_ptr, false), wd);
+                    assert_eq!(windows_role(rebuilt_ptr, true), ws);
+                    if flags != 0 {
+                        let mut rebuilt_control = 0;
+                        assert_eq!(
+                            GetSecurityDescriptorRMControl(rebuilt_ptr, &mut rebuilt_control),
+                            0
+                        );
+                        assert_eq!(rebuilt_control, RM_CONTROL);
                     }
                     // Negative controls on Windows-authored bytes: an ACL
                     // offset with its present bit cleared, and an offset past
