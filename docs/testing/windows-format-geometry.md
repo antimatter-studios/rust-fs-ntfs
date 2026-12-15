@@ -101,9 +101,12 @@ No third-party NTFS implementation source is used.
 `test-disks/windows-small-volume-4k.tsv` retains the smallest-volume rows
 (#961) from run 49057497111 on `main` b62be2bd: every deterministic field of
 `small-volume.json`, leaving out only the formatter's Activity ID, the drive
-letter, the capture time and the runner image version. `mkfs_plan_agreement`
-formats each size with a dry run and compares (#1585, STRUCT-10): refusals
-and capacity agree; Windows' smallest 4 KiB-cluster volume is 3 MiB and this
-formatter's is 5 MiB, and `$MFT`, `$MFTMirr` and `$LogFile` (2 MiB on
-Windows) are placed and sized differently. The test lists those divergences
-exactly, so a change in either direction fails until the list is updated.
+letter, the capture time and the runner image version. Windows accepted 3 MiB
+and up with 4 KiB clusters, 1 KiB file records and a 2 MiB log. This formatter
+accepted 5 MiB and up with its default 4 KiB file records and a 3,866,624-byte
+log, sized to match the restart pages it writes. `mkfs_plan_agreement` checks
+the captured native layout and compares capacity at every mutually accepted
+size (#1585, STRUCT-10). It also formats each accepted volume, compares the
+applied and dry-run plans, checks `$MFT` and `$MFTMirr` locations in the boot
+sector, and reads the file record size and actual `$LogFile` size through the
+independent `ntfs` reader.

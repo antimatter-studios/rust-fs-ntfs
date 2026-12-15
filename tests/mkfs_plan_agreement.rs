@@ -212,35 +212,6 @@ fn a_refused_format_is_refused_alike_by_its_dry_run_and_changes_nothing() {
 /// letter, the capture time and the runner image version.
 const WINDOWS_SMALL_VOLUMES: &str = include_str!("../test-disks/windows-small-volume-4k.tsv");
 
-/// Where this formatter does not do what Windows did at the same size, as
-/// `(size_mib, field)`. The list is exact: a size that starts to agree, or a
-/// new disagreement, fails the comparison until this list says so. These are
-/// findings against Windows, not a statement that they are right.
-const KNOWN_DIVERGENCES: &[(u64, &str)] = &[
-    // Windows formats 3 and 4 MiB; this formatter's $LogFile alone
-    // (0x3B_0000 bytes) does not leave room for the rest until 5 MiB.
-    (3, "refused"),
-    (4, "refused"),
-    (5, "mft_lcn"),
-    (5, "mftmirr_lcn"),
-    (5, "logfile_bytes"),
-    (6, "mft_lcn"),
-    (6, "mftmirr_lcn"),
-    (6, "logfile_bytes"),
-    (7, "mft_lcn"),
-    (7, "mftmirr_lcn"),
-    (7, "logfile_bytes"),
-    (8, "mft_lcn"),
-    (8, "mftmirr_lcn"),
-    (8, "logfile_bytes"),
-    (12, "mft_lcn"),
-    (12, "mftmirr_lcn"),
-    (12, "logfile_bytes"),
-    (16, "mft_lcn"),
-    (16, "mftmirr_lcn"),
-    (16, "logfile_bytes"),
-];
-
 #[test]
 fn the_smallest_volumes_compare_with_what_windows_formats_at_4_kib_clusters() {
     let mut lines = WINDOWS_SMALL_VOLUMES.lines();
@@ -249,71 +220,74 @@ fn the_smallest_volumes_compare_with_what_windows_formats_at_4_kib_clusters() {
         "size_mib\tpartition_bytes\taccepted\terror_id\ttotal_clusters\
          \trecord_bytes\tmft_lcn\tmftmirr_lcn\tlog_bytes"
     );
-    let mut divergences = Vec::new();
-    let mut windows_smallest = None;
-    let mut ours_smallest = None;
-    let mut rows = 0;
+    let mut sizes = Vec::new();
     for line in lines {
         let f: Vec<&str> = line.split('\t').collect();
         assert_eq!(f.len(), 9, "row {line:?}");
         let size_mib: u64 = f[0].parse().unwrap();
         let bytes: u64 = f[1].parse().unwrap();
         assert_eq!(bytes, size_mib * 1024 * 1024, "row {line:?}");
-        let windows_accepts = match f[2] {
-            "yes" => true,
-            "no" => false,
-            other => panic!("accepted is yes or no, not {other:?}"),
-        };
-        rows += 1;
+        sizes.push(size_mib);
+
+        // The native capture formatted 3 MiB and up, with 1 KiB records,
+        // $MFTMirr at LCN 2 and a 2 MiB log at every accepted size.
+        if size_mib < 3 {
+            assert_eq!(f[2], "no", "{size_mib} MiB: Windows admission");
+            assert_eq!(f[3], "StorageWMI 4097 Format-Volume");
+            assert_eq!(&f[4..], &["-"; 5]);
+        } else {
+            assert_eq!(f[2], "yes", "{size_mib} MiB: Windows admission");
+            assert_eq!(f[3], "-");
+            assert_eq!(f[4].parse::<u64>().unwrap(), bytes / 4096 - 1);
+            assert_eq!(f[5], "1024");
+            assert_eq!(f[6].parse::<u64>().unwrap(), bytes / 4096 / 3);
+            assert_eq!(f[7], "2");
+            assert_eq!(f[8], "2097152");
+        }
 
         let img = sized_image(&format!("plan_small_{size_mib}"), bytes);
-        let (ok, report, stderr) = mkfs(&["--dry-run", "-c", "4096", "--serial", "0x1585"], &img);
-        if windows_accepts {
-            windows_smallest.get_or_insert(size_mib);
-        }
-        if ok {
-            ours_smallest.get_or_insert(size_mib);
-        }
-        match (windows_accepts, ok) {
-            (false, false) => assert!(stderr.contains("too small"), "{size_mib} MiB: {stderr}"),
-            (false, true) => divergences.push((size_mib, "accepted")),
-            (true, false) => {
-                assert!(stderr.contains("too small"), "{size_mib} MiB: {stderr}");
-                divergences.push((size_mib, "refused"));
-            }
-            (true, true) => {
-                let plan = &report.as_ref().unwrap()["plan"];
-                // Capacity: whole clusters, the last sector kept for the
-                // backup boot sector, exactly as Windows counted them.
-                assert_eq!(
-                    num(plan, "total_clusters"),
-                    f[4].parse::<u64>().unwrap(),
-                    "{size_mib} MiB: total clusters"
-                );
-                assert_eq!(num(plan, "cluster_size"), 4096);
-                for (field, ours, windows) in [
-                    ("mft_lcn", num(plan, "mft_lcn"), f[6]),
-                    ("mftmirr_lcn", num(plan, "mftmirr_lcn"), f[7]),
-                    ("logfile_bytes", num(plan, "logfile_bytes"), f[8]),
-                ] {
-                    if ours != windows.parse::<u64>().unwrap() {
-                        divergences.push((size_mib, field));
-                    }
-                }
-            }
+        let args = ["-c", "4096", "--serial", "0x1585"];
+        let (ok, report, stderr) = mkfs(&[&["--dry-run"][..], &args].concat(), &img);
+        // This formatter's log needs 0x3B_0000 bytes to match the restart
+        // pages it writes. The smallest measured volume it can format is 5 MiB.
+        assert_eq!(ok, size_mib >= 5, "{size_mib} MiB: {stderr}");
+        if let Some(report) = report {
+            let plan = &report["plan"];
+            assert_eq!(num(plan, "total_clusters"), f[4].parse::<u64>().unwrap());
+            assert_eq!(num(plan, "cluster_size"), 4096);
+            assert_eq!(num(plan, "mft_record_size"), 4096);
+            assert_eq!(num(plan, "mft_lcn"), 4);
+            assert!(num(plan, "mftmirr_lcn") >= bytes / 4096 / 2);
+            assert_eq!(num(plan, "logfile_bytes"), 0x3B_0000);
+
+            let (formatted, applied, stderr) = mkfs(&args, &img);
+            assert!(formatted, "{size_mib} MiB: {stderr}");
+            assert_eq!(applied.unwrap()["plan"], *plan, "{size_mib} MiB: plan");
+            let boot = boot_sector(&img);
+            assert_eq!(le_u64(&boot, 0x30), num(plan, "mft_lcn"));
+            assert_eq!(le_u64(&boot, 0x38), num(plan, "mftmirr_lcn"));
+
+            let mut reader = std::io::BufReader::new(File::open(&img).unwrap());
+            let independent = ntfs::Ntfs::new(&mut reader).expect("parse the formatted volume");
+            assert_eq!(
+                u64::from(independent.file_record_size()),
+                num(plan, "mft_record_size")
+            );
+            let record = independent.file(&mut reader, 2).expect("read $LogFile");
+            let data = record
+                .data(&mut reader, "")
+                .unwrap()
+                .expect("$LogFile:$DATA");
+            let bytes = data.to_attribute().unwrap().value_length();
+            assert_eq!(
+                bytes,
+                num(plan, "logfile_bytes"),
+                "{size_mib} MiB: $LogFile"
+            );
+        } else {
+            assert!(stderr.contains("too small"), "{size_mib} MiB: {stderr}");
         }
         let _ = std::fs::remove_file(&img);
     }
-    assert_eq!(rows, 10, "every captured size is compared");
-    assert_eq!(
-        windows_smallest,
-        Some(3),
-        "Windows' smallest 4 KiB-cluster NTFS volume"
-    );
-    assert_eq!(
-        ours_smallest,
-        Some(5),
-        "this formatter's smallest 4 KiB-cluster volume"
-    );
-    assert_eq!(divergences, KNOWN_DIVERGENCES, "divergences from Windows");
+    assert_eq!(sizes, [1, 2, 3, 4, 5, 6, 7, 8, 12, 16]);
 }
