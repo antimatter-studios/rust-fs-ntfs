@@ -645,11 +645,12 @@ pub struct Placement {
 /// Absent, null and empty ACLs stay distinct: absent is a clear present bit in
 /// `control`, null is a set bit with `None`, empty is `Some` with no ACEs.
 /// `layout` keeps the stored order of the components, shared offsets and the
-/// bytes between them, and `tail` keeps every byte after the last component,
-/// so [`DescriptorParts::encode`] rebuilds a parsed descriptor byte for byte.
-/// Components whose stored bytes overlap another's (other than a shared start)
-/// are left out of `layout` and laid out after the others in SACL, DACL,
-/// owner, group order, so their rebuild is valid but not byte-identical.
+/// bytes between them. [`DescriptorParts::encode`] rebuilds descriptors with
+/// disjoint or identical component spans byte for byte. Components with
+/// identical spans share a placement. Other overlapping components are laid
+/// out after `layout` in SACL, DACL, owner, group order. `tail` starts after the
+/// end of every stored component, including any component that moves during
+/// reconstruction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DescriptorParts {
     pub revision: u8,
@@ -704,7 +705,10 @@ impl DescriptorParts {
                 continue;
             }
             if offset < end {
-                continue; // overlaps: rebuilt canonically, see the type's docs
+                // This component will be placed separately. Its stored bytes
+                // still count as part of the descriptor, including for EOF.
+                end = end.max(offset + len);
+                continue;
             }
             layout.push(Placement {
                 roles: vec![role],
