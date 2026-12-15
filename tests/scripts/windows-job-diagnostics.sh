@@ -418,6 +418,30 @@ if lost:
 if seal is not None and results[seal["name"]][0] != "success":
     fail(f"failing job: a partial run failed the seal step:\n{results[seal['name']][1][-600:]}")
 
+# ── A cancelled run can leave several started scenarios without a result.
+# The harness creates a scenario directory before taking a slot, so an
+# empty directory alone is not evidence that a scenario started.
+box, consumer = sandbox("cancelled")
+env = base_env(box)
+env.update(MATRIX_KEEP_DIAG=job["env"]["MATRIX_KEEP_DIAG"], GITHUB_OUTPUT=f"{box}/outputs")
+matrix = f"{consumer}/test-diagnostics/matrix"
+for path in ("in-flight/step-00", "between-steps/step-02", "finished/step-00", "queued"):
+    os.makedirs(f"{matrix}/{path}")
+with open(f"{matrix}/finished/result.json", "w", encoding="utf-8") as receipt:
+    receipt.write("{}\n")
+with open(f"{matrix}/between-steps/step-02/step.json", "w", encoding="utf-8") as receipt:
+    receipt.write("{}\n")
+result = subprocess.run(["bash", "scripts/matrix-keep-diag.sh", "seal", "cancelled"],
+                        cwd=consumer, env=env, capture_output=True, text=True)
+for name in ("in-flight", "between-steps"):
+    if f"::error::Windows matrix cancelled before scenario {name} produced a verdict" not in result.stdout:
+        fail(f"cancelled job: the diagnostics did not name {name}:\n{result.stdout}{result.stderr}")
+for name in ("finished", "queued"):
+    if f"scenario {name} produced a verdict" in result.stdout:
+        fail(f"cancelled job: the diagnostics falsely reported {name} as interrupted")
+if result.returncode != 0 or os.path.exists(env["GITHUB_OUTPUT"]):
+    fail("cancelled job: partial diagnostics must remain uploadable without a green seal")
+
 # ── What must not reach an artifact, and an unreachable VM, on a run the
 # scenarios passed: the scenario's step stays green, and the seal step names it.
 LITTER = "win-format-win-quota-mac-write-win-chkdsk"
