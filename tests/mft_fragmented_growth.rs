@@ -12,7 +12,7 @@ use crate::common::counted_saves;
 
 use counted_saves::UnsyncedIo;
 use fs_ntfs::attr_io::{self, AttrType};
-use fs_ntfs::block_io::BlockIo;
+use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::data_runs::{self, DataRun};
 use fs_ntfs::mft_bitmap::{self, MftBitmap};
 use fs_ntfs::mkfs::format_filesystem;
@@ -29,7 +29,7 @@ const FIRST_USER_RECORD: u64 = 24;
 ///
 /// Returns the clusters the fixture took to fragment the free space, which
 /// no file owns: a test gives them back before the volume is checked.
-fn full_mft_on_fragmented_free_space(tag: &str) -> (UnsyncedIo, MftBitmap, Vec<u64>) {
+fn full_mft_on_fragmented_free_space(tag: &str) -> (UnsyncedIo, MftBitmap, Vec<u64>, String) {
     let img = common::temp_image_path(format!("mft_frag_{tag}"));
     static FORMATTED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     counted_saves::copy_image_seed(&FORMATTED, &img, |seed| {
@@ -69,10 +69,10 @@ fn full_mft_on_fragmented_free_space(tag: &str) -> (UnsyncedIo, MftBitmap, Vec<u
             .is_none(),
         "the fixture left two free clusters side by side"
     );
-    (io, bm, filler)
+    (io, bm, filler, img)
 }
 
-fn mft_runs(io: &mut UnsyncedIo) -> Vec<DataRun> {
+fn mft_runs(io: &mut impl BlockIo) -> Vec<DataRun> {
     let (_, record) = mft_io::read_mft_record_io(io, 0).expect("read record 0");
     let data = attr_io::find_attribute(&record, AttrType::Data, None).expect("$MFT:$DATA");
     let start = data.attr_offset
@@ -83,9 +83,108 @@ fn mft_runs(io: &mut UnsyncedIo) -> Vec<DataRun> {
         .expect("decode $MFT's run list")
 }
 
+#[derive(Clone, Copy, Debug)]
+enum PublishFault {
+    PrimarySync,
+    MirrorWrite,
+}
+
+struct FaultyPublish<'a> {
+    inner: &'a mut UnsyncedIo,
+    primary_at: u64,
+    mirror_at: u64,
+    fault: PublishFault,
+    primary_written: bool,
+    failed: bool,
+}
+
+impl BlockIo for FaultyPublish<'_> {
+    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
+        self.inner.read_exact_at(offset, buf)
+    }
+
+    fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), String> {
+        if !self.failed
+            && offset == self.mirror_at
+            && matches!(self.fault, PublishFault::MirrorWrite)
+        {
+            assert!(self.primary_written, "mirror write preceded primary write");
+            self.failed = true;
+            return Err("injected MFT mirror write failure".into());
+        }
+        self.inner.write_all_at(offset, buf)?;
+        self.primary_written |= offset == self.primary_at;
+        Ok(())
+    }
+
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+
+    fn sync(&mut self) -> Result<(), String> {
+        if !self.failed && self.primary_written && matches!(self.fault, PublishFault::PrimarySync) {
+            self.failed = true;
+            return Err("injected MFT primary sync failure".into());
+        }
+        self.inner.sync()
+    }
+}
+
+#[test]
+fn failed_mft_publication_restores_the_run_list_before_releasing_clusters() {
+    for (tag, fault) in [
+        ("primary_sync", PublishFault::PrimarySync),
+        ("mirror_write", PublishFault::MirrorWrite),
+    ] {
+        let (mut io, before, _, path) = full_mft_on_fragmented_free_space(tag);
+        let runs = mft_runs(&mut io);
+        let volume = bitmap::locate_bitmap_io(&mut io).expect("locate $Bitmap");
+        let free = bitmap::count_free_io(&mut io, &volume).expect("count free clusters");
+        let primary_at = before.params.mft_lcn * before.params.cluster_size;
+        let mirror_at = before.params.mft_mirror_offset().expect("mirror offset");
+        let mut faulty = FaultyPublish {
+            inner: &mut io,
+            primary_at,
+            mirror_at,
+            fault,
+            primary_written: false,
+            failed: false,
+        };
+        let error = write::create_file_io(&mut faulty, "/", "f").expect_err("publication failed");
+        assert!(
+            faulty.failed,
+            "the {fault:?} injection did not run: {error:?}"
+        );
+        io.persist().expect("persist after the fault");
+        drop(io);
+
+        let mut reopened = PathIo::open_ro(Path::new(&path)).expect("reopen the image");
+        let found = mft_runs(&mut reopened);
+        for run in &found {
+            let lcn = run.lcn.expect("$MFT is allocated");
+            for cluster in lcn..lcn + run.length {
+                assert!(
+                    bitmap::is_allocated_io(&mut reopened, &volume, cluster).unwrap(),
+                    "{fault:?}: $MFT names free cluster {cluster}"
+                );
+            }
+        }
+        assert_eq!(found, runs, "{fault:?}: rollback restores the old run list");
+        assert_eq!(bitmap::count_free_io(&mut reopened, &volume).unwrap(), free);
+        let mut primary = vec![0; before.params.file_record_size as usize];
+        let mut mirror = primary.clone();
+        reopened.read_exact_at(primary_at, &mut primary).unwrap();
+        reopened.read_exact_at(mirror_at, &mut mirror).unwrap();
+        assert_eq!(
+            primary, mirror,
+            "{fault:?}: the two copies agree after rollback"
+        );
+    }
+}
+
 #[test]
 fn a_full_mft_grows_into_fragmented_free_space() {
-    let (mut io, before, filler) = full_mft_on_fragmented_free_space("grow");
+    let (mut io, before, filler, _) = full_mft_on_fragmented_free_space("grow");
     let runs_before = mft_runs(&mut io);
     let volume = bitmap::locate_bitmap_io(&mut io).expect("locate $Bitmap");
     let free_before = bitmap::count_free_io(&mut io, &volume).expect("count free clusters");
@@ -154,7 +253,7 @@ fn a_full_mft_grows_into_fragmented_free_space() {
 /// is refused as no space and changes neither `$Bitmap` nor record zero.
 #[test]
 fn growth_without_enough_free_clusters_is_refused_unchanged() {
-    let (mut io, before, _) = full_mft_on_fragmented_free_space("exhausted");
+    let (mut io, before, _, _) = full_mft_on_fragmented_free_space("exhausted");
     let volume = bitmap::locate_bitmap_io(&mut io).expect("locate $Bitmap");
     let need = 64 * before.params.file_record_size / before.params.cluster_size;
     // Leave need - 1 free clusters, each alone.
