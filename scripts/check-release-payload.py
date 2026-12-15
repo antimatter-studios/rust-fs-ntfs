@@ -1,12 +1,21 @@
 #!/usr/bin/env python3
 """Verify the repository files declared for the CLI release tarball."""
 
+import hashlib
 import sys
 import tomllib
+from pathlib import Path
 
 
 REQUIRED_LICENSES = ("LICENSE-APACHE", "LICENSE-MIT", "NOTICE", "THIRD-PARTY-LICENSES.md")
 CAVEATS = "packaging/CAVEATS"
+# The two static licence files distributed by this repository. Digest the
+# reviewed text with LF endings so Windows checkouts can use CRLF. A change
+# to the text needs licence review before updating its digest.
+REVIEWED_LICENSE_DIGESTS = {
+    "LICENSE-APACHE": "1970c7b04567ce933b18562e8ddd2893bd491e5ddb8a1d97f36d2c2164ac2417",
+    "LICENSE-MIT": "50fc10dda46e5f04fbdc22d821f7fb0eedc90dcec611718c5cb155603ee6fb9d",
+}
 
 
 def main(manifest):
@@ -34,6 +43,20 @@ def main(manifest):
     if caveats != CAVEATS:
         print(f"the release tarball declares an unreviewed caveats source {caveats!r}", file=sys.stderr)
         failed = True
+    if failed:
+        return 1
+
+    for name, expected in REVIEWED_LICENSE_DIGESTS.items():
+        try:
+            contents = (Path(manifest).parent / name).read_bytes()
+        except OSError as error:
+            print(f"{name}: cannot read the reviewed licence: {error}", file=sys.stderr)
+            failed = True
+            continue
+        actual = hashlib.sha256(contents.replace(b"\r\n", b"\n")).hexdigest()
+        if actual != expected:
+            print(f"{name}: does not match the reviewed licence text", file=sys.stderr)
+            failed = True
     return int(failed)
 
 
