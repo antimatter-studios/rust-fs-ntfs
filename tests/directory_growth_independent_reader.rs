@@ -14,9 +14,10 @@
 
 use crate::common;
 
+use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::mkfs::format_filesystem;
-use fs_ntfs::{fsck, mft_io, write};
+use fs_ntfs::{fsck, idx_block, mft_io, write};
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -66,7 +67,7 @@ fn ntfsls(img: &str, directory: &str) -> Vec<String> {
 }
 
 // The mutators' preflight, as `index_bitmap_growth.rs` runs it.
-fn prepare_write(io: &mut PathIo) {
+fn prepare_write(io: &mut impl BlockIo) {
     let boot = mft_io::read_boot_params_io(io).expect("read fixture geometry");
     assert_eq!(boot.bytes_per_sector, 512);
     assert_eq!(boot.cluster_size, u64::from(CLUSTER));
@@ -179,4 +180,136 @@ fn ntfs_3g_lists_a_directory_grown_past_sixty_four_index_blocks() {
     );
 
     std::fs::remove_file(&img).unwrap();
+}
+
+#[test]
+fn ntfs_3g_reads_fragmented_index_growth_and_collapse_with_a_nonresident_bitmap() {
+    use common::{counted_saves::UnsyncedIo, ScratchVolume};
+
+    const EARLIER: usize = 72;
+    const TOTAL: usize = 480;
+    // Long keys drive splits and root push-down with fewer file creations.
+    let suffix = "x".repeat(200);
+    let names: Vec<_> = (0..TOTAL).map(|i| format!("f_{i:04}_{suffix}")).collect();
+    let payloads: Vec<_> = (0..EARLIER)
+        .map(|i| {
+            // Interleave reservations for nonresident file data with index growth.
+            let size = if i % 8 == 0 { 8192 } else { 23 };
+            vec![i as u8; size]
+        })
+        .collect();
+
+    let image = ScratchVolume::new("fragmented-index-ntfs-3g", VOL_SIZE);
+    let mut io = UnsyncedIo::open_scratch(image.path()).expect("open scratch volume");
+    format_filesystem(
+        &mut io,
+        VOL_SIZE,
+        CLUSTER,
+        CLUSTER,
+        Some("FRAGI30"),
+        Some(1585),
+    )
+    .expect("format");
+    prepare_write(&mut io);
+    let directory = write::mkdir_io(&mut io, "/", "d").expect("mkdir");
+    io.assert_saved();
+
+    for (name, payload) in names.iter().zip(&payloads) {
+        prepare_write(&mut io);
+        write::create_file_io(&mut io, "/d", name).expect("create earlier file");
+        io.assert_saved();
+        prepare_write(&mut io);
+        write::write_file_contents_io(&mut io, &format!("/d/{name}"), payload)
+            .expect("write earlier file");
+        io.assert_saved();
+    }
+
+    let initial = idx_block::load_for_directory_io(&mut io, directory).expect("initial index");
+    assert_eq!(
+        initial.bitmap.len(),
+        8,
+        "the fixture begins below 64 blocks"
+    );
+    // Model a bitmap moved out of a full base record, as in #1600.
+    prepare_write(&mut io);
+    write::promote_attribute_to_nonresident_io(
+        &mut io,
+        "/d",
+        AttrType::Bitmap,
+        Some("$I30"),
+        &initial.bitmap,
+    )
+    .expect("move the bitmap out of the directory record");
+    io.assert_saved();
+
+    for name in &names[EARLIER..] {
+        prepare_write(&mut io);
+        write::create_file_io(&mut io, "/d", name)
+            .unwrap_or_else(|error| panic!("create {name} with a nonresident bitmap: {error}"));
+        io.assert_saved();
+    }
+
+    let verify = |io: &mut UnsyncedIo, expected: &[String], stage: &str| {
+        io.persist().expect("persist before ntfs-3g readback");
+        let (_, record) = mft_io::read_mft_record_io(io, directory).expect("directory record");
+        let bitmap = attr_io::find_attribute(&record, AttrType::Bitmap, Some("$I30"))
+            .expect("directory bitmap");
+        assert!(!bitmap.is_resident, "bitmap became resident {stage}");
+        let index = idx_block::load_for_directory_io(io, directory).expect("load index");
+        let allocated = index.allocated_block_vcns();
+        assert_eq!(
+            index.tree_block_vcns(io).expect("follow index routing"),
+            allocated,
+            "reachable and allocated blocks disagree {stage}"
+        );
+
+        let img = image.path_str();
+        let mut listed = ntfsls(img, "/d");
+        listed.sort_unstable();
+        assert_eq!(listed.len(), expected.len(), "ntfs-3g name count {stage}");
+        for (listed, expected) in listed.iter().zip(expected) {
+            assert_eq!(listed, expected, "ntfs-3g listing {stage}");
+        }
+        let (ntfs, mut reader) = common::open(img);
+        let ordered = common::list_names(&ntfs, &mut reader, "/d");
+        assert!(ordered == expected, "tree key order disagrees {stage}");
+        for (name, payload) in expected.iter().zip(&payloads) {
+            let out = ntfs_3g("ntfscat", &[img, &format!("/d/{name}")]);
+            assert!(out.stdout == *payload, "ntfs-3g content of {name} {stage}");
+        }
+        (index, allocated.len())
+    };
+
+    let (grown, grown_blocks) = verify(&mut io, &names, "after growth");
+    assert!(grown_blocks > 64, "only {grown_blocks} blocks in use");
+    assert!(
+        grown.bitmap.len() > 8,
+        "the nonresident bitmap did not grow"
+    );
+    let runs = &grown.runs;
+    assert!(
+        runs.iter().all(|run| run.lcn.is_some())
+            && runs
+                .windows(2)
+                .any(|pair| pair[0].lcn.map(|lcn| lcn + pair[0].length) != pair[1].lcn),
+        "expected physically fragmented index blocks, got {:?}",
+        runs
+    );
+    let root_children = grown.root_children.expect("read root routing entries");
+    assert!(
+        root_children.len() < grown_blocks,
+        "some allocated blocks must be reached through an interior block"
+    );
+
+    for name in &names[EARLIER..] {
+        prepare_write(&mut io);
+        write::unlink_io(&mut io, &format!("/d/{name}"))
+            .unwrap_or_else(|error| panic!("unlink {name}: {error}"));
+        io.assert_saved();
+    }
+    let (_, remaining_blocks) = verify(&mut io, &names[..EARLIER], "after removal");
+    assert!(
+        remaining_blocks < grown_blocks,
+        "removing the later names did not free any index blocks"
+    );
 }
