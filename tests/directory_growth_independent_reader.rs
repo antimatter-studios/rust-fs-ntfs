@@ -17,7 +17,7 @@ use crate::common;
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};
 use fs_ntfs::mkfs::format_filesystem;
-use fs_ntfs::{fsck, idx_block, mft_io, write};
+use fs_ntfs::{fsck, idx_block, index_io, mft_io, read, write};
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -341,6 +341,8 @@ fn ntfs_3g_reads_fragmented_index_growth_and_collapse_with_a_nonresident_bitmap(
     // tree walk and a create must refuse, and the create must leave every
     // byte of the damaged volume as it found it.
     refuses_a_corrupted_routing_entry(image.path(), directory, &grown);
+    refuses_a_routing_cycle(image.path(), directory, &names[0]);
+    refuses_a_stale_file_reference(image.path(), &names[0]);
     let root_children = grown.root_children.expect("read root routing entries");
     assert!(
         root_children.len() < grown_blocks,
@@ -383,13 +385,6 @@ fn refuses_a_corrupted_routing_entry(
 ) {
     use common::ScratchVolume;
 
-    const HEADER: usize = 0x18;
-    const NODE_HAS_CHILDREN: u8 = 0x01;
-    const ENTRY_HAS_SUBNODE: u16 = 0x01;
-
-    let le16 = |b: &[u8], at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
-    let le32 = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
-
     let mut copy = ScratchVolume::copy_of("fragmented-index-corrupt-route", source);
     let index = idx_block::load_for_directory_io(&mut copy, directory).expect("load copied index");
     let allocated = index.allocated_block_vcns();
@@ -400,40 +395,8 @@ fn refuses_a_corrupted_routing_entry(
     );
     let bogus = allocated.last().expect("allocated blocks") + 1;
 
-    // The root reaches fewer blocks than are allocated, so one of its
-    // children is interior.
-    let interior = index
-        .root_children
-        .clone()
-        .expect("read root routing entries")
-        .into_iter()
-        .find(|&vcn| {
-            let block = idx_block::read_indx_block_io(&mut copy, &index, vcn).expect("read block");
-            block[HEADER + 12] & NODE_HAS_CHILDREN != 0
-        })
-        .expect("an interior block below the root");
-
-    let mut previous = None;
-    idx_block::update_indx_block_io(&mut copy, &index, interior, |block| {
-        let entry = HEADER + le32(block, HEADER) as usize;
-        assert_ne!(
-            le16(block, entry + 12) & ENTRY_HAS_SUBNODE,
-            0,
-            "an interior block's first entry routes to a child"
-        );
-        let child = entry + le16(block, entry + 8) as usize - 8;
-        previous = Some(u64::from_le_bytes(
-            block[child..child + 8].try_into().unwrap(),
-        ));
-        block[child..child + 8].copy_from_slice(&bogus.to_le_bytes());
-        Ok(())
-    })
-    .expect("corrupt the routing entry");
-    let previous = previous.expect("the routing entry was read");
-    assert!(
-        allocated.binary_search(&previous).is_ok(),
-        "before corruption the entry routed to allocated VCN {previous}"
-    );
+    let interior = first_root_child(&index);
+    replace_first_child(&mut copy, &index, interior, bogus);
 
     let index = idx_block::load_for_directory_io(&mut copy, directory).expect("reload index");
     let error = index
@@ -452,5 +415,191 @@ fn refuses_a_corrupted_routing_entry(
     assert!(
         error.to_string().contains(&format!("VCN {bogus}")),
         "create must report the unallocated VCN {bogus}: {error}"
+    );
+}
+
+fn first_root_child(index: &idx_block::IndexAllocation) -> u64 {
+    *index
+        .root_children
+        .as_deref()
+        .and_then(|children| children.first())
+        .expect("the root has a leftmost child")
+}
+
+fn replace_first_child(
+    io: &mut impl BlockIo,
+    index: &idx_block::IndexAllocation,
+    interior: u64,
+    target: u64,
+) {
+    const HEADER: usize = idx_block::INDX_INDEX_HEADER_OFFSET;
+    const ENTRY_HAS_SUBNODE: u16 = 0x01;
+
+    idx_block::update_indx_block_io(io, index, interior, |block| {
+        assert_ne!(
+            block[HEADER + 12] & index_io::IH_FLAG_HAS_SUBNODES,
+            0,
+            "interior block"
+        );
+        let entries_offset = u32::from_le_bytes(block[HEADER..HEADER + 4].try_into().unwrap());
+        let entry = HEADER + entries_offset as usize;
+        let entry_length = u16::from_le_bytes(block[entry + 8..entry + 10].try_into().unwrap());
+        let flags = u16::from_le_bytes(block[entry + 12..entry + 14].try_into().unwrap());
+        assert_ne!(flags & ENTRY_HAS_SUBNODE, 0, "first entry has a child");
+        let child = entry + usize::from(entry_length) - 8;
+        let previous = u64::from_le_bytes(block[child..child + 8].try_into().unwrap());
+        assert_ne!(previous, interior, "the route did not already cycle");
+        assert!(
+            index
+                .allocated_block_vcns()
+                .binary_search(&previous)
+                .is_ok(),
+            "before corruption the entry routed to allocated VCN {previous}"
+        );
+        block[child..child + 8].copy_from_slice(&target.to_le_bytes());
+        Ok(())
+    })
+    .expect("replace the first child VCN");
+}
+
+fn refuses_a_routing_cycle(source: &Path, directory: u64, first_name: &str) {
+    let mut copy = common::ScratchVolume::copy_of("fragmented-index-cycle", source);
+    let path = format!("/d/{first_name}");
+    read::resolve_path(&mut copy, &path).expect("resolve the leftmost name before corruption");
+    let index = idx_block::load_for_directory_io(&mut copy, directory).expect("load copied index");
+    let interior = first_root_child(&index);
+    replace_first_child(&mut copy, &index, interior, interior);
+
+    let error = read::resolve_path(&mut copy, &path).expect_err("lookup must refuse a cycle");
+    assert!(
+        error.contains(&format!("cycle at index VCN {interior}")),
+        "{error}"
+    );
+
+    // This name sorts before the first existing name, so insertion follows
+    // the same leftmost route as the lookup that encountered the cycle.
+    prepare_write(&mut copy);
+    let before = copy.snapshot();
+    let result = write::create_file_io(&mut copy, "/d", "a.txt");
+    copy.assert_unchanged(&before, "create through a routing cycle");
+    let error = result.expect_err("create must refuse a repeated child VCN");
+    assert!(
+        error.contains(&format!("repeated VCN {interior}")),
+        "{error}"
+    );
+}
+
+fn refuses_a_stale_file_reference(source: &Path, name: &str) {
+    let mut copy = common::ScratchVolume::copy_of("fragmented-index-stale-reference", source);
+    let path = format!("/d/{name}");
+    let target = read::resolve_path(&mut copy, &path).expect("resolve the live reference");
+    let (_, record) = mft_io::read_mft_record_io(&mut copy, target).expect("read target record");
+    let sequence = mft_io::record_sequence(&record);
+    assert_ne!(
+        sequence, 0,
+        "the live reference must have a sequence to check"
+    );
+    let next = sequence.wrapping_add(1).max(1);
+    // Model a reused MFT slot while leaving the grown directory's index as-is.
+    mft_io::update_mft_record_io(&mut copy, target, |record| {
+        record[0x10..0x12].copy_from_slice(&next.to_le_bytes());
+        Ok(())
+    })
+    .expect("advance the target record's sequence");
+
+    let error = read::resolve_path(&mut copy, &path).expect_err("lookup must refuse a stale name");
+    assert!(
+        error.contains("stale") && error.contains(&format!("record {target} with sequence")),
+        "{error}"
+    );
+
+    prepare_write(&mut copy);
+    let before = copy.snapshot();
+    let result = write::unlink_io(&mut copy, &path);
+    copy.assert_unchanged(&before, "unlink through a stale file reference");
+    let error = result.expect_err("unlink must refuse a stale name");
+    assert!(
+        error.contains("stale") && error.contains(&format!("record {target} with sequence")),
+        "{error}"
+    );
+}
+
+#[test]
+fn ntfs_3g_reads_a_directory_that_outgrows_its_full_base_record() {
+    let mut image = common::ScratchVolume::new("full-base-directory-ntfs-3g", VOL_SIZE);
+    format_filesystem(
+        &mut image,
+        VOL_SIZE,
+        CLUSTER,
+        1024,
+        Some("FULLI30"),
+        Some(1585),
+    )
+    .expect("format with 1 KiB FILE records");
+    prepare_write(&mut image);
+    let parent_name = "d".repeat(180);
+    let parent = format!("/{parent_name}");
+    let directory = write::mkdir_io(&mut image, "/", &parent_name).expect("mkdir");
+    let earlier_name = "earlier.txt";
+    let earlier = format!("{parent}/{earlier_name}");
+    write::create_file_io(&mut image, &parent, earlier_name).expect("create earlier file");
+    write::write_file_contents_io(&mut image, &earlier, b"earlier contents")
+        .expect("write content");
+    let ea = [7; 800];
+    write::write_ea_io(&mut image, &parent, b"USER.BIG", &ea, 0)
+        .expect("fill the attribute family");
+
+    let (_, mut record) = mft_io::read_mft_record_io(&mut image, directory).expect("base record");
+    assert!(attr_io::find_attribute(&record, AttrType::AttributeList, None).is_some());
+    assert_eq!(
+        index_io::index_root_flags(&record).expect("resident index root")
+            & index_io::IH_FLAG_HAS_SUBNODES,
+        0,
+        "the index starts entirely in the base record"
+    );
+    let added = format!("new-{}", "x".repeat(200));
+    let entry = index_io::build_file_name_index_entry(0, 0, &added, 0, false).expect("build key");
+    let error = index_io::insert_entry_into_index_root(&mut record, &entry, &added)
+        .expect_err("the directory's base record has no room for this key");
+    assert!(error.contains("exceeds record capacity"), "{error}");
+
+    write::create_file_io(&mut image, &parent, &added).expect("grow past the base record");
+    let new_path = format!("{parent}/{added}");
+    write::write_file_contents_io(&mut image, &new_path, b"new contents")
+        .expect("write new content");
+    let list = read::read_attribute_value(&mut image, directory, AttrType::AttributeList, None)
+        .expect("read the grown attribute list");
+    let entries = read::parse_attribute_list(&list).expect("parse the grown attribute list");
+    assert!(
+        entries.iter().any(|entry| {
+            entry.record_number != directory
+                && [AttrType::IndexAllocation as u32, AttrType::Bitmap as u32]
+                    .contains(&entry.type_code)
+        }),
+        "the full base record must put an index attribute in an extension"
+    );
+    assert_eq!(
+        write::list_eas_io(&mut image, &parent).expect("read directory EA")[0].value,
+        ea
+    );
+    write::create_file_io(&mut image, &parent, "Zebra.txt").expect("insert a mixed-case name");
+    image.sync().expect("persist before ntfs-3g readback");
+    let img = image.path_str();
+    let mut names = ntfsls(img, &parent);
+    names.sort_unstable();
+    assert_eq!(names, ["Zebra.txt", earlier_name, &added]);
+    // The index uses upcase collation: Zebra sorts last in key order.
+    let (ntfs, mut reader) = common::open(img);
+    assert_eq!(
+        common::list_names(&ntfs, &mut reader, &parent),
+        [earlier_name, &added, "Zebra.txt"]
+    );
+    assert_eq!(
+        ntfs_3g("ntfscat", &[img, &earlier]).stdout,
+        b"earlier contents"
+    );
+    assert_eq!(
+        ntfs_3g("ntfscat", &[img, &new_path]).stdout,
+        b"new contents"
     );
 }
