@@ -10673,6 +10673,143 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_leaf_split_refuses_an_exhausted_index_bitmap_without_writing() {
+        use crate::mft_io;
+
+        const SIZE: u64 = 256 << 20;
+        const CLUSTER: u32 = 512;
+        const MAX_FILES: u64 = 18_000;
+        let mut dev = ScratchVolume::new("exhausted-index-bitmap", SIZE);
+        format_filesystem(&mut dev, SIZE, CLUSTER, 4096, None, Some(1604)).unwrap();
+        let directory = mkdir_io(&mut dev, "/", "d").unwrap();
+        let (params, parent) = read_mft_record_io(&mut dev, directory).unwrap();
+        let parent_ref =
+            crate::record_build::encode_file_reference(directory, mft_io::record_sequence(&parent));
+        let security_id = inherited_security_id_io(&mut dev, "/d").unwrap();
+
+        // Give the MFT bitmap room for the fixture's records before
+        // filling the MFT. The directory's bitmap gets only one cluster.
+        let (_, record_zero) = read_mft_record_io(&mut dev, 0).unwrap();
+        let loc = attr_io::find_attribute(&record_zero, AttrType::Bitmap, None).unwrap();
+        let old = NonresidentIndexBitmap::of(&record_zero, &loc, params.cluster_size)
+            .unwrap()
+            .unwrap();
+        let mut bytes =
+            crate::read::read_attribute_value(&mut dev, 0, AttrType::Bitmap, None).unwrap();
+        let capacity = (MAX_FILES + 128)
+            .div_ceil(8)
+            .next_multiple_of(params.cluster_size);
+        bytes.resize(capacity as usize, 0);
+        let count = capacity / params.cluster_size;
+        let volume_bitmap = crate::bitmap::locate_bitmap_io(&mut dev).unwrap();
+        let lcn = crate::bitmap::find_free_run_io(&mut dev, &volume_bitmap, count, params.mft_lcn)
+            .unwrap()
+            .unwrap();
+        crate::bitmap::allocate_io(&mut dev, &volume_bitmap, lcn, count).unwrap();
+        promote_attribute_commit_io(
+            &mut dev,
+            &params,
+            0,
+            &bytes,
+            lcn,
+            count,
+            capacity,
+            AttrType::Bitmap,
+            None,
+        )
+        .unwrap();
+        for run in old.runs {
+            crate::bitmap::free_io(&mut dev, &volume_bitmap, run.lcn.unwrap(), run.length).unwrap();
+        }
+
+        // Pre-grow the MFT so it does not fragment the directory's index
+        // allocation when the fixture inserts its names.
+        let mut reserved = Vec::new();
+        let mut hint = 24;
+        for _ in 0..MAX_FILES {
+            let (bitmap, record) =
+                crate::mft_bitmap::find_or_grow_free_record_io(&mut dev, hint).unwrap();
+            crate::mft_bitmap::allocate_io(&mut dev, &bitmap, record).unwrap();
+            reserved.push(record);
+            hint = record + 1;
+        }
+        let bitmap = crate::mft_bitmap::locate_io(&mut dev).unwrap();
+        for &record in &reserved {
+            crate::mft_bitmap::free_io(&mut dev, &bitmap, record).unwrap();
+        }
+
+        let suffix = "x".repeat(230);
+        let name = |i| format!("f_{i:05}_{suffix}");
+        for i in 0..8 {
+            create_file_io(&mut dev, "/d", &name(i)).unwrap();
+        }
+        let initial = idx_block::load_for_directory_io(&mut dev, directory).unwrap();
+        promote_attribute_to_nonresident_io(
+            &mut dev,
+            "/d",
+            AttrType::Bitmap,
+            Some("$I30"),
+            &initial.bitmap,
+        )
+        .unwrap();
+        let upcase = crate::upcase::UpcaseTable::load_io(&mut dev).unwrap();
+        let time = crate::record_build::nt_time_now();
+        for (i, &record) in reserved.iter().enumerate().skip(8) {
+            let basename = name(i);
+            let seq = mft_io::next_sequence_for_allocation_io(&mut dev, &params, record).unwrap();
+            let reference = crate::record_build::encode_file_reference(record, seq);
+            let entry = index_io::build_file_name_index_entry(
+                reference, parent_ref, &basename, time, false,
+            )
+            .unwrap();
+            let order = FileNameOrder {
+                basename: &basename,
+                upcase: Some(&upcase),
+            };
+            // Fixture names are unique by construction. Follow the normal
+            // insertion path but avoid a duplicate-name scan for every name.
+            if let Err(error) = insert_routed_entry_io(&mut dev, directory, &entry, &order, true) {
+                assert!(
+                    error.contains("would need more than its 512 allocated bytes"),
+                    "after {i} files: {error}"
+                );
+                let index = idx_block::load_for_directory_io(&mut dev, directory).unwrap();
+                assert_eq!(index.bitmap.len(), CLUSTER as usize);
+                let reachable = index.tree_block_vcns(&mut dev).unwrap();
+                assert_eq!(reachable, index.allocated_block_vcns());
+                assert_eq!(reachable.len() + 1, index.bitmap.len() * 8);
+                let before = dev.snapshot();
+                let result = create_file_io(&mut dev, "/d", &basename);
+                dev.assert_unchanged(&before, "a leaf split with an exhausted index bitmap");
+                let error = result.expect_err("the public write must refuse the exhausted bitmap");
+                assert_eq!(error.kind(), crate::error::Kind::NoSpace);
+                assert!(
+                    error.contains("would need more than its 512 allocated bytes"),
+                    "{error}"
+                );
+                return;
+            }
+            let mut record_bytes = crate::record_build::build_regular_file_record(
+                params.file_record_size as usize,
+                record as u32,
+                seq,
+                parent_ref,
+                &basename,
+                time,
+                params.bytes_per_sector,
+            )
+            .unwrap();
+            assign_new_record_security_id(&mut record_bytes, security_id).unwrap();
+            mft_io::apply_fixup_on_write(&mut record_bytes, params.bytes_per_sector).unwrap();
+            crate::mft_bitmap::allocate_io(&mut dev, &bitmap, record).unwrap();
+            let offset = mft_io::mft_record_offset_io(&mut dev, &params, record).unwrap();
+            dev.write_all_at(offset, &record_bytes).unwrap();
+            insert_routed_entry_io(&mut dev, directory, &entry, &order, false).unwrap();
+        }
+        panic!("the fixture did not exhaust a one-cluster index bitmap");
+    }
+
     // ---------------------------------------------------------------
     // A non-resident header has to agree with its own run list
     // ---------------------------------------------------------------
