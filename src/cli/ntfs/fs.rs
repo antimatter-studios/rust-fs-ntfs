@@ -1874,12 +1874,12 @@ fn edit_namespace<T>(
     edit_reporting(target, offset, what, state_error, edit)
 }
 
-fn edit_reporting<T>(
+fn edit_reporting<T, E>(
     target: &OsString,
     offset: u64,
     what: &str,
-    report: fn(&str, Error) -> CliError,
-    edit: impl FnOnce(&mut Device) -> Result<T, Error>,
+    report: fn(&str, E) -> CliError,
+    edit: impl FnOnce(&mut Device) -> Result<T, E>,
 ) -> Result<T, CliError> {
     let (mut dev, _) = device::mount(target, offset, true)?;
     let done = prepared_reporting(&mut dev, what, report, edit)?;
@@ -1909,11 +1909,11 @@ fn prepared_namespace<D: BlockIo, T>(
     prepared_reporting(dev, what, state_error, edit)
 }
 
-fn prepared_reporting<D: BlockIo, T>(
+fn prepared_reporting<D: BlockIo, T, E>(
     dev: &mut D,
     what: &str,
-    report: fn(&str, Error) -> CliError,
-    edit: impl FnOnce(&mut D) -> Result<T, Error>,
+    report: fn(&str, E) -> CliError,
+    edit: impl FnOnce(&mut D) -> Result<T, E>,
 ) -> Result<T, CliError> {
     fs_ntfs::fsck::prepare_rw_mount_io(dev)
         .map_err(|e| CliError::failed(format!("{what}: {e}")))?;
@@ -1935,23 +1935,30 @@ fn write(target: &OsString, offset: u64, path: &str) -> Result<Outcome, CliError
     let mut data = Vec::new();
     std::io::Read::read_to_end(&mut std::io::stdin().lock(), &mut data)
         .map_err(|e| CliError::failed(format!("read stdin: {e}")))?;
-    let (created, size) = edit_reporting(target, offset, path, read_error, |dev| {
+    let write_error = |err| ntfs_error(path, err);
+    let write_contents = |dev: &mut Device| {
         let created = match read::resolve_path(dev, path) {
             Ok(record) => {
-                if read::read_stat(dev, record)?.is_dir {
-                    return Err(Error::is_directory("is a directory"));
+                if read::read_stat(dev, record).map_err(write_error)?.is_dir {
+                    return Err(write_error(Error::is_directory("is a directory")));
                 }
                 false
             }
             Err(e) if e.kind() == Kind::NotFound => {
-                let parent_record = read::resolve_path(dev, &parent)?;
-                if !read::read_stat(dev, parent_record)?.is_dir {
-                    return Err(Error::not_directory(format!("{parent} is not a directory")));
+                let parent_record =
+                    read::resolve_path(dev, &parent).map_err(|e| read_error(path, e))?;
+                if !read::read_stat(dev, parent_record)
+                    .map_err(write_error)?
+                    .is_dir
+                {
+                    return Err(write_error(Error::not_directory(format!(
+                        "{parent} is not a directory"
+                    ))));
                 }
-                fs_ntfs::write::create_file_io(dev, &parent, name)?;
+                fs_ntfs::write::create_file_io(dev, &parent, name).map_err(write_error)?;
                 true
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(write_error(e)),
         };
         let size = match fs_ntfs::write::replace_file_contents_io(dev, path, &data) {
             Ok(size) => size,
@@ -1961,17 +1968,18 @@ fn write(target: &OsString, offset: u64, path: &str) -> Result<Outcome, CliError
             Err(e) if created => {
                 let undone = fs_ntfs::write::unlink_io(dev, path)
                     .and_then(|()| Ok(fs_ntfs::block_io::BlockIo::sync(dev)?));
-                return Err(match undone {
+                return Err(write_error(match undone {
                     Ok(()) => e.map_message(|m| format!("{m} (the new file was removed again)")),
                     Err(u) => {
                         e.map_message(|m| format!("{m}; and removing the new file failed: {u}"))
                     }
-                });
+                }));
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(write_error(e)),
         };
         Ok((created, size))
-    })?;
+    };
+    let (created, size) = edit_reporting(target, offset, path, |_, err| err, write_contents)?;
     let report = Json::object([
         ("path", Json::from(path)),
         ("bytes", Json::from(size)),
