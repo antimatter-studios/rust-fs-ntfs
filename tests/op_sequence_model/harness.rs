@@ -71,7 +71,7 @@ fn paths(model: &Model, path: &str, out: &mut Vec<String>) {
 
 /// Also retains times, flags and exact directory references: a refusal must
 /// leave all observable target/parent state unchanged, beyond modeled fields.
-fn compare(io: &mut PathIo, model: &impl Expected) -> BTreeMap<String, Observed> {
+fn compare(io: &mut impl BlockIo, model: &impl Expected) -> BTreeMap<String, Observed> {
     let mut all = Vec::new();
     paths(model.tree(), "/", &mut all);
     let mut snapshot = BTreeMap::new();
@@ -319,7 +319,7 @@ fn independent_eas(reader: &mut common::Reader, file: &NtfsFile) -> Vec<Ea> {
     entries
 }
 
-fn execute(io: &mut PathIo, op: &Op) -> Result<(), Error> {
+fn execute(io: &mut impl BlockIo, op: &Op) -> Result<(), Error> {
     match op {
         Op::Create { parent, name } => write::create_file_io(io, parent, name).map(|_| ()),
         Op::Mkdir { parent, name } => write::mkdir_io(io, parent, name).map(|_| ()),
@@ -540,6 +540,14 @@ impl<M: Expected> Harness<M> {
     }
 
     pub fn step(&mut self, op: Op) -> bool {
+        self.step_with_io(op, PathIo::open_rw)
+    }
+
+    pub(crate) fn step_with_io<T: BlockIo>(
+        &mut self,
+        op: Op,
+        open: impl FnOnce(&Path) -> Result<T, String>,
+    ) -> bool {
         assert!(
             self.started.elapsed() < Duration::from_secs(90),
             "sequence deadline"
@@ -551,7 +559,7 @@ impl<M: Expected> Harness<M> {
             generator::encode(&self.operations).unwrap(),
         )
         .unwrap();
-        let mut io = PathIo::open_rw(Path::new(&self.image)).unwrap();
+        let mut io = open(Path::new(&self.image)).unwrap();
         let before = compare(&mut io, &self.model);
         let mut candidate = self.model.clone();
         let expected = candidate.apply(&op);
@@ -674,7 +682,7 @@ impl<M: Expected> Harness<M> {
         snapshot
     }
 
-    fn check(&self) {
+    pub(crate) fn check(&self) {
         let mounted = Filesystem::mount(&self.image).expect("fresh whole-image mount");
         let snapshot = self.verify();
         for (path, entry) in snapshot {

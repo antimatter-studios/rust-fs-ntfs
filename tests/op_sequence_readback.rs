@@ -351,7 +351,7 @@ fn every_cluster_and_record_pair_has_a_committed_seed() {
     assert!(problems.is_empty(), "geometry corpus: {problems:#?}");
 }
 
-fn boundary_corpus_replay(cluster: u32, record: u32) {
+fn boundary_seed(cluster: u32, record: u32) -> (String, Vec<generator::Op>, generator::Geometry) {
     let stem = format!("geometry-c{cluster}-r{record}-v1");
     let seed = Path::new(CORPUS).join(format!("{stem}.json"));
     let (operations, pinned) = generator::decode_regression(
@@ -364,6 +364,11 @@ fn boundary_corpus_replay(cluster: u32, record: u32) {
         .geometry;
     assert_eq!((geometry.cluster, geometry.record), (cluster, record));
     assert!(!operations.is_empty(), "empty boundary seed");
+    (stem, operations, geometry)
+}
+
+fn boundary_corpus_replay(cluster: u32, record: u32) {
+    let (stem, operations, geometry) = boundary_seed(cluster, record);
     // Separate from the all-corpus replay so every boundary is a fixed CI
     // case, with its own fresh image, independent reader and final remount.
     let mut h = harness::Harness::on(&format!("boundary-{stem}"), &geometry);
@@ -392,13 +397,7 @@ fn cross_parent_move_replays_on_every_cluster_and_record_pair() {
     let mut outcomes: Option<Vec<bool>> = None;
     for record in [1024, 4096] {
         for cluster in [512, 1024, 2048, 4096, 65536] {
-            let stem = format!("geometry-c{cluster}-r{record}-v1");
-            let (_, pinned) = generator::decode_regression(
-                &common::read_small_file(Path::new(CORPUS).join(format!("{stem}.json"))).unwrap(),
-            )
-            .unwrap();
-            let geometry = pinned.expect("boundary seed names its geometry").geometry;
-            assert_eq!((geometry.cluster, geometry.record), (cluster, record));
+            let (_, _, geometry) = boundary_seed(cluster, record);
             let mut h = harness::Harness::on(&format!("move-c{cluster}-r{record}"), &geometry);
             let run: Vec<bool> = operations.iter().map(|op| h.step(op.clone())).collect();
             h.finish();
@@ -407,6 +406,161 @@ fn cross_parent_move_replays_on_every_cluster_and_record_pair() {
                 Some(first) => assert_eq!(&run, first, "c{cluster} r{record} differs"),
                 None => outcomes = Some(run),
             }
+        }
+    }
+}
+
+fn allocation_bitmaps(image: &str) -> (Vec<u8>, Vec<u8>) {
+    use fs_ntfs::attr_io::AttrType;
+    use fs_ntfs::mkfs::rec;
+
+    let mut io = PathIo::open_ro(Path::new(image)).expect("open allocation bitmaps");
+    let clusters =
+        read::read_attribute_value(&mut io, u64::from(rec::BITMAP), AttrType::Data, None)
+            .expect("volume allocation bitmap");
+    let records = read::read_attribute_value(&mut io, u64::from(rec::MFT), AttrType::Bitmap, None)
+        .expect("MFT allocation bitmap");
+    (clusters, records)
+}
+
+#[test]
+fn cross_parent_move_workload_checks_fifteen_step_checkpoints_on_every_geometry() {
+    use generator::Op;
+
+    let seed = Path::new(CORPUS).join("cross-parent-move-v1.json");
+    let (moves, _) =
+        generator::decode_regression(&common::read_small_file(&seed).unwrap()).unwrap();
+    // The destination collision and the documented directory-move refusal.
+    let mut operations: Vec<_> = moves
+        .into_iter()
+        .enumerate()
+        .map(|(index, op)| (op, !matches!(index + 1, 13 | 15)))
+        .collect();
+    operations.extend([
+        (
+            Op::WriteEa {
+                path: "/A".into(),
+                name: "user.dir".into(),
+                flags: 0,
+                value: vec![42],
+            },
+            true,
+        ),
+        (
+            Op::Create {
+                parent: "/A/sub".into(),
+                name: "a".repeat(255),
+            },
+            true,
+        ),
+        (
+            Op::Create {
+                parent: "/A/sub".into(),
+                name: "a".repeat(256),
+            },
+            false,
+        ),
+        (
+            Op::Create {
+                parent: "/A/sub".into(),
+                name: "é".into(),
+            },
+            true,
+        ),
+        (
+            Op::Create {
+                parent: "/A/sub".into(),
+                name: "É".into(),
+            },
+            false,
+        ),
+    ]);
+    // Keep writing the moved file, exercising both resident and nonresident
+    // data while its stream and EA survive each trip through /B.
+    for round in 0..16u8 {
+        operations.extend([
+            (
+                Op::Move {
+                    path: "/last".into(),
+                    parent: "/B".into(),
+                    name: "last".into(),
+                },
+                true,
+            ),
+            (
+                Op::WriteAt {
+                    path: "/B/last".into(),
+                    offset: 4093 + 257 * u32::from(round),
+                    data: vec![round; 8],
+                },
+                true,
+            ),
+            (
+                Op::Move {
+                    path: "/B/last".into(),
+                    parent: "/".into(),
+                    name: "last".into(),
+                },
+                true,
+            ),
+            (
+                Op::Truncate {
+                    path: "/last".into(),
+                    size: 32 + u32::from(round),
+                },
+                true,
+            ),
+            (
+                Op::WriteAt {
+                    path: "/last".into(),
+                    offset: 2,
+                    data: vec![round; 8],
+                },
+                true,
+            ),
+            (
+                Op::WriteEa {
+                    path: "/A".into(),
+                    name: "USER.dir".into(),
+                    flags: 0,
+                    value: vec![round],
+                },
+                true,
+            ),
+        ]);
+    }
+    assert_eq!(operations.len(), 120);
+
+    for record in [1024, 4096] {
+        for cluster in [512, 1024, 2048, 4096, 65536] {
+            let (_, _, geometry) = boundary_seed(cluster, record);
+            let name = format!("move-workload-c{cluster}-r{record}");
+            let mut h = harness::Harness::on(&name, &geometry);
+            for (index, (op, accepted)) in operations.iter().enumerate() {
+                let step = index + 1;
+                let before = (!accepted).then(|| allocation_bitmaps(&h.image));
+                assert_eq!(
+                    h.step_with_io(op.clone(), common::UnsyncedIo::open_rw),
+                    *accepted,
+                    "{name} step {step}: {op:?}"
+                );
+                if let Some(before) = before {
+                    assert!(
+                        allocation_bitmaps(&h.image) == before,
+                        "{name} step {step}: refusal changed allocation"
+                    );
+                }
+                if step.is_multiple_of(15) && step != operations.len() {
+                    h.check();
+                }
+            }
+            // Fresh descriptors see the writes during the sequence. Flush
+            // to disk before handing the final image to the reference tools.
+            PathIo::open_rw(Path::new(&h.image))
+                .expect("open final image")
+                .sync()
+                .expect("sync final image");
+            h.finish();
         }
     }
 }

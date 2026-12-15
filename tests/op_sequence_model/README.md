@@ -129,6 +129,16 @@ on each, and reads every final image back through the independent parser, a
 fresh remount and, under the ntfs-3g hook, `ntfsfix -n`, `ntfsls` and
 `ntfscat`.
 
+`cross_parent_move_workload_checks_fifteen_step_checkpoints_on_every_geometry`
+extends that seed to 120 operations on each geometry. It checks Unicode
+case collisions, the 255-unit filename limit, directory EAs and repeated
+cross-parent moves interleaved with writes and truncation. Refusals must leave
+both the target and parent snapshots and the volume and MFT allocation
+bitmaps unchanged. The workload checks a fresh mount and runs `check_io`
+every 15 steps and at the end, in addition to the harness's usual checks.
+The workload counts sync requests during the readbacks and flushes each image
+once before the ntfs-3g hook reads the final tree.
+
 The existing `fuzz.yml` workflow also runs libFuzzer's `operation_sequence`
 target, preserving all byte-decoder targets. `seconds` (1..3600, default 120)
 sets exploration time; `seed` (1..4294967295, default 683) is logged before
