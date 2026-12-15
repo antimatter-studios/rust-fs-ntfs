@@ -9,9 +9,10 @@
 # only ever reaches the fixture's own image and scratch VHD.
 #
 # The populate block receives the volume root ("X:\") while the volume is
-# still mounted. The caller must have dot-sourced
-# scripts/fs-windows-test-harness/_lib.ps1 first, and for the CLIREAD label
-# also test-disks/capture-python-directory-oracle.ps1.
+# still mounted. A CaptureReadOnly block receives the root after the
+# finished volume has been exported and remounted read-only. The caller
+# must have dot-sourced scripts/fs-windows-test-harness/_lib.ps1 first,
+# and for the CLIREAD label also test-disks/capture-python-directory-oracle.ps1.
 
 # One line per lifecycle boundary, so a run cancelled by the job timeout
 # still names the fixture and the phase it was in when it stopped.
@@ -150,7 +151,8 @@ function New-WindowsFixture {
         [Parameter(Mandatory=$true)] [string]$ImagePath,
         [Parameter(Mandatory=$true)] [string]$Label,
         [Parameter(Mandatory=$true)] [scriptblock]$Populate,
-        [int]$AllocationUnitSize = 4096
+        [int]$AllocationUnitSize = 4096,
+        [scriptblock]$CaptureReadOnly
     )
 
     $tempRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
@@ -221,6 +223,26 @@ function New-WindowsFixture {
         Write-FixturePhase $fixture $phase
         Invoke-FixturePhase $phase -PhaseTimeoutSeconds $timeout {
             Sync-VhdToImg -Vhd $vhd -ImagePath $image
+        }
+        if ($CaptureReadOnly) {
+            $phase = 'capture-readonly'
+            Write-FixturePhase $fixture $phase
+            Invoke-FixturePhase $phase -PhaseTimeoutSeconds $timeout -CheckNativeExit {
+                # Sync detached and exported this VHD. Reading it read-only
+                # keeps Windows background writes out of the oracle walk.
+                $disk = Mount-DiskImage -ImagePath $vhd -Access ReadOnly -PassThru | Get-Disk
+                $partition = Get-Partition -DiskNumber $disk.Number |
+                    Where-Object Type -ne 'Reserved' | Select-Object -First 1
+                if (-not $partition) { throw "no data partition on the read-only fixture disk $($disk.Number)" }
+                $readLetter = "$($partition.DriveLetter)".Trim([char]0, ' ')
+                if (-not $readLetter) {
+                    $partition | Add-PartitionAccessPath -AssignDriveLetter
+                    $partition = Get-Partition -DiskNumber $disk.Number -PartitionNumber $partition.PartitionNumber
+                    $readLetter = "$($partition.DriveLetter)".Trim([char]0, ' ')
+                }
+                if (-not $readLetter) { throw "no drive letter for the read-only fixture $fixture" }
+                & $CaptureReadOnly "${readLetter}:\"
+            }
         }
         if ($Label -eq 'CLIREAD') {
             $phase = 'clread-record'
