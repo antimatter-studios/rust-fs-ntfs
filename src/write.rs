@@ -8748,9 +8748,44 @@ pub(crate) fn remove_interior_entry_of_io<T: BlockIo + ?Sized>(
     Ok(())
 }
 
-/// A node of `$I30` and where it is: its block's VCN and bytes, or `None` for
-/// `$INDEX_ROOT`.
-type OpenNode = (Option<(u64, Vec<u8>)>, index_io::IndexNode);
+/// Find the closest ancestor with a separator, and its child on the route
+/// to the empty leaf. Every node between that ancestor and the leaf holds
+/// only its LAST entry.
+fn empty_index_subtree_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    ia: &idx_block::IndexAllocation,
+    record: &[u8],
+    leaf_vcn: u64,
+) -> Result<Option<(Option<u64>, u64)>, Error> {
+    const KEYS: index_io::NodeKeys = index_io::NodeKeys::FileNames;
+    let mut pending = vec![(None, None)];
+    let mut visited = std::collections::BTreeSet::new();
+    while let Some((at, ancestor)) = pending.pop() {
+        let node = match at {
+            None => index_io::parse_index_root_node_of(record, crate::mkfs::stream::I30, KEYS)?,
+            Some(vcn) => {
+                if !visited.insert(vcn) {
+                    return Err(Error::io(format!("directory index revisits VCN {vcn}")));
+                }
+                if vcn == leaf_vcn {
+                    return Ok(ancestor);
+                }
+                let block = idx_block::read_indx_block_io(io, ia, vcn)?;
+                index_io::parse_indx_node_of(&block, KEYS)?
+            }
+        };
+        let children = node.entries.iter().filter_map(|entry| entry.child);
+        for child in children.chain(node.last_child) {
+            let ancestor = if node.entries.is_empty() {
+                ancestor
+            } else {
+                Some((at, child))
+            };
+            pending.push((Some(child), ancestor));
+        }
+    }
+    Ok(None)
+}
 
 /// Put names back into the leaf of `$I30` at `empty`, or take the leaf out of
 /// the index: a removal has just emptied it.
@@ -8759,69 +8794,78 @@ type OpenNode = (Option<(u64, Vec<u8>)>, index_io::IndexNode);
 /// names (`Error detected in index $I30`, #1396, run 45744921576), so one is
 /// not left behind, as a B-tree does not leave one:
 ///
-/// - when the leaf beside it holds two names or more, the parent's name
-///   between them moves down into the empty leaf, and the neighbour's name
+/// - when the node beside it holds two names or more, the parent's name
+///   between them moves down into the empty node, and the neighbour's name
 ///   nearest to it moves up into its place;
-/// - otherwise the two leaves become the neighbour, which takes the parent's
-///   name between them; the parent drops that name and the empty leaf, whose
+/// - otherwise the two nodes become the neighbour, which takes the parent's
+///   name between them; the parent drops that name and the empty node, whose
 ///   block is freed in `$Bitmap:$I30`.
+///
+/// Start at the highest empty node below a separator. Rebalancing there
+/// moves a separator down a level, so the next rebalance is closer to the
+/// empty leaf. Keep every interior child's range with its separator.
 ///
 /// Each name is written to its new node before it leaves its old one, so
 /// every name is found throughout. A parent that cannot take the change (a
 /// longer name that no longer fits) keeps the empty leaf: the removal that
 /// emptied it has happened, and the index still reads. A directory with an
-/// `$ATTRIBUTE_LIST`, and a parent node holding no name, are left as they
-/// are.
+/// `$ATTRIBUTE_LIST` or no remaining names has no rebalance here.
 fn refill_empty_leaf_io<T: BlockIo + ?Sized>(
     io: &mut T,
     parent_rec: u64,
-    empty: u64,
+    leaf_vcn: u64,
 ) -> Result<(), Error> {
+    loop {
+        let (_, record) = read_mft_record_io(io, parent_rec)?;
+        if attr_io::find_attribute(&record, AttrType::AttributeList, None).is_some() {
+            return Ok(());
+        }
+        let ia = idx_block::load_for_directory_io(io, parent_rec)?;
+        let Some((parent_vcn, empty)) = empty_index_subtree_io(io, &ia, &record, leaf_vcn)? else {
+            return Ok(());
+        };
+        if !rebalance_empty_index_node_io(io, parent_rec, &ia, &record, parent_vcn, empty)?
+            || empty == leaf_vcn
+        {
+            return Ok(());
+        }
+    }
+}
+
+fn rebalance_empty_index_node_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    parent_rec: u64,
+    ia: &idx_block::IndexAllocation,
+    record: &[u8],
+    parent_vcn: Option<u64>,
+    empty: u64,
+) -> Result<bool, Error> {
     const KEYS: index_io::NodeKeys = index_io::NodeKeys::FileNames;
     let index = crate::mkfs::stream::I30;
-    let (_, record) = read_mft_record_io(io, parent_rec)?;
-    if attr_io::find_attribute(&record, AttrType::AttributeList, None).is_some() {
-        return Ok(());
-    }
-    let ia = idx_block::load_for_directory_io(io, parent_rec)?;
-
-    // The node whose child the empty leaf is: its block, or `None` for
-    // `$INDEX_ROOT`.
-    let root = index_io::parse_index_root_node_of(&record, index, KEYS)?;
-    let mut open: Vec<OpenNode> = vec![(None, root)];
-    let mut found = None;
-    let mut walked = 0usize;
-    while let Some((at, node)) = open.pop() {
-        let children: Vec<u64> = node
-            .entries
-            .iter()
-            .filter_map(|e| e.child)
-            .chain(node.last_child)
-            .collect();
-        if let Some(position) = children.iter().position(|&vcn| vcn == empty) {
-            found = Some((at, node, children, position));
-            break;
+    let (parent_at, mut parent) = match parent_vcn {
+        None => (
+            None,
+            index_io::parse_index_root_node_of(record, index, KEYS)?,
+        ),
+        Some(vcn) => {
+            let block = idx_block::read_indx_block_io(io, ia, vcn)?;
+            let node = index_io::parse_indx_node_of(&block, KEYS)?;
+            (Some((vcn, block)), node)
         }
-        for vcn in children {
-            walked += 1;
-            if walked > 1 << 20 {
-                return Err(Error::io(format!(
-                    "record {parent_rec}: its index has a cycle"
-                )));
-            }
-            let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
-            let child = index_io::parse_indx_node_of(&block, KEYS)?;
-            if child.is_interior() {
-                open.push((Some((vcn, block)), child));
-            }
-        }
-    }
-    let Some((parent_at, mut parent, children, position)) = found else {
-        return Ok(());
     };
+    let children: Vec<u64> = parent
+        .entries
+        .iter()
+        .filter_map(|entry| entry.child)
+        .chain(parent.last_child)
+        .collect();
     let names = parent.entries.len();
+    let position = children
+        .iter()
+        .position(|&vcn| vcn == empty)
+        .ok_or_else(|| Error::io(format!("index node lost its child VCN {empty}")))?;
     if names == 0 || children.len() != names + 1 {
-        return Ok(());
+        return Ok(false);
     }
     let on_the_right = position < names;
     let between = if on_the_right { position } else { names - 1 };
@@ -8830,47 +8874,56 @@ fn refill_empty_leaf_io<T: BlockIo + ?Sized>(
     } else {
         position - 1
     }];
-    let empty_block = idx_block::read_indx_block_io(io, &ia, empty)?;
-    let mut leaf = index_io::parse_indx_node_of(&empty_block, KEYS)?;
-    let beside_block = idx_block::read_indx_block_io(io, &ia, beside)?;
+    let empty_block = idx_block::read_indx_block_io(io, ia, empty)?;
+    let mut node = index_io::parse_indx_node_of(&empty_block, KEYS)?;
+    let beside_block = idx_block::read_indx_block_io(io, ia, beside)?;
     let mut neighbour = index_io::parse_indx_node_of(&beside_block, KEYS)?;
-    if !leaf.entries.is_empty() || leaf.is_interior() || neighbour.is_interior() {
-        return Ok(());
+    if !node.entries.is_empty() || node.is_interior() != neighbour.is_interior() {
+        return Ok(false);
     }
-    let separator = index_io::NodeEntry {
+    let mut separator = index_io::NodeEntry {
         key: parent.entries[between].key.clone(),
-        child: None,
+        child: node.last_child,
     };
 
     if neighbour.entries.len() >= 2 {
         let moved = if on_the_right {
-            neighbour.entries.remove(0)
+            let moved = neighbour.entries.remove(0);
+            node.last_child = moved.child;
+            moved
         } else {
-            neighbour
+            let moved = neighbour
                 .entries
                 .pop()
-                .ok_or_else(|| Error::io("the neighbouring leaf holds no name"))?
+                .ok_or_else(|| Error::io("the neighbouring index node holds no name"))?;
+            separator.child = neighbour.last_child;
+            neighbour.last_child = moved.child;
+            moved
         };
-        leaf.entries.push(separator);
+        node.entries.push(separator);
         parent.entries[between].key = moved.key;
-        let filled = index_io::write_indx_node(&empty_block, &leaf, empty)?;
+        let filled = index_io::write_indx_node(&empty_block, &node, empty)?;
         let shorter = index_io::write_indx_node(&beside_block, &neighbour, beside)?;
-        idx_block::write_indx_block_io(io, &ia, empty, &filled)?;
-        if write_index_node_io(io, parent_rec, &ia, parent_at.as_ref(), &parent).is_err() {
-            return idx_block::write_indx_block_io(io, &ia, empty, &empty_block);
+        idx_block::write_indx_block_io(io, ia, empty, &filled)?;
+        if write_index_node_io(io, parent_rec, ia, parent_at.as_ref(), &parent).is_err() {
+            idx_block::write_indx_block_io(io, ia, empty, &empty_block)?;
+            return Ok(false);
         }
-        return idx_block::write_indx_block_io(io, &ia, beside, &shorter);
+        idx_block::write_indx_block_io(io, ia, beside, &shorter)?;
+        return Ok(true);
     }
 
     // A bitmap this cannot clear keeps the leaf.
     let (_, mut directory) = crate::read::read_directory_record_io(io, parent_rec)?;
-    if clear_index_block_bits_of(&mut directory, index, &ia, &[empty]).is_err() {
-        return Ok(());
+    if clear_index_block_bits_of(&mut directory, index, ia, &[empty]).is_err() {
+        return Ok(false);
     }
     if on_the_right {
         neighbour.entries.insert(0, separator);
         parent.entries.remove(between);
     } else {
+        separator.child = neighbour.last_child;
+        neighbour.last_child = node.last_child;
         neighbour.entries.push(separator);
         let last = parent
             .entries
@@ -8879,11 +8932,13 @@ fn refill_empty_leaf_io<T: BlockIo + ?Sized>(
         parent.last_child = last.child;
     }
     let merged = index_io::write_indx_node(&beside_block, &neighbour, beside)?;
-    idx_block::write_indx_block_io(io, &ia, beside, &merged)?;
-    if write_index_node_io(io, parent_rec, &ia, parent_at.as_ref(), &parent).is_err() {
-        return idx_block::write_indx_block_io(io, &ia, beside, &beside_block);
+    idx_block::write_indx_block_io(io, ia, beside, &merged)?;
+    if write_index_node_io(io, parent_rec, ia, parent_at.as_ref(), &parent).is_err() {
+        idx_block::write_indx_block_io(io, ia, beside, &beside_block)?;
+        return Ok(false);
     }
-    clear_index_block_bits_io(io, parent_rec, index, &ia, &[empty])
+    clear_index_block_bits_io(io, parent_rec, index, ia, &[empty])?;
+    Ok(true)
 }
 
 /// Write one `$I30` node back: the block `at` names, or `$INDEX_ROOT`.
