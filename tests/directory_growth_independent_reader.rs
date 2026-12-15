@@ -75,6 +75,45 @@ fn prepare_write(io: &mut impl BlockIo) {
     fsck::retire_usn_journal_io(io).expect("retire the change journal");
 }
 
+// Keep the exact images ntfs-3g graded for the Windows leg of CI. Expected
+// names and hashes come from the inputs, independently of both readers.
+fn capture_for_windows(
+    out: &Path,
+    image: &Path,
+    stage: &str,
+    names: &[String],
+    payloads: &[Vec<u8>],
+) {
+    use sha2::{Digest, Sha256};
+    use std::io::{BufWriter, Write};
+
+    std::fs::create_dir_all(out).expect("create Windows evidence directory");
+    common::copy_sparse(image, out.join(format!("{stage}.img")))
+        .expect("copy the volume for Windows");
+    std::fs::write(
+        out.join(format!("{stage}.sha256")),
+        common::sha256_file(image).expect("hash the volume ntfs-3g read"),
+    )
+    .expect("write the volume digest");
+
+    let manifest = std::fs::File::create(out.join(format!("{stage}.tsv")))
+        .expect("create the expected Windows listing");
+    let mut manifest = BufWriter::new(manifest);
+    for (i, name) in names.iter().enumerate() {
+        let payload = payloads.get(i).map_or(&[][..], Vec::as_slice);
+        writeln!(
+            manifest,
+            "{name}\t{}\t{:x}",
+            payload.len(),
+            Sha256::digest(payload)
+        )
+        .expect("write the expected file");
+    }
+    manifest
+        .flush()
+        .expect("finish the expected Windows listing");
+}
+
 #[test]
 fn ntfs_3g_lists_a_directory_grown_past_sixty_four_index_blocks() {
     let img = common::temp_image_path("directory_growth_ntfs_3g");
@@ -300,6 +339,10 @@ fn ntfs_3g_reads_fragmented_index_growth_and_collapse_with_a_nonresident_bitmap(
         root_children.len() < grown_blocks,
         "some allocated blocks must be reached through an interior block"
     );
+    let windows_capture = std::env::var_os("NTFS_DIRECTORY_GROWTH_CAPTURE");
+    if let Some(out) = &windows_capture {
+        capture_for_windows(Path::new(out), image.path(), "grown", &names, &payloads);
+    }
 
     for name in &names[EARLIER..] {
         prepare_write(&mut io);
@@ -312,4 +355,13 @@ fn ntfs_3g_reads_fragmented_index_growth_and_collapse_with_a_nonresident_bitmap(
         remaining_blocks < grown_blocks,
         "removing the later names did not free any index blocks"
     );
+    if let Some(out) = &windows_capture {
+        capture_for_windows(
+            Path::new(out),
+            image.path(),
+            "collapsed",
+            &names[..EARLIER],
+            &payloads,
+        );
+    }
 }

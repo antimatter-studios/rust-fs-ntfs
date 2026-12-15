@@ -833,6 +833,29 @@ jobs:
         timeout-minutes: 10
         run: chore test:op-sequence-oracle
 
+      - name: ntfs-3g grades fragmented directory growth and collapse
+        timeout-minutes: 10
+        env:
+          NTFS_DIRECTORY_GROWTH_CAPTURE: tmp/directory-growth
+        run: |
+          test_name=directory_growth_independent_reader::ntfs_3g_reads_fragmented_index_growth_and_collapse_with_a_nonresident_bitmap
+          read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
+          bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
+            directory-growth directory-growth "$lines" "$bytes" -- \
+            cargo test --profile test-opt --locked --test main "$test_name" -- --exact
+          grep -Fxq "test $test_name ... ok" tmp/logs/directory-growth.log
+          for stage in grown collapsed; do
+            for suffix in img sha256 tsv; do
+              test -s "$NTFS_DIRECTORY_GROWTH_CAPTURE/$stage.$suffix"
+            done
+          done
+      - name: Keep the images and expected file hashes for Windows
+        uses: actions/upload-artifact@v4
+        with:
+          name: directory-growth
+          path: tmp/directory-growth/
+          if-no-files-found: error
+
       # #1034: the boundary geometries, streams and EAs each leave their
       # image beside geometry.txt and ntfsfix.txt for chkdsk to grade (#1035).
       - name: Retained operation samples are complete
@@ -1219,6 +1242,22 @@ jobs:
         if: always()
         shell: bash
         run: bash scripts/check-op-sequence-chkdsk.sh
+      - name: Download the ntfs-3g-graded directory images
+        uses: actions/download-artifact@v4
+        with:
+          name: directory-growth
+          path: tmp/directory-growth
+      - name: Windows grades directory growth and collapse
+        id: directory-growth-oracle
+        shell: pwsh
+        run: ./tests/scripts/directory-growth-windows-oracle.ps1 -Capture tmp/directory-growth
+      - name: Keep Windows directory listings and chkdsk reports
+        if: ${{ !cancelled() && steps.directory-growth-oracle.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: directory-growth-windows
+          path: tmp/directory-growth/*/
+          if-no-files-found: error
       - name: Keep chkdsk's reports beside each sample's ntfs-3g report
         if: always()
         uses: actions/upload-artifact@v4
