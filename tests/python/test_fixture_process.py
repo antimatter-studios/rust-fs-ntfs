@@ -164,7 +164,11 @@ class FixtureProcess(unittest.TestCase):
             "}\n"
             f"[IO.File]::WriteAllText('{target}', 'built')\n"
         )
-        result = self.run_child(source, timeout=20, executable=pwsh, watch_phases=True)
+        # 20 phases at 30 s each, and a busy Windows runner starts the
+        # interpreter and runs each `quick-$n` phase in seconds: run 49426413981
+        # gave the whole child 20 s and it was killed at 124 with every phase
+        # still passing its own deadline. 90 s leaves each phase its own 30 s.
+        result = self.run_child(source, timeout=90, executable=pwsh, watch_phases=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(artifact.read_text(), "built")
         self.assertEqual((self.logs / "phase.json").read_text().strip(), "null")
