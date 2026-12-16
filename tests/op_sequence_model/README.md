@@ -10,7 +10,8 @@ name cases.
 refused operations. Both need the same initial tree and injected name table.
 No driver API, host filesystem, RNG, clock or locale supplies decisions.
 
-Input uses eight-byte headers: opcode modulo 13 in the order above, target,
+Input uses eight-byte headers: opcode modulo 14 in the order above (move,
+below, is 13), target,
 parent, name, little-endian u16 length/size, little-endian u16 offset. Partial
 headers are zero-padded; writes consume at most `length % 4097` remaining
 payload bytes. Selectors modulo 4 choose missing (0), wrong type (1) or
@@ -106,7 +107,37 @@ both record sizes, on volumes from 64 to 256 MiB, with six more fixed CI
 cases. Each also writes, replaces and removes EAs on a directory, renames a
 non-ASCII name by case alone and creates a 255-unit name. A separate contract
 fails when any of the ten cluster/record pairs has no seed pinned to it.
-Cross-parent rename is not yet an operation of the model or the generator.
+Cross-parent rename is opcode 13, `move` (#1591): a path to a new parent and
+name, through the library's `move_to`. The model keeps the node, its links,
+streams and EAs; into the same directory it is a rename without replacement,
+elsewhere an existing name is refused unless it is another name of the same
+node, and a directory may not move into itself or below itself. The opcode's
+high bit aims it at a directory. The model accepts a directory move that
+`move_to` documents it does not yet make, so the harness accepts that refusal
+when the model accepted the move, records it in `refusals.tsv` as advisory,
+and still requires the whole snapshot unchanged. Taking the opcode modulo 14
+moved the byte decoder: a raw libFuzzer input from before this change decodes
+to other operations, while the JSON corpus is unchanged.
+`cross-parent-move-v1.json` moves a hard-linked file with a stream and an EA
+between three directories under non-ASCII and case-only names, onto another
+name of itself, onto a taken name, and a directory; the ntfs-3g hook grades
+its final image with every other seed. Histograms now have fourteen slots.
+`cross_parent_move_replays_on_every_cluster_and_record_pair` replays the
+same seed on all ten cluster/record pairs, each on the volume its boundary
+seed pins (64 to 256 MiB), requires the same accepted and refused operations
+on each, and reads every final image back through the independent parser, a
+fresh remount and, under the ntfs-3g hook, `ntfsfix -n`, `ntfsls` and
+`ntfscat`.
+
+`cross_parent_move_workload_checks_fifteen_step_checkpoints_on_every_geometry`
+extends that seed to 120 operations on each geometry. It checks Unicode
+case collisions, the 255-unit filename limit, directory EAs and repeated
+cross-parent moves interleaved with writes and truncation. Refusals must leave
+both the target and parent snapshots and the volume and MFT allocation
+bitmaps unchanged. The workload checks a fresh mount and runs `check_io`
+every 15 steps and at the end, in addition to the harness's usual checks.
+The workload counts sync requests during the readbacks and flushes each image
+once before the ntfs-3g hook reads the final tree.
 
 The existing `fuzz.yml` workflow also runs libFuzzer's `operation_sequence`
 target, preserving all byte-decoder targets. `seconds` (1..3600, default 120)

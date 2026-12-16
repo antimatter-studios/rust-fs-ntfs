@@ -10,7 +10,7 @@ pub const MAX_SIZE: u32 = 65536;
 /// The longest EA value a replay holds: the width of `EaValueLength`.
 pub const MAX_EA_VALUE: usize = u16::MAX as usize;
 /// Operation kinds, in opcode order: histograms have one slot for each.
-pub const OPCODES: usize = 13;
+pub const OPCODES: usize = 14;
 const MAX_REPLAY: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +74,12 @@ pub enum Op {
         path: String,
         name: String,
     },
+    /// Move `path` to `parent/name`, perhaps another directory (#1591).
+    Move {
+        path: String,
+        parent: String,
+        name: String,
+    },
 }
 impl Op {
     /// The opcode that generates this kind, and its histogram slot.
@@ -92,6 +98,7 @@ impl Op {
             Self::DeleteStream { .. } => 10,
             Self::WriteEa { .. } => 11,
             Self::RemoveEa { .. } => 12,
+            Self::Move { .. } => 13,
         }
     }
     fn bounded(&self) -> bool {
@@ -104,6 +111,7 @@ impl Op {
             | Self::Unlink { path }
             | Self::Rmdir { path }
             | Self::Link { path, .. }
+            | Self::Move { path, .. }
             | Self::WriteStream { path, .. }
             | Self::DeleteStream { path, .. }
             | Self::WriteEa { path, .. }
@@ -114,7 +122,7 @@ impl Op {
                 Self::Create { name, .. }
                 | Self::Mkdir { name, .. }
                 | Self::Rename { name, .. } => name.encode_utf16().count() <= 256,
-                Self::Link { parent, name, .. } => {
+                Self::Link { parent, name, .. } | Self::Move { parent, name, .. } => {
                     parent.len() <= MAX_PATH && name.encode_utf16().count() <= 256
                 }
                 Self::Write { data, .. } => data.len() <= MAX_DATA,
@@ -156,6 +164,7 @@ impl Op {
                 replace,
             } => model.rename(path, name, *replace),
             Self::Link { path, parent, name } => model.link(path, parent, name),
+            Self::Move { path, parent, name } => model.move_to(path, parent, name),
             Self::WriteStream { path, stream, data } => model.write_stream(path, stream, data),
             Self::DeleteStream { path, stream } => model.delete_stream(path, stream),
             Self::WriteEa {
@@ -441,10 +450,12 @@ impl<'a> Generator<'a> {
         h[..n].copy_from_slice(&self.remaining[..n]);
         self.remaining = &self.remaining[n..];
         self.steps += 1;
-        let verb = h[0] % 13;
+        let verb = h[0] % 14;
         let path = match verb {
             9 | 10 => stream_path(model, h[1]),
             11 | 12 => ea_path(model, h[1]),
+            // A move's high bit aims it at a directory (#1591).
+            13 => select(model, h[1], h[0] & 128 != 0, false),
             _ => select(model, h[1], verb == 7, false),
         };
         let parent = select(model, h[2], true, true);
@@ -522,10 +533,11 @@ impl<'a> Generator<'a> {
                 path,
                 value: data,
             },
-            _ => Op::RemoveEa {
+            12 => Op::RemoveEa {
                 name: ea_name(model, &path, h[3], self.steps),
                 path,
             },
+            _ => Op::Move { path, parent, name },
         })
     }
 }

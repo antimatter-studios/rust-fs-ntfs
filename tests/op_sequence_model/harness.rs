@@ -71,7 +71,7 @@ fn paths(model: &Model, path: &str, out: &mut Vec<String>) {
 
 /// Also retains times, flags and exact directory references: a refusal must
 /// leave all observable target/parent state unchanged, beyond modeled fields.
-fn compare(io: &mut PathIo, model: &impl Expected) -> BTreeMap<String, Observed> {
+fn compare(io: &mut impl BlockIo, model: &impl Expected) -> BTreeMap<String, Observed> {
     let mut all = Vec::new();
     paths(model.tree(), "/", &mut all);
     let mut snapshot = BTreeMap::new();
@@ -319,7 +319,7 @@ fn independent_eas(reader: &mut common::Reader, file: &NtfsFile) -> Vec<Ea> {
     entries
 }
 
-fn execute(io: &mut PathIo, op: &Op) -> Result<(), Error> {
+fn execute(io: &mut impl BlockIo, op: &Op) -> Result<(), Error> {
     match op {
         Op::Create { parent, name } => write::create_file_io(io, parent, name).map(|_| ()),
         Op::Mkdir { parent, name } => write::mkdir_io(io, parent, name).map(|_| ()),
@@ -341,6 +341,7 @@ fn execute(io: &mut PathIo, op: &Op) -> Result<(), Error> {
         Op::Unlink { path } => write::unlink_io(io, path),
         Op::Rmdir { path } => write::rmdir_io(io, path),
         Op::Link { path, parent, name } => write::link_io(io, path, parent, name),
+        Op::Move { path, parent, name } => write::move_to_io(io, path, parent, name),
         Op::WriteStream { path, stream, data } => {
             write::write_named_stream_io(io, path, stream, data)
         }
@@ -379,7 +380,12 @@ fn known_refusal(op: &Op, error: &Error) -> bool {
     ) && error.kind() == Kind::Refused
         && (error.contains("this driver does not move")
             || error.contains("is an attribute this driver moves"));
-    capacity || listed || unmoved
+    // `move_to` documents that a directory, and a name with a separate DOS
+    // 8.3 alias, is not yet moved into another directory (#600, #1591).
+    let unmoved_name = matches!(op, Op::Move { .. })
+        && error.kind() == Kind::Refused
+        && error.contains("not yet moved into another directory");
+    capacity || listed || unmoved || unmoved_name
 }
 
 /// A geometry the formatter refuses (#1025), with its reason, which must
@@ -534,6 +540,14 @@ impl<M: Expected> Harness<M> {
     }
 
     pub fn step(&mut self, op: Op) -> bool {
+        self.step_with_io(op, PathIo::open_rw)
+    }
+
+    pub(crate) fn step_with_io<T: BlockIo>(
+        &mut self,
+        op: Op,
+        open: impl FnOnce(&Path) -> Result<T, String>,
+    ) -> bool {
         assert!(
             self.started.elapsed() < Duration::from_secs(90),
             "sequence deadline"
@@ -545,7 +559,7 @@ impl<M: Expected> Harness<M> {
             generator::encode(&self.operations).unwrap(),
         )
         .unwrap();
-        let mut io = PathIo::open_rw(Path::new(&self.image)).unwrap();
+        let mut io = open(Path::new(&self.image)).unwrap();
         let before = compare(&mut io, &self.model);
         let mut candidate = self.model.clone();
         let expected = candidate.apply(&op);
@@ -668,7 +682,7 @@ impl<M: Expected> Harness<M> {
         snapshot
     }
 
-    fn check(&self) {
+    pub(crate) fn check(&self) {
         let mounted = Filesystem::mount(&self.image).expect("fresh whole-image mount");
         let snapshot = self.verify();
         for (path, entry) in snapshot {

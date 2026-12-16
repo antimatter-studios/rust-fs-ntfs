@@ -403,6 +403,47 @@ impl Model {
     }
 }
 
+impl Model {
+    /// Move `path` to `parent/name`, which may be in another directory
+    /// (#1591). Into the same directory it is a rename without replacement.
+    /// Elsewhere an existing destination is refused unless it is another
+    /// name of the same node, which changes nothing, as rename(2) does. A
+    /// directory may not move into itself or below itself.
+    pub fn move_to(&mut self, path: &str, parent: &str, name: &str) -> Result<(), Error> {
+        let (old_parent, old, id) = self.entry(path)?;
+        let key = self.name_key(name)?;
+        let parent = self.lookup(parent)?;
+        self.dir(parent)?;
+        if parent == old_parent {
+            return self.rename(path, name, false);
+        }
+        if let Some((_, dest)) = self.dir(parent)?.get(&key) {
+            return if *dest == id {
+                Ok(())
+            } else {
+                Err(Error::Exists)
+            };
+        }
+        if matches!(self.nodes[&id].kind, Kind::Directory(_)) && self.below(parent, id) {
+            return Err(Error::InvalidPath);
+        }
+        self.dir_mut(old_parent).remove(&old);
+        self.dir_mut(parent).insert(key, (name.into(), id));
+        Ok(())
+    }
+
+    /// Whether directory `id` is `ancestor` or lies below it.
+    fn below(&self, id: usize, ancestor: usize) -> bool {
+        if id == ancestor {
+            return true;
+        }
+        self.nodes.iter().any(|(&p, node)| {
+            matches!(&node.kind, Kind::Directory(e) if e.values().any(|(_, c)| *c == id))
+                && self.below(p, ancestor)
+        })
+    }
+}
+
 /// The reason the formatter must give for refusing a geometry, or `None`
 /// for one it formats (#1025). These are `plan_format`'s documented
 /// limits, not NTFS's: a refusal the model expects, never one the
