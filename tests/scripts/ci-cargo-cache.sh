@@ -6,10 +6,11 @@
 # the caches evicted each other, `main` held none to inherit, and two jobs
 # raced for one key. So, in ci.yml:
 #
-#   - only the main-only `cargo-cache` job saves a Cargo cache;
-#   - every other job restores, with the same paths and the same key;
+#   - only the main-only `cargo-cache` job saves the compiled dependencies;
+#   - integration and CLI restore that same archive, with the same key;
 #   - `cargo-cache` removes this crate's own artifacts before it saves;
-#   - the kernel job restores Cargo's registry and Git dependencies;
+#   - the kernel job restores only Cargo's registry and Git dependencies
+#     from a separate main-only writer;
 #   - no job runs one identical step twice.
 set -euo pipefail
 
@@ -24,17 +25,20 @@ try:
 except ImportError:
     raise SystemExit("ci-cargo-cache: PyYAML is required; install it before chore test:scripts")
 
-jobs = yaml.load((Path(sys.argv[1]) / ".github/workflows/ci.yml").read_text(),
-                 Loader=yaml.BaseLoader)["jobs"]
+workflows = Path(sys.argv[1]) / ".github/workflows"
+jobs = yaml.load((workflows / "ci.yml").read_text(), Loader=yaml.BaseLoader)["jobs"]
 PATHS = ["~/.cargo/registry", "~/.cargo/git", "target"]
-KEY = ("cargo-deps-${{ runner.os }}-${{ runner.arch }}-"
-       "${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}")
 PREFIX = "cargo-deps-${{ runner.os }}-${{ runner.arch }}-"
+REGISTRY_PREFIX = "cargo-registry-${{ runner.os }}-${{ runner.arch }}-"
+HASH = "${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}"
+KEY = PREFIX + HASH
+REGISTRY_KEY = REGISTRY_PREFIX + HASH
 MAIN_ONLY = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
 # These restore a cache; a job dropped from the list would build cold unnoticed.
+# integration and cli restored keys nothing saved until #1592.
 READERS = ("readonly-file-name", "test-linux-x64", "test-linux-arm64",
            "windows-native-read-fixtures", "windows-4kn-fixture", "asan",
-           "semver")
+           "semver", "integration", "cli")
 
 
 def require(condition, message):
@@ -61,6 +65,9 @@ def validate(jobs):
                         f"{name}: the step {step.get('name')!r} runs twice")
                 seen.append(body)
             kind = action(step)
+            if kind.startswith("actions/cache") and step.get("with", {}).get("key") == REGISTRY_KEY:
+                require(name == "kernel" and kind == "actions/cache/restore",
+                        f"{name}: only kernel restores the registry-only cache in ci.yml")
             if not kind.startswith("actions/cache") or "target" not in paths(step):
                 continue
             require(paths(step) == PATHS, f"{name}: Cargo cache paths differ: {paths(step)}")
@@ -104,9 +111,34 @@ def validate(jobs):
     require(len(kernel_cache) == 1 and action(kernel_cache[0]) == "actions/cache/restore"
             and paths(kernel_cache[0]) == PATHS[:2],
             "kernel restores only the Cargo registry and Git dependencies")
+    require(kernel_cache[0]["with"].get("key") == REGISTRY_KEY,
+            "kernel must restore the registry key that main seeds")
+    require(kernel_cache[0]["with"].get("restore-keys", "").strip() == REGISTRY_PREFIX,
+            "kernel must be able to restore a registry cache when the lockfile changes")
+
+
+def validate_registry_seed(workflow):
+    require(workflow.get("on") == {"push": {"branches": ["main"]}},
+            "the registry-only cache is seeded only on pushes to main")
+    cache_steps = [step for job in workflow["jobs"].values() for step in job["steps"]
+                   if action(step).startswith("actions/cache")]
+    require([action(step) for step in cache_steps] == ["actions/cache/restore", "actions/cache/save"],
+            "the registry-only seed restores and saves once each")
+    restore, save = cache_steps
+    require(all(paths(step) == PATHS[:2] and step["with"].get("key") == REGISTRY_KEY
+                for step in cache_steps),
+            "the seed and kernel must share the same registry-only archive")
+    require(restore["with"].get("restore-keys", "").strip() == REGISTRY_PREFIX,
+            "the registry seed must reuse earlier entries when the lockfile changes")
+    require(save.get("if") == f"steps.{restore['id']}.outputs.cache-hit != 'true'",
+            "the registry seed must save only when the exact key is absent")
 
 
 validate(jobs)
+seed_path = workflows / "cargo-registry-cache.yml"
+require(seed_path.is_file(), "the main-only registry cache seed is missing")
+registry_seed = yaml.load(seed_path.read_text(), Loader=yaml.BaseLoader)
+validate_registry_seed(registry_seed)
 
 
 def cache_step(jobs, name, kind):
@@ -123,6 +155,11 @@ mutations = {
         s for s in j["cargo-cache"]["steps"] if "cargo clean" not in s.get("run", "")]),
     "lost reader": lambda j: j["semver"].update(steps=[
         s for s in j["semver"]["steps"] if "target" not in paths(s)]),
+    "unsaved key": lambda j: cache_step(j, "integration", "actions/cache/restore")["with"].update(
+        key="Linux-cargo-integration-registry"),
+    "unsaved kernel key": lambda j: next(
+        s for s in j["kernel"]["steps"] if action(s) == "actions/cache/restore"
+    )["with"].update(key="Linux-X64-kernel-cargo-registry"),
     "repeated step": lambda j: j["test-linux-x64"]["steps"].extend(
         [{"name": "twice", "run": "cargo test"}] * 2),
 }
@@ -135,5 +172,15 @@ for label, mutate in mutations.items():
         continue
     raise AssertionError(f"regression was accepted: {label}")
 
-print(f"ci cargo cache: one writer, {len(READERS)} restoring jobs, {len(mutations)} rejected regressions")
+bad_seed = copy.deepcopy(registry_seed)
+bad_seed["on"]["push"]["branches"].append("release")
+try:
+    validate_registry_seed(bad_seed)
+except AssertionError:
+    pass
+else:
+    raise AssertionError("regression was accepted: registry seed outside main")
+
+print(f"ci cargo cache: one writer per key, {len(READERS) + 1} restoring jobs, "
+      f"{len(mutations) + 1} rejected regressions")
 PY

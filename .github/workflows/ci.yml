@@ -174,6 +174,7 @@ jobs:
         with:
           toolchain: "1.95.0"
       - uses: actions/cache/restore@v4
+        id: compiled
         with:
           path: |
             ~/.cargo/registry
@@ -181,7 +182,10 @@ jobs:
             target
           key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
           restore-keys: cargo-deps-${{ runner.os }}-${{ runner.arch }}-
+      # An exact hit already contains the dependency build. A fallback only
+      # warms the build for a new key and still needs to be saved.
       - name: Build dependencies and discard project artifacts
+        if: steps.compiled.outputs.cache-hit != 'true'
         shell: bash
         run: |
           cargo test --locked --features cli,harness --lib --no-run
@@ -189,6 +193,7 @@ jobs:
           cargo clean -p rust-fs-ntfs
           cargo clean -p rust-fs-ntfs --profile test-opt
       - uses: actions/cache/save@v4
+        if: steps.compiled.outputs.cache-hit != 'true'
         with:
           path: |
             ~/.cargo/registry
@@ -2275,13 +2280,17 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
-      - name: Cache cargo registry
+      # Restore-only from the key the main-branch cargo-cache job seeds:
+      # same paths and key, so it hits; nothing in this job saves (#1592).
+      - name: Restore Cargo dependencies
         uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.os }}-cargo-integration-registry-${{ hashFiles('**/Cargo.lock') }}
+            target
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: cargo-deps-${{ runner.os }}-${{ runner.arch }}-
       # Fixture toolchain: ntfs-3g ships both mkntfs (format) and ntfs-3g
       # (loop-mount), the only tools the fixture builder needs. ntfs-3g is
       # used ONLY to author the fixtures — the test binary reads the images
@@ -3519,13 +3528,17 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
-      - name: Cache cargo registry
+      # Restore-only from the key the main-branch cargo-cache job seeds:
+      # same paths and key, so it hits; nothing in this job saves (#1592).
+      - name: Restore Cargo dependencies
         uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.os }}-${{ runner.arch }}-cli-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+            target
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: cargo-deps-${{ runner.os }}-${{ runner.arch }}-
       # man-db: tests/cli/test-docs.sh finds each page with `man -w`, from
       # PATH, as a user would. ntfs-3g: its own tools read what fs.ntfs
       # wrote (tests/cli-oracle/test-ntfs3g.sh), a second, independent
@@ -3650,13 +3663,16 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
-      - name: Cache cargo registry
+      # The QEMU job restores only registry and Git dependencies. GitHub's
+      # cache version includes the paths, so main seeds this archive separately.
+      - name: Restore Cargo registry and Git dependencies
         uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.os }}-${{ runner.arch }}-kernel-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+          key: cargo-registry-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: cargo-registry-${{ runner.os }}-${{ runner.arch }}-
       - name: chore test:kernel
         id: tier
         run: chore test:kernel
