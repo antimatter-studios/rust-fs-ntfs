@@ -402,6 +402,10 @@ fn grow_io<T: BlockIo + ?Sized>(io: &mut T, old: &MftBitmap) -> Result<(), Error
             }
         }
 
+        // Persist the initialized bitmap before record zero exposes the new
+        // records. The record update itself syncs the primary and its mirror.
+        io.sync()?;
+
         crate::mft_io::update_mft_record_io(io, MFT_RECORD_NUMBER, |record| {
             let data = attr_io::find_attribute(record, AttrType::Data, None)
                 .ok_or(Error::io("$MFT has no unnamed $DATA"))?;
