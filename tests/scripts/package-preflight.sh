@@ -97,17 +97,65 @@ else
 fi
 
 # 3. What the release tarball carries beside the binary.
-python3 - "$ROOT/Cargo.toml" >"$scratch/shipped" 2>"$scratch/err" <<'EOF' || fail "reading [package.metadata.package-cli]: $(cat "$scratch/err")"
-import sys, tomllib
-print("\n".join(tomllib.load(open(sys.argv[1], "rb"))["package"]["metadata"]["package-cli"]["licenses"]))
+payload_check="$ROOT/scripts/check-release-payload.py"
+python3 "$payload_check" "$ROOT/Cargo.toml" 2>"$scratch/err" \
+    || fail "the release tarball: $(cat "$scratch/err")"
+
+# package-cli copies each declared licence into the tarball and copies the
+# caveats source under a fixed output name. Keep the four required files in
+# every control so their presence cannot hide an extra payload.
+cat >"$scratch/release.toml" <<'EOF'
+[package.metadata.package-cli]
+names = { "fs.ntfs" = 1 }
+licenses = ["LICENSE-APACHE", "LICENSE-MIT", "NOTICE", "THIRD-PARTY-LICENSES.md"]
 EOF
-for f in LICENSE-APACHE LICENSE-MIT NOTICE THIRD-PARTY-LICENSES.md; do
-    if grep -qx "$f" "$scratch/shipped"; then
-        ok "the release tarball ships $f"
+for extra in volume.img COPYING-GPL; do
+    sed "s/\"\]$/\", \"$extra\"]/" "$scratch/release.toml" >"$scratch/release-control.toml"
+    if python3 "$payload_check" "$scratch/release-control.toml" >"$scratch/out" 2>"$scratch/err"; then
+        fail "the release preflight accepted $extra as a licence"
+    elif grep -Fq "$extra" "$scratch/err"; then
+        ok "the release preflight refuses $extra as a licence"
     else
-        fail "the release tarball does not ship $f ([package.metadata.package-cli] licenses)"
+        fail "the release preflight failed without naming $extra: $(cat "$scratch/err")"
     fi
 done
+
+# Keep the manifest and payload paths valid while replacing each static
+# license text in turn. The control must fail on the contents of that file.
+release_root="$scratch/reviewed-release"
+if mkdir -p "$release_root/packaging" \
+    && cp "$scratch/release.toml" "$release_root/Cargo.toml" \
+    && cp "$ROOT"/{LICENSE-APACHE,LICENSE-MIT,NOTICE,THIRD-PARTY-LICENSES.md} "$release_root/" \
+    && cp "$ROOT/packaging/CAVEATS" "$release_root/packaging/"; then
+    if python3 "$payload_check" "$release_root/Cargo.toml" >"$scratch/out" 2>"$scratch/err"; then
+        ok "the release preflight accepts the reviewed payloads"
+    else
+        fail "the release preflight refused the reviewed payloads: $(cat "$scratch/err")"
+    fi
+    for license in LICENSE-APACHE LICENSE-MIT; do
+        if ! printf 'SPDX-License-Identifier: GPL-3.0-only\nGNU GENERAL PUBLIC LICENSE\n' >"$release_root/$license"; then
+            fail "could not substitute text into $license"
+        elif python3 "$payload_check" "$release_root/Cargo.toml" >"$scratch/out" 2>"$scratch/err"; then
+            fail "the release preflight accepted copyleft text in $license"
+        elif grep -Fq "$license" "$scratch/err"; then
+            ok "the release preflight refuses copyleft text in $license"
+        else
+            fail "the release preflight failed without naming $license: $(cat "$scratch/err")"
+        fi
+        cp "$ROOT/$license" "$release_root/$license" || fail "could not restore $license"
+    done
+else
+    fail "could not assemble the reviewed release payloads for the content controls"
+fi
+
+printf 'caveats = "volume.img"\n' >>"$scratch/release.toml"
+if python3 "$payload_check" "$scratch/release.toml" >"$scratch/out" 2>"$scratch/err"; then
+    fail "the release preflight accepted volume.img as caveats"
+elif grep -Fq volume.img "$scratch/err"; then
+    ok "the release preflight refuses volume.img as caveats"
+else
+    fail "the release preflight failed without naming volume.img: $(cat "$scratch/err")"
+fi
 
 # 4. The third-party notices: current, and no copyleft.
 if python3 "$ROOT/scripts/third-party-licenses.py" check >"$scratch/out" 2>&1; then
@@ -115,6 +163,38 @@ if python3 "$ROOT/scripts/third-party-licenses.py" check >"$scratch/out" 2>&1; t
 else
     fail "$(cat "$scratch/out")"
 fi
+
+# 5. The negative control for the licence check (#1469, PLATFORM-10): the same
+# `problems` that check 4 runs, given a linked crate that must be refused.
+# Without these, a licence check that accepted everything would still pass.
+python3 -I - "$ROOT" >"$scratch/controls" 2>&1 <<'PY' || fail "the licence controls: $(cat "$scratch/controls")"
+import importlib.util, os, sys
+root = sys.argv[1]
+spec = importlib.util.spec_from_file_location("tpl", os.path.join(root, "scripts", "third-party-licenses.py"))
+tpl = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tpl)
+def pkg(lic):
+    p = {"name": "control", "version": "1.0.0"}
+    if lic is not None:
+        p["license"] = lic
+    return p
+refused = ["GPL-3.0-only", "LGPL-2.1-or-later", "AGPL-3.0-only", "MIT AND GPL-2.0-only",
+           None, "", "SEE LICENSE IN LICENSE.txt", "Proprietary", "MIT AND Proprietary"]
+accepted = ["MIT", "Apache-2.0", "MIT OR Apache-2.0", "Apache-2.0 WITH LLVM-exception",
+            "(MIT OR Apache-2.0) AND Unicode-3.0", "MIT OR GPL-3.0-only"]
+bad = []
+for lic in refused:
+    if not tpl.problems([pkg(lic)]):
+        bad.append(f"accepted {lic!r}, which must be refused")
+for lic in accepted:
+    if tpl.problems([pkg(lic)]):
+        bad.append(f"refused {lic!r}, which is permissive: {tpl.problems([pkg(lic)])}")
+for b in bad:
+    print(b, file=sys.stderr)
+sys.exit(1 if bad else 0)
+PY
+[ -s "$scratch/controls" ] \
+    || ok "the licence check refuses copyleft, undeclared and uncertain licences and accepts permissive ones"
 
 if [ "$fails" -ne 0 ]; then
     echo "FAIL package-preflight: $fails problem(s)" >&2
