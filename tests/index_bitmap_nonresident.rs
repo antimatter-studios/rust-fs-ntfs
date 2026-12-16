@@ -169,3 +169,111 @@ fn directory_with_nonresident_index_bitmap_grows_and_collapses() {
     );
     assert_clean(path, "after collapse");
 }
+
+/// Fill the volume's free clusters with one file in the root, growing it by
+/// the largest contiguous amount the volume still gives, until nothing is
+/// left that it can take.
+fn fill_free_space(img: &Path) {
+    write::create_file(img, "/", "filler.bin").expect("create filler");
+    write::write_at(img, "/filler.bin", 0, &vec![0x5A; CLUSTER as usize * 2])
+        .expect("make filler non-resident");
+    let mut size = CLUSTER as u64 * 2;
+    let mut step = VOL_SIZE;
+    while step >= CLUSTER as u64 {
+        match write::grow_nonresident(img, "/filler.bin", size + step) {
+            Ok(_) => size += step,
+            Err(_) => step /= 2,
+        }
+    }
+}
+
+/// A streamed SHA-256 of the whole image, for a byte-for-byte comparison
+/// without holding the volume in memory.
+fn image_digest(img: &Path) -> [u8; 32] {
+    common::image_digest(img).expect("digest image")
+}
+
+/// A create that needs a new INDX block on a full volume is refused, and the
+/// refusal leaves every byte of the volume as it was: the directory's
+/// non-resident `$Bitmap:$I30`, its index, the MFT and the volume bitmap
+/// (#1585, STRUCT-02's refuse path).
+#[test]
+fn a_refused_index_growth_with_a_nonresident_bitmap_leaves_the_volume_unchanged() {
+    let img = common::temp_image_path("index_bitmap_nonresident_refuse");
+    std::fs::File::create(&img)
+        .expect("create")
+        .set_len(VOL_SIZE)
+        .expect("set_len");
+    let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
+    format_filesystem(
+        &mut io,
+        VOL_SIZE,
+        CLUSTER,
+        CLUSTER,
+        Some("NRREFUSE"),
+        Some(1585),
+    )
+    .expect("format");
+    <PathIo as BlockIo>::sync(&mut io).expect("sync");
+    drop(io);
+    let path = Path::new(&img);
+
+    let directory = write::mkdir(path, "/", "d").expect("mkdir");
+    for i in 0..BEFORE {
+        write::create_file(path, "/d", &name(i))
+            .unwrap_or_else(|e| panic!("create {}: {e}", name(i)));
+    }
+    let (_, bytes) = index_bitmap(path, directory);
+    write::promote_attribute_to_nonresident(path, "/d", AttrType::Bitmap, Some("$I30"), &bytes)
+        .expect("make $Bitmap:$I30 non-resident");
+    assert!(
+        !index_bitmap(path, directory).0,
+        "bitmap is now non-resident"
+    );
+    fill_free_space(path);
+    assert_clean(path, "after filling the volume");
+
+    // Find the first name the full volume refuses, on a copy, so the
+    // comparison below can be taken just before that one create.
+    let probe = format!("{img}.probe");
+    std::fs::copy(&img, &probe).expect("copy for the probe");
+    let mut refused_at = None;
+    for i in BEFORE..BEFORE + AFTER {
+        if let Err(e) = write::create_file(Path::new(&probe), "/d", &name(i)) {
+            refused_at = Some((i, e.to_string()));
+            break;
+        }
+    }
+    std::fs::remove_file(&probe).expect("remove probe");
+    let (refused, probe_error) =
+        refused_at.expect("a full volume refuses a create before all names fit");
+    assert!(
+        probe_error.contains("index capacity: no "),
+        "the refusal is for a new INDX block, not something else: {probe_error}"
+    );
+
+    for i in BEFORE..refused {
+        write::create_file(path, "/d", &name(i))
+            .unwrap_or_else(|e| panic!("create {} before the refusal: {e}", name(i)));
+    }
+    let blocks = blocks_in_use(path, directory);
+    let before = image_digest(path);
+    let err = write::create_file(path, "/d", &name(refused))
+        .expect_err("the same create is refused on the real image");
+    assert_eq!(err.to_string(), probe_error, "the same refusal");
+    let after = image_digest(path);
+    assert_eq!(before, after, "the refused create changed the volume");
+
+    let expected: Vec<String> = (0..refused).map(name).collect();
+    assert_eq!(list_directory(&img), expected, "names after the refusal");
+    assert_eq!(blocks_in_use(path, directory), blocks, "same blocks in use");
+    assert!(
+        !index_bitmap(path, directory).0,
+        "bitmap still non-resident"
+    );
+    assert_clean(path, "after the refusal");
+    // Negative control: the same comparison sees a change when there is one.
+    write::unlink(path, &format!("/d/{}", name(0))).expect("unlink a name");
+    assert_ne!(image_digest(path), after, "an accepted change is seen");
+    std::fs::remove_file(&img).ok();
+}
