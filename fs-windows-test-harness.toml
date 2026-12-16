@@ -206,6 +206,14 @@ host = "host"
 command = "bash scripts/mac-write-views.sh {binary} {image_dir}/{run_id}/{scenario.image} {step.parent} {step.count}"
 expect_exit = 0
 
+[ops.mac-add-security]
+# Make `count` files `s0000`.. under `parent`, each with its own security
+# descriptor appended to $Secure ($SDS, its mirror, $SII, $SDH), and a file
+# `dup` that reuses the first one's id (#1586, ACCESS-02).
+host = "host"
+command = "bash scripts/mac-add-security.sh {binary} {image_dir}/{run_id}/{scenario.image} {step.parent} {step.count}"
+expect_exit = 0
+
 [ops.mac-write]
 # rust-ntfs write takes the full path and content via --content.
 # `{step.content}` is single-quoted so payloads with spaces (e.g.

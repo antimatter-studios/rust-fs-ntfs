@@ -1732,6 +1732,86 @@
       "image": "nfs-mac-format-rename-win-chkdsk.img",
       "_notes": "Validates the mac-side rename write path end-to-end: rename before.txt -> after.txt (same-length path patches the $INDEX_ROOT entry + the file's own $FILE_NAME). chkdsk must report Clean \u2014 a duplicate/stale $I30 key or mismatched $FILE_NAME would flag."
     },
+    "mac-format-mac-add-security-win-chkdsk": {
+      "status": "pending",
+      "volume_params": {
+        "size_mib": 256,
+        "label": "SECADD",
+        "alloc_unit_size": 4096
+      },
+      "recipe": [
+        {
+          "op": "init-image"
+        },
+        {
+          "op": "mac-format"
+        },
+        {
+          "op": "mac-add-security",
+          "parent": "/",
+          "count": "24"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/{scenario.image}",
+          "dest": "{vm.workdir}/{scenario.image}"
+        },
+        {
+          "op": "win-chkdsk",
+          "modes": "readonly,/scan",
+          "verdict_shape": "Clean",
+          "keep_image": "false"
+        }
+      ],
+      "image": "nfs-mac-format-mac-add-security-win-chkdsk.img",
+      "_notes": "This crate formats the volume, then gives twenty-four new files a descriptor each, so $Secure gains twenty-four aligned $SDS entries with their mirrors, $SII keys and $SDH keys, and one more file reuses the first descriptor's id. Windows chkdsk grades $Secure and every file's security id (#1586, ACCESS-02)."
+    },
+    "win-format-mac-add-security-win-chkdsk": {
+      "status": "pending",
+      "volume_params": {
+        "size_mib": 256,
+        "label": "SECADDW",
+        "alloc_unit_size": 4096
+      },
+      "recipe": [
+        {
+          "op": "init-image"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/{scenario.image}",
+          "dest": "{vm.workdir}/{scenario.image}"
+        },
+        {
+          "op": "win-format",
+          "label": "{scenario.volume_params.label}",
+          "keep_image": "true"
+        },
+        {
+          "op": "ship-to-host",
+          "src": "{vm.workdir}/{scenario.image}",
+          "dest": "{image_dir}/{run_id}/{scenario.image}"
+        },
+        {
+          "op": "mac-add-security",
+          "parent": "/",
+          "count": "24"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/{scenario.image}",
+          "dest": "{vm.workdir}/{scenario.image}"
+        },
+        {
+          "op": "win-chkdsk",
+          "modes": "readonly,/scan",
+          "verdict_shape": "Clean",
+          "keep_image": "false"
+        }
+      ],
+      "image": "nfs-win-format-mac-add-security-win-chkdsk.img",
+      "_notes": "Windows formats the volume, so the $Secure this crate appends to is one Windows wrote. Twenty-four new files each get a descriptor, one more reuses the first's id, and Windows chkdsk grades the result (#1586, ACCESS-02)."
+    },
     "mac-format-mac-symlink-win-chkdsk": {
       "status": "pending",
       "volume_params": {

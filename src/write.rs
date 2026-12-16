@@ -342,6 +342,27 @@ pub fn set_security_id(path: &Path, file_path: &str, security_id: u32) -> Result
     set_security_id_io(&mut io, file_path, security_id)
 }
 
+/// Gives `file_path` the security descriptor `sd` (self-relative bytes):
+/// `$Secure` keeps the id of a descriptor it already holds, or gains one
+/// aligned, mirrored `$SDS` entry indexed in `$SII` and `$SDH`
+/// ([`crate::sds::add_io`]), and the file takes that id. The path is
+/// resolved first, so a path that names nothing or a metafile adds no
+/// descriptor. Returns the id.
+pub fn set_security_descriptor(path: &Path, file_path: &str, sd: &[u8]) -> Result<u32, Error> {
+    let mut io = open_for_write(path)?;
+    let rec = resolve_path_to_record_number_io(&mut io, file_path)?;
+    refuse_metafile_io(
+        &mut io,
+        rec,
+        &format!("set_security_descriptor {file_path}"),
+    )?;
+    let (_, record) = read_mft_record_io(&mut io, rec)?;
+    si_security_id_offset(&record)?;
+    let id = crate::sds::add_io(&mut io, sd)?;
+    set_security_id_io(&mut io, file_path, id)?;
+    Ok(id)
+}
+
 pub fn set_security_id_io<T: BlockIo + ?Sized>(
     io: &mut T,
     file_path: &str,

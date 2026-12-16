@@ -2971,6 +2971,20 @@ jobs:
             --vm-host="${USERNAME}@localhost" \
             --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
             --vm-workdir=C:/rust-fs-ntfs-matrix
+      # Security descriptors added here, to a $Secure this crate formatted and
+      # to one Windows formatted: each is an aligned $SDS entry with its
+      # mirror, a $SII key and a $SDH key, one file reuses an id, and chkdsk
+      # grades $Secure and every file's id (#1586, ACCESS-02).
+      - name: Validate security descriptors added to $Secure
+        shell: bash
+        run: |
+          for scenario in mac-format-mac-add-security-win-chkdsk \
+                          win-format-mac-add-security-win-chkdsk; do
+            bash scripts/run-matrix.sh "$scenario" \
+              --vm-host="${USERNAME}@localhost" \
+              --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
+              --vm-workdir=C:/rust-fs-ntfs-matrix
+          done
       # A symbolic link and an object id made here: each has an entry in
       # its $Extend index, and chkdsk grades that it does (#478).
       - name: Validate reparse point and object id indexes on Windows
