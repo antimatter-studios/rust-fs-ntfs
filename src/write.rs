@@ -8748,9 +8748,44 @@ pub(crate) fn remove_interior_entry_of_io<T: BlockIo + ?Sized>(
     Ok(())
 }
 
-/// A node of `$I30` and where it is: its block's VCN and bytes, or `None` for
-/// `$INDEX_ROOT`.
-type OpenNode = (Option<(u64, Vec<u8>)>, index_io::IndexNode);
+/// Find the closest ancestor with a separator, and its child on the route
+/// to the empty leaf. Every node between that ancestor and the leaf holds
+/// only its LAST entry.
+fn empty_index_subtree_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    ia: &idx_block::IndexAllocation,
+    record: &[u8],
+    leaf_vcn: u64,
+) -> Result<Option<(Option<u64>, u64)>, Error> {
+    const KEYS: index_io::NodeKeys = index_io::NodeKeys::FileNames;
+    let mut pending = vec![(None, None)];
+    let mut visited = std::collections::BTreeSet::new();
+    while let Some((at, ancestor)) = pending.pop() {
+        let node = match at {
+            None => index_io::parse_index_root_node_of(record, crate::mkfs::stream::I30, KEYS)?,
+            Some(vcn) => {
+                if !visited.insert(vcn) {
+                    return Err(Error::io(format!("directory index revisits VCN {vcn}")));
+                }
+                if vcn == leaf_vcn {
+                    return Ok(ancestor);
+                }
+                let block = idx_block::read_indx_block_io(io, ia, vcn)?;
+                index_io::parse_indx_node_of(&block, KEYS)?
+            }
+        };
+        let children = node.entries.iter().filter_map(|entry| entry.child);
+        for child in children.chain(node.last_child) {
+            let ancestor = if node.entries.is_empty() {
+                ancestor
+            } else {
+                Some((at, child))
+            };
+            pending.push((Some(child), ancestor));
+        }
+    }
+    Ok(None)
+}
 
 /// Put names back into the leaf of `$I30` at `empty`, or take the leaf out of
 /// the index: a removal has just emptied it.
@@ -8759,69 +8794,78 @@ type OpenNode = (Option<(u64, Vec<u8>)>, index_io::IndexNode);
 /// names (`Error detected in index $I30`, #1396, run 45744921576), so one is
 /// not left behind, as a B-tree does not leave one:
 ///
-/// - when the leaf beside it holds two names or more, the parent's name
-///   between them moves down into the empty leaf, and the neighbour's name
+/// - when the node beside it holds two names or more, the parent's name
+///   between them moves down into the empty node, and the neighbour's name
 ///   nearest to it moves up into its place;
-/// - otherwise the two leaves become the neighbour, which takes the parent's
-///   name between them; the parent drops that name and the empty leaf, whose
+/// - otherwise the two nodes become the neighbour, which takes the parent's
+///   name between them; the parent drops that name and the empty node, whose
 ///   block is freed in `$Bitmap:$I30`.
+///
+/// Start at the highest empty node below a separator. Rebalancing there
+/// moves a separator down a level, so the next rebalance is closer to the
+/// empty leaf. Keep every interior child's range with its separator.
 ///
 /// Each name is written to its new node before it leaves its old one, so
 /// every name is found throughout. A parent that cannot take the change (a
 /// longer name that no longer fits) keeps the empty leaf: the removal that
 /// emptied it has happened, and the index still reads. A directory with an
-/// `$ATTRIBUTE_LIST`, and a parent node holding no name, are left as they
-/// are.
+/// `$ATTRIBUTE_LIST` or no remaining names has no rebalance here.
 fn refill_empty_leaf_io<T: BlockIo + ?Sized>(
     io: &mut T,
     parent_rec: u64,
-    empty: u64,
+    leaf_vcn: u64,
 ) -> Result<(), Error> {
+    loop {
+        let (_, record) = read_mft_record_io(io, parent_rec)?;
+        if attr_io::find_attribute(&record, AttrType::AttributeList, None).is_some() {
+            return Ok(());
+        }
+        let ia = idx_block::load_for_directory_io(io, parent_rec)?;
+        let Some((parent_vcn, empty)) = empty_index_subtree_io(io, &ia, &record, leaf_vcn)? else {
+            return Ok(());
+        };
+        if !rebalance_empty_index_node_io(io, parent_rec, &ia, &record, parent_vcn, empty)?
+            || empty == leaf_vcn
+        {
+            return Ok(());
+        }
+    }
+}
+
+fn rebalance_empty_index_node_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    parent_rec: u64,
+    ia: &idx_block::IndexAllocation,
+    record: &[u8],
+    parent_vcn: Option<u64>,
+    empty: u64,
+) -> Result<bool, Error> {
     const KEYS: index_io::NodeKeys = index_io::NodeKeys::FileNames;
     let index = crate::mkfs::stream::I30;
-    let (_, record) = read_mft_record_io(io, parent_rec)?;
-    if attr_io::find_attribute(&record, AttrType::AttributeList, None).is_some() {
-        return Ok(());
-    }
-    let ia = idx_block::load_for_directory_io(io, parent_rec)?;
-
-    // The node whose child the empty leaf is: its block, or `None` for
-    // `$INDEX_ROOT`.
-    let root = index_io::parse_index_root_node_of(&record, index, KEYS)?;
-    let mut open: Vec<OpenNode> = vec![(None, root)];
-    let mut found = None;
-    let mut walked = 0usize;
-    while let Some((at, node)) = open.pop() {
-        let children: Vec<u64> = node
-            .entries
-            .iter()
-            .filter_map(|e| e.child)
-            .chain(node.last_child)
-            .collect();
-        if let Some(position) = children.iter().position(|&vcn| vcn == empty) {
-            found = Some((at, node, children, position));
-            break;
+    let (parent_at, mut parent) = match parent_vcn {
+        None => (
+            None,
+            index_io::parse_index_root_node_of(record, index, KEYS)?,
+        ),
+        Some(vcn) => {
+            let block = idx_block::read_indx_block_io(io, ia, vcn)?;
+            let node = index_io::parse_indx_node_of(&block, KEYS)?;
+            (Some((vcn, block)), node)
         }
-        for vcn in children {
-            walked += 1;
-            if walked > 1 << 20 {
-                return Err(Error::io(format!(
-                    "record {parent_rec}: its index has a cycle"
-                )));
-            }
-            let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
-            let child = index_io::parse_indx_node_of(&block, KEYS)?;
-            if child.is_interior() {
-                open.push((Some((vcn, block)), child));
-            }
-        }
-    }
-    let Some((parent_at, mut parent, children, position)) = found else {
-        return Ok(());
     };
+    let children: Vec<u64> = parent
+        .entries
+        .iter()
+        .filter_map(|entry| entry.child)
+        .chain(parent.last_child)
+        .collect();
     let names = parent.entries.len();
+    let position = children
+        .iter()
+        .position(|&vcn| vcn == empty)
+        .ok_or_else(|| Error::io(format!("index node lost its child VCN {empty}")))?;
     if names == 0 || children.len() != names + 1 {
-        return Ok(());
+        return Ok(false);
     }
     let on_the_right = position < names;
     let between = if on_the_right { position } else { names - 1 };
@@ -8830,47 +8874,56 @@ fn refill_empty_leaf_io<T: BlockIo + ?Sized>(
     } else {
         position - 1
     }];
-    let empty_block = idx_block::read_indx_block_io(io, &ia, empty)?;
-    let mut leaf = index_io::parse_indx_node_of(&empty_block, KEYS)?;
-    let beside_block = idx_block::read_indx_block_io(io, &ia, beside)?;
+    let empty_block = idx_block::read_indx_block_io(io, ia, empty)?;
+    let mut node = index_io::parse_indx_node_of(&empty_block, KEYS)?;
+    let beside_block = idx_block::read_indx_block_io(io, ia, beside)?;
     let mut neighbour = index_io::parse_indx_node_of(&beside_block, KEYS)?;
-    if !leaf.entries.is_empty() || leaf.is_interior() || neighbour.is_interior() {
-        return Ok(());
+    if !node.entries.is_empty() || node.is_interior() != neighbour.is_interior() {
+        return Ok(false);
     }
-    let separator = index_io::NodeEntry {
+    let mut separator = index_io::NodeEntry {
         key: parent.entries[between].key.clone(),
-        child: None,
+        child: node.last_child,
     };
 
     if neighbour.entries.len() >= 2 {
         let moved = if on_the_right {
-            neighbour.entries.remove(0)
+            let moved = neighbour.entries.remove(0);
+            node.last_child = moved.child;
+            moved
         } else {
-            neighbour
+            let moved = neighbour
                 .entries
                 .pop()
-                .ok_or_else(|| Error::io("the neighbouring leaf holds no name"))?
+                .ok_or_else(|| Error::io("the neighbouring index node holds no name"))?;
+            separator.child = neighbour.last_child;
+            neighbour.last_child = moved.child;
+            moved
         };
-        leaf.entries.push(separator);
+        node.entries.push(separator);
         parent.entries[between].key = moved.key;
-        let filled = index_io::write_indx_node(&empty_block, &leaf, empty)?;
+        let filled = index_io::write_indx_node(&empty_block, &node, empty)?;
         let shorter = index_io::write_indx_node(&beside_block, &neighbour, beside)?;
-        idx_block::write_indx_block_io(io, &ia, empty, &filled)?;
-        if write_index_node_io(io, parent_rec, &ia, parent_at.as_ref(), &parent).is_err() {
-            return idx_block::write_indx_block_io(io, &ia, empty, &empty_block);
+        idx_block::write_indx_block_io(io, ia, empty, &filled)?;
+        if write_index_node_io(io, parent_rec, ia, parent_at.as_ref(), &parent).is_err() {
+            idx_block::write_indx_block_io(io, ia, empty, &empty_block)?;
+            return Ok(false);
         }
-        return idx_block::write_indx_block_io(io, &ia, beside, &shorter);
+        idx_block::write_indx_block_io(io, ia, beside, &shorter)?;
+        return Ok(true);
     }
 
     // A bitmap this cannot clear keeps the leaf.
     let (_, mut directory) = crate::read::read_directory_record_io(io, parent_rec)?;
-    if clear_index_block_bits_of(&mut directory, index, &ia, &[empty]).is_err() {
-        return Ok(());
+    if clear_index_block_bits_of(&mut directory, index, ia, &[empty]).is_err() {
+        return Ok(false);
     }
     if on_the_right {
         neighbour.entries.insert(0, separator);
         parent.entries.remove(between);
     } else {
+        separator.child = neighbour.last_child;
+        neighbour.last_child = node.last_child;
         neighbour.entries.push(separator);
         let last = parent
             .entries
@@ -8879,11 +8932,13 @@ fn refill_empty_leaf_io<T: BlockIo + ?Sized>(
         parent.last_child = last.child;
     }
     let merged = index_io::write_indx_node(&beside_block, &neighbour, beside)?;
-    idx_block::write_indx_block_io(io, &ia, beside, &merged)?;
-    if write_index_node_io(io, parent_rec, &ia, parent_at.as_ref(), &parent).is_err() {
-        return idx_block::write_indx_block_io(io, &ia, beside, &beside_block);
+    idx_block::write_indx_block_io(io, ia, beside, &merged)?;
+    if write_index_node_io(io, parent_rec, ia, parent_at.as_ref(), &parent).is_err() {
+        idx_block::write_indx_block_io(io, ia, beside, &beside_block)?;
+        return Ok(false);
     }
-    clear_index_block_bits_io(io, parent_rec, index, &ia, &[empty])
+    clear_index_block_bits_io(io, parent_rec, index, ia, &[empty])?;
+    Ok(true)
 }
 
 /// Write one `$I30` node back: the block `at` names, or `$INDEX_ROOT`.
@@ -10512,6 +10567,247 @@ mod tests {
         let err = mkdir_io(&mut dev, "/", "directory").unwrap_err();
         assert!(err.contains("parent security id 0x200"), "{err}");
         dev.assert_unchanged(&before, "refused mkdir changed the volume");
+    }
+
+    #[test]
+    fn a_leaf_split_refuses_a_split_index_bitmap_without_writing() {
+        const INDEX: &str = "$I30";
+        let mut dev = fresh_vol();
+        let directory = mkdir_io(&mut dev, "/", "d").unwrap();
+        let suffix = "x".repeat(200);
+        for i in 0..8 {
+            create_file_io(&mut dev, "/d", &format!("f_{i:04}_{suffix}")).unwrap();
+        }
+        let index = idx_block::load_for_directory_io(&mut dev, directory).unwrap();
+        assert_eq!(index.tree_block_vcns(&mut dev).unwrap(), [0]);
+
+        let cluster_size = index.params.cluster_size;
+        let logical_size = index.bitmap.len() as u64;
+        // Give the bitmap two allocated clusters while keeping its logical
+        // value at eight bytes. The continuation maps preallocated space.
+        let mut value = index.bitmap.clone();
+        value.resize(cluster_size as usize + 1, 0);
+        promote_attribute_to_nonresident_io(&mut dev, "/d", AttrType::Bitmap, Some(INDEX), &value)
+            .unwrap();
+        let mut first_lcn = None;
+        update_mft_record_io(&mut dev, directory, |record| {
+            let loc = attr_io::find_attribute(record, AttrType::Bitmap, Some(INDEX)).unwrap();
+            let bitmap = NonresidentIndexBitmap::of(record, &loc, cluster_size)?.unwrap();
+            assert_eq!(bitmap.allocated, 2 * cluster_size);
+            assert_eq!(bitmap.runs.len(), 1);
+            first_lcn = bitmap.runs[0].lcn;
+            NonresidentIndexBitmap::set_length(record, &loc, index.bitmap.len());
+            Ok(())
+        })
+        .unwrap();
+        let first_lcn = first_lcn.unwrap();
+
+        let next = format!("f_0008_{suffix}");
+        let mut control = ScratchVolume::copy_of("whole-index-bitmap", dev.path());
+        create_file_io(&mut control, "/d", &next).expect("the unsplit bitmap can grow");
+        let grown = idx_block::load_for_directory_io(&mut control, directory).unwrap();
+        assert!(
+            grown.data_length > index.data_length,
+            "the insert splits the leaf"
+        );
+
+        let make_extent = |lcn, last_vcn, allocated, size| {
+            let mapping = crate::data_runs::encode_runs(&[DataRun {
+                starting_vcn: 0,
+                length: 1,
+                lcn: Some(lcn),
+            }])
+            .unwrap();
+            crate::record_build::build_nonresident_attribute(
+                AttrType::Bitmap as u32,
+                Some(INDEX),
+                0,
+                size,
+                allocated,
+                size,
+                last_vcn,
+                &mapping,
+            )
+            .unwrap()
+        };
+        let mut file = crate::attr_list::ListedFile::open(&mut dev, directory).unwrap();
+        let head = make_extent(first_lcn, 0, 2 * cluster_size, logical_size);
+        file.replace(&mut dev, AttrType::Bitmap, INDEX, head)
+            .unwrap();
+        let mut tail = make_extent(first_lcn + 1, 1, 0, 0);
+        let start = attr_off::NONRES_FIRST_VCN;
+        tail[start..start + 8].copy_from_slice(&1u64.to_le_bytes());
+        let (_, record) = read_mft_record_io(&mut dev, directory).unwrap();
+        let id = attr_io::find_attribute(&record, AttrType::Bitmap, Some(INDEX))
+            .unwrap()
+            .attribute_id;
+        file.add_extent(&mut dev, tail, id).unwrap();
+        file.commit(&mut dev).unwrap();
+
+        let list =
+            crate::read::read_attribute_value(&mut dev, directory, AttrType::AttributeList, None)
+                .unwrap();
+        let extents: Vec<_> = crate::read::parse_attribute_list(&list)
+            .unwrap()
+            .into_iter()
+            .filter(|entry| {
+                entry.type_code == AttrType::Bitmap as u32 && entry.name.as_deref() == Some(INDEX)
+            })
+            .collect();
+        assert_eq!(extents.len(), 2);
+        assert_eq!((extents[0].starting_vcn, extents[1].starting_vcn), (0, 1));
+        assert_ne!(extents[0].record_number, extents[1].record_number);
+        assert_eq!(
+            crate::read::read_attribute_value(&mut dev, directory, AttrType::Bitmap, Some(INDEX))
+                .unwrap(),
+            index.bitmap
+        );
+
+        let before = dev.snapshot();
+        let result = create_file_io(&mut dev, "/d", &next);
+        dev.assert_unchanged(&before, "a leaf split with a split index bitmap");
+        let error = result.expect_err("the writer cannot update a split bitmap");
+        assert!(
+            error.contains("index bitmap's runs do not map its allocation"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_leaf_split_refuses_an_exhausted_index_bitmap_without_writing() {
+        use crate::mft_io;
+
+        const SIZE: u64 = 256 << 20;
+        const CLUSTER: u32 = 512;
+        const MAX_FILES: u64 = 18_000;
+        let mut dev = ScratchVolume::new("exhausted-index-bitmap", SIZE);
+        format_filesystem(&mut dev, SIZE, CLUSTER, 4096, None, Some(1604)).unwrap();
+        let directory = mkdir_io(&mut dev, "/", "d").unwrap();
+        let (params, parent) = read_mft_record_io(&mut dev, directory).unwrap();
+        let parent_ref =
+            crate::record_build::encode_file_reference(directory, mft_io::record_sequence(&parent));
+        let security_id = inherited_security_id_io(&mut dev, "/d").unwrap();
+
+        // Give the MFT bitmap room for the fixture's records before
+        // filling the MFT. The directory's bitmap gets only one cluster.
+        let (_, record_zero) = read_mft_record_io(&mut dev, 0).unwrap();
+        let loc = attr_io::find_attribute(&record_zero, AttrType::Bitmap, None).unwrap();
+        let old = NonresidentIndexBitmap::of(&record_zero, &loc, params.cluster_size)
+            .unwrap()
+            .unwrap();
+        let mut bytes =
+            crate::read::read_attribute_value(&mut dev, 0, AttrType::Bitmap, None).unwrap();
+        let capacity = (MAX_FILES + 128)
+            .div_ceil(8)
+            .next_multiple_of(params.cluster_size);
+        bytes.resize(capacity as usize, 0);
+        let count = capacity / params.cluster_size;
+        let volume_bitmap = crate::bitmap::locate_bitmap_io(&mut dev).unwrap();
+        let lcn = crate::bitmap::find_free_run_io(&mut dev, &volume_bitmap, count, params.mft_lcn)
+            .unwrap()
+            .unwrap();
+        crate::bitmap::allocate_io(&mut dev, &volume_bitmap, lcn, count).unwrap();
+        promote_attribute_commit_io(
+            &mut dev,
+            &params,
+            0,
+            &bytes,
+            lcn,
+            count,
+            capacity,
+            AttrType::Bitmap,
+            None,
+        )
+        .unwrap();
+        for run in old.runs {
+            crate::bitmap::free_io(&mut dev, &volume_bitmap, run.lcn.unwrap(), run.length).unwrap();
+        }
+
+        // Pre-grow the MFT so it does not fragment the directory's index
+        // allocation when the fixture inserts its names.
+        let mut reserved = Vec::new();
+        let mut hint = 24;
+        for _ in 0..MAX_FILES {
+            let (bitmap, record) =
+                crate::mft_bitmap::find_or_grow_free_record_io(&mut dev, hint).unwrap();
+            crate::mft_bitmap::allocate_io(&mut dev, &bitmap, record).unwrap();
+            reserved.push(record);
+            hint = record + 1;
+        }
+        let bitmap = crate::mft_bitmap::locate_io(&mut dev).unwrap();
+        for &record in &reserved {
+            crate::mft_bitmap::free_io(&mut dev, &bitmap, record).unwrap();
+        }
+
+        let suffix = "x".repeat(230);
+        let name = |i| format!("f_{i:05}_{suffix}");
+        for i in 0..8 {
+            create_file_io(&mut dev, "/d", &name(i)).unwrap();
+        }
+        let initial = idx_block::load_for_directory_io(&mut dev, directory).unwrap();
+        promote_attribute_to_nonresident_io(
+            &mut dev,
+            "/d",
+            AttrType::Bitmap,
+            Some("$I30"),
+            &initial.bitmap,
+        )
+        .unwrap();
+        let upcase = crate::upcase::UpcaseTable::load_io(&mut dev).unwrap();
+        let time = crate::record_build::nt_time_now();
+        for (i, &record) in reserved.iter().enumerate().skip(8) {
+            let basename = name(i);
+            let seq = mft_io::next_sequence_for_allocation_io(&mut dev, &params, record).unwrap();
+            let reference = crate::record_build::encode_file_reference(record, seq);
+            let entry = index_io::build_file_name_index_entry(
+                reference, parent_ref, &basename, time, false,
+            )
+            .unwrap();
+            let order = FileNameOrder {
+                basename: &basename,
+                upcase: Some(&upcase),
+            };
+            // Fixture names are unique by construction. Follow the normal
+            // insertion path but avoid a duplicate-name scan for every name.
+            if let Err(error) = insert_routed_entry_io(&mut dev, directory, &entry, &order, true) {
+                assert!(
+                    error.contains("would need more than its 512 allocated bytes"),
+                    "after {i} files: {error}"
+                );
+                let index = idx_block::load_for_directory_io(&mut dev, directory).unwrap();
+                assert_eq!(index.bitmap.len(), CLUSTER as usize);
+                let reachable = index.tree_block_vcns(&mut dev).unwrap();
+                assert_eq!(reachable, index.allocated_block_vcns());
+                assert_eq!(reachable.len() + 1, index.bitmap.len() * 8);
+                let before = dev.snapshot();
+                let result = create_file_io(&mut dev, "/d", &basename);
+                dev.assert_unchanged(&before, "a leaf split with an exhausted index bitmap");
+                let error = result.expect_err("the public write must refuse the exhausted bitmap");
+                assert_eq!(error.kind(), crate::error::Kind::NoSpace);
+                assert!(
+                    error.contains("would need more than its 512 allocated bytes"),
+                    "{error}"
+                );
+                return;
+            }
+            let mut record_bytes = crate::record_build::build_regular_file_record(
+                params.file_record_size as usize,
+                record as u32,
+                seq,
+                parent_ref,
+                &basename,
+                time,
+                params.bytes_per_sector,
+            )
+            .unwrap();
+            assign_new_record_security_id(&mut record_bytes, security_id).unwrap();
+            mft_io::apply_fixup_on_write(&mut record_bytes, params.bytes_per_sector).unwrap();
+            crate::mft_bitmap::allocate_io(&mut dev, &bitmap, record).unwrap();
+            let offset = mft_io::mft_record_offset_io(&mut dev, &params, record).unwrap();
+            dev.write_all_at(offset, &record_bytes).unwrap();
+            insert_routed_entry_io(&mut dev, directory, &entry, &order, false).unwrap();
+        }
+        panic!("the fixture did not exhaust a one-cluster index bitmap");
     }
 
     // ---------------------------------------------------------------

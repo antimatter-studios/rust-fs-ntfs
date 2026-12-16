@@ -83,6 +83,7 @@ mod corruption_resistance;
 mod data_runs;
 mod deep;
 mod deprecated_names;
+mod directory_growth_independent_reader;
 mod ea_combinatorics;
 mod ea_information_windows_oracle;
 mod ea_names_windows_oracle;
