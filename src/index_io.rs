@@ -921,16 +921,17 @@ fn visit_entries(
     Ok(())
 }
 
-/// The key of every entry in one node of a view index -- a resident
-/// `$INDEX_ROOT` value or an INDX block -- such as the security ids that
-/// `$Secure:$SII` is keyed by. A view index's entries carry data where a
+/// The key and data of every entry in one node of a view index -- a
+/// resident `$INDEX_ROOT` value or an INDX block -- such as the security
+/// ids that `$Secure:$SII` is keyed by and the `$SDS` header each points
+/// at. A view index's entries carry a data offset and length where a
 /// directory's carry a file reference, but the header that bounds an
 /// entry and its key is the same.
-fn collect_view_keys(
+fn collect_view_entries(
     buf: &[u8],
     ih_start: usize,
     limit: usize,
-    out: &mut Vec<Vec<u8>>,
+    out: &mut Vec<ViewEntry>,
 ) -> Result<(), Error> {
     if ih_start.saturating_add(INDEX_HEADER_SIZE) > limit {
         return Err(Error::io(format!(
@@ -959,18 +960,37 @@ fn collect_view_keys(
             return Err(Error::io(format!("malformed view index entry at {cursor}")));
         }
         let key_start = cursor + IE_KEY_START;
-        out.push(buf[key_start..key_start + key_length].to_vec());
+        let data_offset = u16::from_le_bytes([buf[cursor], buf[cursor + 1]]) as usize;
+        let data_length = u16::from_le_bytes([buf[cursor + 2], buf[cursor + 3]]) as usize;
+        if data_length != 0 && data_offset + data_length > length {
+            return Err(Error::io(format!(
+                "view index entry at {cursor}: data at {data_offset}, {data_length} bytes, \
+                 runs past the entry's {length}"
+            )));
+        }
+        out.push(ViewEntry {
+            key: buf[key_start..key_start + key_length].to_vec(),
+            data: buf[cursor + data_offset..cursor + data_offset + data_length].to_vec(),
+        });
         cursor += length;
     }
     Ok(())
 }
 
-/// The keys in the resident `$INDEX_ROOT` of the view index `index_name`,
-/// appended to `out`; returns whether the index also has INDX blocks.
-pub(crate) fn collect_view_index_root_keys(
+/// One entry of a view index: its key and its data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ViewEntry {
+    pub(crate) key: Vec<u8>,
+    pub(crate) data: Vec<u8>,
+}
+
+/// The entries in the resident `$INDEX_ROOT` of the view index
+/// `index_name`, appended to `out`; returns whether the index also has
+/// INDX blocks.
+pub(crate) fn collect_view_index_root_entries(
     record: &[u8],
     index_name: &str,
-    out: &mut Vec<Vec<u8>>,
+    out: &mut Vec<ViewEntry>,
 ) -> Result<bool, Error> {
     let ir = attr_io::find_attribute(record, AttrType::IndexRoot, Some(index_name))
         .ok_or_else(|| Error::io(format!("$INDEX_ROOT:{index_name} not found")))?;
@@ -981,7 +1001,7 @@ pub(crate) fn collect_view_index_root_keys(
     }
     let start = ih_start(&ir).ok_or(Error::io("no value_offset"))?;
     let value_end = index_root_value_end(record, &ir)?;
-    collect_view_keys(record, start, value_end, out)?;
+    collect_view_entries(record, start, value_end, out)?;
     let flags = record
         .get(start + IH_FLAGS_OFFSET)
         .copied()
@@ -989,16 +1009,16 @@ pub(crate) fn collect_view_index_root_keys(
     Ok(flags & IH_FLAG_HAS_SUBNODES != 0)
 }
 
-/// The keys in one INDX block of a view index (already read and
+/// The entries in one INDX block of a view index (already read and
 /// USA-fixed), appended to `out`.
-pub(crate) fn collect_view_indx_block_keys(
+pub(crate) fn collect_view_indx_block_entries(
     block: &[u8],
-    out: &mut Vec<Vec<u8>>,
+    out: &mut Vec<ViewEntry>,
 ) -> Result<(), Error> {
     if block.len() < 4 || &block[0..4] != b"INDX" {
         return Err(Error::io("not an INDX block (fixup missing?)"));
     }
-    collect_view_keys(
+    collect_view_entries(
         block,
         crate::idx_block::INDX_INDEX_HEADER_OFFSET,
         block.len(),
