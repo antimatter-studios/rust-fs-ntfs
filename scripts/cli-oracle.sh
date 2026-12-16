@@ -163,6 +163,12 @@
 #   truncate IMAGE                   resize resident and non-resident files;
 #                                    Windows repeats each SetLength sequence
 #                                    independently and compares content and length
+#   grow-mft-fragmented IMAGE      one-cluster files fill the volume, every
+#                                    second one is removed and empty files take
+#                                    the records given back, so the next file
+#                                    fs.ntfs writes grows a full \$MFT over
+#                                    one-cluster holes, in more than one run.
+#                                    IMAGE.manifest lists the files written after
 #   grow-mft IMAGE SNAPSHOT        IMAGE is what Windows recovered from
 #                                    test-disks/windows-interrupted-SNAPSHOT, whose
 #                                    $MFT:$Bitmap outruns $MFT; fs.ntfs writes files
@@ -1603,6 +1609,51 @@ case "$step" in
         run fsck "$image"
         [ "$status" -eq 0 ] || die "fsck.ntfs after the writes exited $status: $out"
         has '"logfile": "clean"' || die "the log is not clean after the writes: $out"
+        ;;
+    grow-mft-fragmented)
+        [ $# -eq 0 ] || die "grow-mft-fragmented IMAGE"
+        manifest="$image.manifest"
+        work="$(mktemp -d)"
+        trap 'rm -rf "$work"' EXIT
+        : >"$manifest"
+        fixture() {
+            cargo run --quiet --profile test-opt --manifest-path "$REPO/Cargo.toml" \
+                --example mft_fragmented_growth_fixture -- "$1" "$image"
+        }
+        records() {
+            run fs "$image" info
+            [ "$status" -eq 0 ] || die "fs.ntfs info exited $status: $(cat "$image.cli-err")"
+            sed -n 's/.*"mft_total_records": \([0-9]*\).*/\1/p' <<<"$out"
+        }
+        # One-cluster files fill the volume, every second one goes, empty
+        # files take the records given back: $MFT is full and no free run is
+        # as long as one growth (#1585, STRUCT-01).
+        read -r _ _ runs_before <<<"$(fixture prepare)" || die "the fragmented-growth fixture failed"
+        start="$(records)"
+        [ -n "$start" ] || die "fs.ntfs info reported no mft_total_records: $out"
+        run fs "$image" mkdir /grown
+        [ "$status" -eq 0 ] || die "fs.ntfs mkdir /grown exited $status: $(cat "$image.cli-err")"
+        printf 'dir\t/grown\n' >>"$manifest"
+        # mkdir alone may take the first new record; four files land in the
+        # grown records either way, for Windows to read back.
+        i=0
+        while [ "$i" -lt 4 ] || [ "$(records)" -le "$start" ]; do
+            [ "$i" -lt 64 ] || die "$i files written and \$MFT still holds $start records"
+            path="$(printf '/grown/f%02d.bin' "$i")"
+            random "$work/data" $((200 + i))
+            set +e
+            "$BIN" fs "$image" write "$path" <"$work/data" >/dev/null 2>"$image.cli-err"
+            status=$?
+            set -e
+            [ "$status" -eq 0 ] || die "fs.ntfs write $path exited $status: $(cat "$image.cli-err")"
+            printf 'file\t%s\t%s\t%s\n' "$path" $((200 + i)) "$(sha "$work/data")" >>"$manifest"
+            i=$((i + 1))
+        done
+        runs_after="$(fixture runs)" || die "reading \$MFT's runs failed"
+        [ "$runs_after" -ge $((runs_before + 2)) ] ||
+            die "\$MFT grew from $runs_before to $runs_after runs: the growth was not fragmented"
+        run fsck "$image"
+        [ "$status" -eq 0 ] || die "fsck.ntfs after the fragmented growth exited $status: $out"
         ;;
     grow-mft)
         [ $# -eq 1 ] || die "grow-mft IMAGE SNAPSHOT"

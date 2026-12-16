@@ -4539,6 +4539,37 @@
       "image": "nfs-cli-attrlist-split-extents-win-verify-chkdsk.img",
       "_notes": "rust-ntfs ea and stream fill /split.dat's base record, so it gains an $ATTRIBUTE_LIST. fs.ntfs then cuts the volume's free space into one-cluster holes: 7200 one-cluster files, one filler over what else is free, and every second one-cluster file removed. fs.ntfs write --at grows /split.dat's unnamed stream to 3200 clusters over the holes, a run per hole, more mapping pairs than one MFT record holds, so its run list is split into extents in extension records, each named in the list with its starting VCN (#799); a patch inside it, a whole rewrite and two truncates then rewrite those extents in the clusters the stream has, asking the volume only for those it grows by (#800, #1347); after every write fs.ntfs reads the stream back as the host's model of it and every named stream unchanged, the list names more than one unnamed $DATA extent, and fsck.ntfs finds the volume clean. Windows grades the result: /split.dat reads back with the size and SHA-256 written (Get-FileHash), and chkdsk finds the volume clean. The counts follow the volume's 4096-byte MFT records (scripts/split-extents-plan.sh: 800 runs over 900 holes per 1024 bytes of record), so the run list still needs two records once cut to half, and the volume is 128 MiB to hold the one-cluster files; 800 runs fit in one 4096-byte record, and the step refused its own image at 64 MiB (#1190). Not yet run: it runs in CI's Windows `cli` group, and its first outcome is recorded here (#801, part of #664)."
     },
+    "cli-grow-mft-fragmented-win-verify-chkdsk": {
+      "status": "pending",
+      "volume_params": {
+        "size_mib": 32,
+        "label": "CLI MFTFRAG",
+        "alloc_unit_size": 4096
+      },
+      "recipe": [
+        { "op": "cli-mkfs" },
+        { "op": "cli-grow-mft-fragmented" },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/{scenario.image}",
+          "dest": "{vm.workdir}/{scenario.image}"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/{scenario.image}.manifest",
+          "dest": "{vm.workdir}/{scenario.image}.manifest"
+        },
+        { "op": "win-cli-verify", "keep_image": "true" },
+        {
+          "op": "win-chkdsk",
+          "modes": "readonly,/scan",
+          "keep_image": "false",
+          "verdict_shape": "Clean"
+        }
+      ],
+      "image": "nfs-cli-grow-mft-fragmented-win-verify-chkdsk.img",
+      "_notes": "fs.ntfs fills a 32 MiB volume with one-cluster files, removes every second one so no two free clusters touch, and gives every $MFT record the removals freed to an empty file (examples/mft_fragmented_growth_fixture.rs prepare), so $MFT is full and no free run is as long as one growth. fs.ntfs then makes /grown and writes files into it until $MFT holds more records; the step fails unless the growth added at least two runs to $MFT:$DATA, and fsck.ntfs finds the volume clean. Windows grades the result: every file written after the growth reads back with the size and SHA-256 written, and chkdsk finds the volume clean (STRUCT-01, #1585). It runs in CI's Windows `cli` group, and its first outcome is recorded here."
+    },
     "cli-objid-win-verify-chkdsk": {
       "status": "pending",
       "volume_params": {

@@ -336,20 +336,39 @@ fn grow_io<T: BlockIo + ?Sized>(io: &mut T, old: &MftBitmap) -> Result<(), Error
         .ok_or(Error::io("grown $MFT length overflows"))?
         / params.file_record_size.max(1);
     let volume_bitmap = crate::bitmap::locate_bitmap_io(io)?;
-    let lcn = crate::bitmap::find_free_run_io(io, &volume_bitmap, clusters, params.mft_lcn)?
-        .ok_or_else(|| {
-            Error::no_space(format!(
-                "no contiguous free run of {clusters} clusters for $MFT growth"
-            ))
-        })?;
-    crate::bitmap::allocate_io(io, &volume_bitmap, lcn, clusters)?;
+    // One contiguous run when the volume has one; otherwise as many runs
+    // as the free space takes, as Windows grows `$MFT` on a fragmented
+    // volume. Refusing there left a volume with free clusters unable to
+    // hold one more file.
+    let extents: Vec<(u64, u64)> =
+        match crate::bitmap::find_free_run_io(io, &volume_bitmap, clusters, params.mft_lcn)? {
+            Some(lcn) => vec![(lcn, clusters)],
+            None => crate::bitmap::find_free_runs_io(io, &volume_bitmap, clusters, params.mft_lcn)?
+                .ok_or_else(|| {
+                    Error::no_space(format!("no {clusters} free clusters for $MFT growth"))
+                })?,
+        };
+    let mut taken: Vec<(u64, u64)> = Vec::with_capacity(extents.len());
+    let mut result = Ok(());
+    for &(lcn, n) in &extents {
+        if let Err(e) = crate::bitmap::allocate_io(io, &volume_bitmap, lcn, n) {
+            result = Err(e);
+            break;
+        }
+        taken.push((lcn, n));
+    }
 
-    let result = (|| {
-        let span = clusters
-            .checked_mul(params.cluster_size)
-            .ok_or(Error::io("$MFT growth span overflows"))?;
-        let at = crate::mft_io::cluster_span(&params, lcn, 0, 0, span, io.size())?;
-        io.write_all_at(at, &vec![0u8; span as usize])?;
+    let mut publication_started = false;
+    let result = result.and_then(|()| {
+        // Every new record is zero on the disk before record zero's run
+        // list names it.
+        for &(lcn, n) in &extents {
+            let span = n
+                .checked_mul(params.cluster_size)
+                .ok_or(Error::io("$MFT growth span overflows"))?;
+            let at = crate::mft_io::cluster_span(&params, lcn, 0, 0, span, io.size())?;
+            io.write_all_at(at, &vec![0u8; span as usize])?;
+        }
         io.sync()?;
 
         // Every record the growth makes usable starts free. Bytes past
@@ -383,6 +402,10 @@ fn grow_io<T: BlockIo + ?Sized>(io: &mut T, old: &MftBitmap) -> Result<(), Error
             }
         }
 
+        // Persist the initialized bitmap before record zero exposes the new
+        // records. The record update itself syncs the primary and its mirror.
+        io.sync()?;
+
         crate::mft_io::update_mft_record_io(io, MFT_RECORD_NUMBER, |record| {
             let data = attr_io::find_attribute(record, AttrType::Data, None)
                 .ok_or(Error::io("$MFT has no unnamed $DATA"))?;
@@ -401,17 +424,21 @@ fn grow_io<T: BlockIo + ?Sized>(io: &mut T, old: &MftBitmap) -> Result<(), Error
                 .map(|r| r.starting_vcn + r.length)
                 .max()
                 .unwrap_or(0);
-            if let Some(last) = runs
-                .last_mut()
-                .filter(|run| run.lcn.is_some_and(|old_lcn| old_lcn + run.length == lcn))
-            {
-                last.length += clusters;
-            } else {
-                runs.push(DataRun {
-                    starting_vcn: next_vcn,
-                    length: clusters,
-                    lcn: Some(lcn),
-                });
+            let mut vcn = next_vcn;
+            for &(lcn, n) in &extents {
+                if let Some(last) = runs
+                    .last_mut()
+                    .filter(|run| run.lcn.is_some_and(|old_lcn| old_lcn + run.length == lcn))
+                {
+                    last.length += n;
+                } else {
+                    runs.push(DataRun {
+                        starting_vcn: vcn,
+                        length: n,
+                        lcn: Some(lcn),
+                    });
+                }
+                vcn += n;
             }
             let encoded = data_runs::encode_runs(&runs)?;
             let new_bytes = next_vcn
@@ -475,21 +502,33 @@ fn grow_io<T: BlockIo + ?Sized>(io: &mut T, old: &MftBitmap) -> Result<(), Error
                     u64::from_le_bytes(record[field.clone()].try_into().expect("eight bytes"));
                 record[field].copy_from_slice(&current.max(new_bitmap_bytes).to_le_bytes());
             }
+            // The updater writes and syncs the primary and its mirror after
+            // this closure. An error from there can leave the new runs live.
+            publication_started = true;
             Ok(())
         })
-    })();
+    });
 
     if let Err(error) = result {
-        if let Err(rollback) = crate::bitmap::free_io(io, &volume_bitmap, lcn, clusters) {
-            return Err(error
-                .map_message(|m| format!("{m}; also failed to release $MFT growth: {rollback}")));
+        if publication_started {
+            if let Err(rollback) =
+                crate::mft_io::restore_mft_record_io(io, MFT_RECORD_NUMBER, &record0)
+            {
+                return Err(error.map_message(|m| {
+                    format!("{m}; could not restore $MFT record zero, so its growth remains allocated: {rollback}")
+                }));
+            }
+        }
+        for &(lcn, n) in &taken {
+            if let Err(rollback) = crate::bitmap::free_io(io, &volume_bitmap, lcn, n) {
+                return Err(error.map_message(|m| {
+                    format!("{m}; also failed to release $MFT growth: {rollback}")
+                }));
+            }
         }
         return Err(error);
     }
-    // Record zero now owns the new extent. Never free it after this point;
-    // a mirror-sync error is reportable, but rolling back only the cluster
-    // bits would make the live run list point at free space.
-    crate::mft_io::sync_mftmirr_record_io(io, MFT_RECORD_NUMBER)
+    Ok(())
 }
 
 /// Count free MFT record slots in `$MFT:$Bitmap`.
@@ -842,47 +881,9 @@ mod tests {
         );
     }
 
-    // -------------------------------------------------------------------------
-    // In-memory BlockIo for public-API tests.
-    // -------------------------------------------------------------------------
-
     use crate::block_io::BlockIo;
     use crate::data_runs::DataRun;
     use crate::test_image::ScratchVolume;
-
-    // A 2 KiB toy device holding one non-resident `$MFT:$Bitmap`; it holds
-    // no volume image. Formatted volumes use `ScratchVolume`, on disk.
-    struct MemDev {
-        buf: Vec<u8>,
-    }
-    impl MemDev {
-        fn new(size: usize) -> Self {
-            Self {
-                buf: vec![0u8; size],
-            }
-        }
-    }
-    impl BlockIo for MemDev {
-        fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
-            let off = offset as usize;
-            if off + buf.len() > self.buf.len() {
-                return Err(format!("read past end: off={off} len={}", buf.len()));
-            }
-            buf.copy_from_slice(&self.buf[off..off + buf.len()]);
-            Ok(())
-        }
-        fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), String> {
-            let off = offset as usize;
-            if off + buf.len() > self.buf.len() {
-                return Err(format!("write past end: off={off} len={}", buf.len()));
-            }
-            self.buf[off..off + buf.len()].copy_from_slice(buf);
-            Ok(())
-        }
-        fn size(&self) -> u64 {
-            self.buf.len() as u64
-        }
-    }
 
     /// A formatted volume whose `$MFT:$Bitmap` has been rewritten as a
     /// **resident** attribute, with `bitmap_bytes` as its value (one bit
@@ -929,9 +930,9 @@ mod tests {
 
     /// Non-resident MftBitmap whose bitmap data is at disk byte 0
     /// (LCN 0, cluster_size = 512 for easy byte arithmetic).
-    fn nonresident_bm(n_bitmap_bytes: u64) -> (MemDev, MftBitmap) {
+    fn nonresident_bm(n_bitmap_bytes: u64) -> (ScratchVolume, MftBitmap) {
         let cluster_size = 512u64;
-        let dev = MemDev::new((cluster_size * 4) as usize);
+        let dev = ScratchVolume::new("mft-bitmap-nonresident", cluster_size * 4);
         let bm_val = MftBitmap {
             params: params(cluster_size),
             layout: MftBitmapLayout::NonResident {
@@ -1039,7 +1040,7 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
-    // allocate_io / free_io — NonResident layout (real byte I/O through MemDev).
+    // allocate_io / free_io — NonResident layout, backed by a scratch file.
     // -------------------------------------------------------------------------
 
     #[test]

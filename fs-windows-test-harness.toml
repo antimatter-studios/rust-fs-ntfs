@@ -639,6 +639,16 @@ host = "host"
 command = "bash scripts/cli-oracle.sh grow-mft {image_dir}/{run_id}/{scenario.image} {step.snapshot}"
 expect_exit = 0
 
+[ops.cli-grow-mft-fragmented]
+# fs.ntfs fills the volume with one-cluster files, frees every second one
+# and fills $MFT, so no free run is as long as one growth; then writes into
+# /grown until $MFT:$DATA has gained at least two runs (STRUCT-01, #1585).
+# Writes <image>.manifest: every file written after the growth, for
+# win-cli-verify.
+host = "host"
+command = "bash scripts/cli-oracle.sh grow-mft-fragmented {image_dir}/{run_id}/{scenario.image}"
+expect_exit = 0
+
 [ops.cli-fsck-finds]
 # fsck.ntfs must exit 4 (errors left) and report a finding of `kind`.
 host = "host"

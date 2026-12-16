@@ -28,7 +28,6 @@ src/bitmap.rs:748:structMemDev # A toy device of at most 32 KiB modelling one $B
 src/fs_core_bridge.rs:80:structInMemoryFsCore # A toy device of at most 4 KiB for the fs-core bridge's short-read test; it holds no volume.
 src/fsck.rs:2829:structMemDev # The IoReader tests' device of 3 to 64 bytes; every formatted volume there is a ScratchVolume.
 src/idx_block.rs:1054:structMemDev # A toy device of at most 55 KiB holding one INDX block.
-src/mft_bitmap.rs:855:structMemDev # A 2 KiB toy device holding one non-resident $MFT:$Bitmap.
 src/mft_io.rs:1293:structMemDev # A 4 KiB toy device holding one synthetic boot sector.
 tests/repair_in_place_identity.rs:21:structMemory # A 4 KiB device and journal built by hand, never formatted; every formatted volume there is a ScratchVolume.
 tests/repair_plan_file.rs:33:structMemDev # A 79-byte toy device, too short to hold a boot sector's serial number.
