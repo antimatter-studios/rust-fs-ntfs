@@ -81,7 +81,9 @@ impl UpcaseTable {
             )));
         }
         let table = bytes[..UPCASE_BYTES]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         Ok(Self { table })
@@ -123,7 +125,9 @@ mod tests {
 
     fn canonical_table() -> UpcaseTable {
         let table: Vec<u16> = CANONICAL_UPCASE
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         UpcaseTable { table }

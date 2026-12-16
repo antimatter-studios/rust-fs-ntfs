@@ -3401,7 +3401,9 @@ mod tests {
         // "$STANDARD_INFORMATION" = 21 chars = 42 bytes in UTF-16 LE.
         let name_bytes = &t[0..42];
         let u16s: Vec<u16> = name_bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         let name: String = String::from_utf16(&u16s).unwrap();

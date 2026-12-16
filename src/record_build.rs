@@ -1902,7 +1902,9 @@ mod tests {
         assert_eq!(name_len, "Zone.Identifier".chars().count());
         let name_off = u16::from_le_bytes([buf[10], buf[11]]) as usize;
         let name_u16s: Vec<u16> = buf[name_off..name_off + name_len * 2]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         assert_eq!(String::from_utf16(&name_u16s).unwrap(), "Zone.Identifier");

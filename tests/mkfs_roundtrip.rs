@@ -73,7 +73,9 @@ fn raw_attribute(dev: &ScratchVolume, record_number: u64, attr_type: u32, name: 
         let name_off = u16::from_le_bytes(attr[10..12].try_into().unwrap()) as usize;
         let attr_name = String::from_utf16(
             &attr[name_off..name_off + name_len * 2]
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect::<Vec<_>>(),
         )

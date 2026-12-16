@@ -166,7 +166,9 @@ pub fn decode_usn_record_v2(buf: &[u8]) -> Result<UsnRecordV2, UsnDecodeError> {
         });
     }
     let file_name_utf16 = rec[name_start..name_end]
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
     Ok(UsnRecordV2 {

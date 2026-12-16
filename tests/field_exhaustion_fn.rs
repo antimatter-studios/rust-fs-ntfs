@@ -195,7 +195,9 @@ fn read_fn_fields(img: &str, file_path: &str) -> Vec<FnFields> {
         let namespace = bytes[0x41];
         let name_bytes = &bytes[0x42..0x42 + name_len * 2];
         let u16s: Vec<u16> = name_bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         let name = String::from_utf16_lossy(&u16s).to_string();

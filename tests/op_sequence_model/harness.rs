@@ -491,7 +491,9 @@ impl<M: Expected> Harness<M> {
         let table = common::read_file_all(&oracle, &mut reader, "/$UpCase");
         let model = Model::new(
             table
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect(),
         )

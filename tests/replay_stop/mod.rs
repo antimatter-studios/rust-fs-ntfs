@@ -65,7 +65,7 @@ impl<I: BlockIo> BlockIo for StopAfterUndo<'_, I> {
         self.writes += 1;
         // A block starts on a sector, and its LSN sits at offset 8 of its
         // first sector, which fixups never touch.
-        self.stopped = buf.chunks_exact(512).any(|s| {
+        self.stopped = buf.as_chunks::<512>().0.iter().any(|s| {
             matches!(&s[..4], b"FILE" | b"INDX")
                 && u64::from_le_bytes(s[8..16].try_into().unwrap()) == self.stamp
         });

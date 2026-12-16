@@ -499,7 +499,9 @@ fn strict_names(record: &[u8]) -> Option<Vec<(u64, Vec<u16>)>> {
             names.push((
                 u64::from_le_bytes(parent),
                 units
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|c| u16::from_le_bytes([c[0], c[1]]))
                     .collect(),
             ));
@@ -540,7 +542,9 @@ pub(crate) fn records_named_in_root<T: BlockIo + ?Sized>(
                     return false;
                 };
                 let units: Vec<u16> = units
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|c| u16::from_le_bytes([c[0], c[1]]))
                     .collect();
                 parent == [ROOT_RECORD_NUMBER as u8, 0, 0, 0, 0, 0]
@@ -1720,7 +1724,9 @@ pub fn read_volume_info<T: BlockIo + ?Sized>(io: &mut T) -> Result<VolumeInfo, E
         Some((p, _holder, record, loc)) => {
             let bytes = read_value_from_record(io, &p, &record, &loc, Holes::AreZeros)?;
             let units: Vec<u16> = bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
             String::from_utf16_lossy(&units)
@@ -2489,7 +2495,9 @@ pub fn parse_attribute_list(value: &[u8]) -> Result<Vec<AttrListEntry>, Error> {
             Some(
                 char::decode_utf16(
                     value[ns..ns + name_length * 2]
-                        .chunks_exact(2)
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
                         .map(|c| u16::from_le_bytes([c[0], c[1]])),
                 )
                 .map(|r| r.unwrap_or('\u{FFFD}'))

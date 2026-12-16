@@ -56,7 +56,9 @@ fn volume_with_a_listed_file(tag: &str) -> (String, u64) {
 /// The UTF-16 string at `offset`, `len` bytes long, into `buf`.
 fn utf16_at(buf: &[u8], offset: usize, len: usize) -> String {
     let units: Vec<u16> = buf[offset..offset + len]
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
     String::from_utf16(&units).expect("a UTF-16 name")

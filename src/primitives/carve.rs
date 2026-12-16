@@ -367,7 +367,9 @@ fn index_entries(block: &[u8], out: &mut Vec<CarvedIndexEntry>) -> Result<(), &'
             let characters = usize::from(key[64]);
             if key[65] <= 3 && characters != 0 && 66 + characters * 2 == key_length {
                 let units: Vec<u16> = key[66..]
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
                     .collect();
                 let child = long(at).ok_or("short index entry")?;

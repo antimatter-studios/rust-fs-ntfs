@@ -103,7 +103,9 @@ fn candidate_at(region: &[u8], at: usize, limit: usize) -> Option<SlackCandidate
         return None;
     }
     let name = tail[name_start..name_end]
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
     Some(SlackCandidate {
@@ -479,7 +481,9 @@ mod tests {
         let hex = "10000000020000007000600000000000260000000000010045b4bdfb135ddd0145b4bdfb135ddd0145b4bdfb135ddd0145b4bdfb135ddd012800000000000000210000000000000020000000000000000f007200650075007300650064002d006e0061006d0065002e00740078007400";
         let bytes: Vec<u8> = hex
             .as_bytes()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
             .collect();
         let scan = scan_index_slack(&bytes, 0, bytes.len(), WIDE).unwrap();
@@ -514,7 +518,9 @@ mod tests {
         let hex = "0000000000000000100000000200000070006000000000002600000000000100bd729baa175ddd01bd729baa175ddd01bd729baa175ddd01bd729baa175ddd012800000000000000210000000000000020000000000000000f007200650075007300650064002d006e0061006d0065002e00740078007400";
         let raw: Vec<u8> = hex
             .as_bytes()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
             .collect();
         // The isolated suffix remains unchanged and parseable; only the

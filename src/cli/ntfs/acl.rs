@@ -118,8 +118,8 @@ fn basic_ace(ace_type: u8, bytes: &[u8]) -> Option<(u32, String)> {
     } else {
         format!("S-1-{authority}")
     };
-    for sub in sid[8..8 + 4 * count].chunks_exact(4) {
-        text.push_str(&format!("-{}", u32::from_le_bytes(sub.try_into().unwrap())));
+    for sub in sid[8..8 + 4 * count].as_chunks::<4>().0 {
+        text.push_str(&format!("-{}", u32::from_le_bytes(*sub)));
     }
     Some((mask, text))
 }

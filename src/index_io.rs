@@ -183,7 +183,9 @@ fn entry_name(buf: &[u8], cursor: usize, length: usize) -> Result<Vec<u16>, Erro
         )));
     }
     Ok(buf[name_start..name_end]
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect())
 }
@@ -1090,7 +1092,9 @@ fn decode_dir_entry(
     file_attributes: u32,
 ) -> DirEntryRaw {
     let name = char::decode_utf16(
-        name.chunks_exact(2)
+        name.as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| u16::from_le_bytes([pair[0], pair[1]])),
     )
     .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
@@ -2565,7 +2569,9 @@ fn rename_in(
         }
         let name_start = data_start + FN_NAME_OFFSET;
         let cur: Vec<u16> = record[name_start..name_start + name_length_byte * 2]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         if cur != old_utf16 {
@@ -3242,7 +3248,9 @@ mod tests {
         assert_eq!(name_len_byte, 2);
         let name_start = IE_KEY_START + FN_NAME_OFFSET;
         let name_u16: Vec<u16> = e[name_start..name_start + 4]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         assert_eq!(name_u16, utf16("Hi"));
@@ -3310,7 +3318,9 @@ mod tests {
         rename_index_entry_same_length(&mut buf, &loc, "bar").unwrap();
         let name_start = IE_KEY_START + FN_NAME_OFFSET;
         let got: Vec<u16> = buf[name_start..name_start + 6]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         assert_eq!(got, utf16("bar"));
@@ -3554,7 +3564,9 @@ mod tests {
         let val_start = loc.attr_offset + loc.resident_value_offset.unwrap() as usize;
         let name_start = val_start + FN_NAME_OFFSET;
         let new_name: Vec<u16> = rec[name_start..name_start + 6]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         assert_eq!(new_name, utf16("bar"));

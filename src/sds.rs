@@ -57,12 +57,11 @@ pub const SDS_MIRROR_GAP: u64 = 0x40000;
 /// SD bytes (12 entries from a fresh NTFS v3.1 reference all matched).
 pub fn sdh_hash(sd: &[u8]) -> u32 {
     let mut h: u32 = 0;
-    let mut chunks = sd.chunks_exact(4);
-    for c in &mut chunks {
-        let w = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+    let (chunks, rem) = sd.as_chunks::<4>();
+    for &chunk in chunks {
+        let w = u32::from_le_bytes(chunk);
         h = h.rotate_left(3).wrapping_add(w);
     }
-    let rem = chunks.remainder();
     if !rem.is_empty() {
         let mut buf = [0u8; 4];
         buf[..rem.len()].copy_from_slice(rem);
@@ -486,7 +485,7 @@ mod tests {
         let bytes = s.as_bytes();
         assert!(bytes.len().is_multiple_of(2), "odd hex length");
         let mut out = Vec::with_capacity(bytes.len() / 2);
-        for chunk in bytes.chunks_exact(2) {
+        for chunk in bytes.as_chunks::<2>().0 {
             let hi = hex_nibble(chunk[0]);
             let lo = hex_nibble(chunk[1]);
             out.push((hi << 4) | lo);

@@ -180,7 +180,9 @@ fn the_journal_reads_as_windows_reports_it() {
         let name_length = le_u16(rec, 0x38) as usize;
         let name_offset = le_u16(rec, 0x3A) as usize;
         let name: Vec<u16> = rec[name_offset..name_offset + name_length]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         let what = format!("the record at USN {usn}");
