@@ -1789,14 +1789,10 @@ fn report_unindexed_names(
 }
 
 fn display_link_name(name: &[u8]) -> String {
-    char::decode_utf16(
-        name.as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]])),
-    )
-    .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
-    .collect()
+    let (pairs, _) = name.as_chunks::<2>();
+    char::decode_utf16(pairs.iter().copied().map(u16::from_le_bytes))
+        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect()
 }
 
 /// Visit directory entries from one index node at a time. The visitor
@@ -1905,12 +1901,8 @@ fn check_quota_usage<T: FsckIo>(
         let wanted: Vec<_> = component.encode_utf16().collect();
         let mut child = None;
         visit_directory_index_for_check(io, quota_rec, |reference, name| {
-            let units: Vec<_> = name
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-                .collect();
+            let (pairs, _) = name.as_chunks::<2>();
+            let units: Vec<_> = pairs.iter().copied().map(u16::from_le_bytes).collect();
             if upcase.cmp_names(&wanted, &units).is_eq() {
                 child = Some(reference);
             }
@@ -2222,12 +2214,12 @@ fn check_list_records<T: FsckIo>(
                 first_vcn == vcn && attr.get(start..start + name_len) == Some(name)
             });
             if !found {
+                let (pairs, _) = name.as_chunks::<2>();
                 let name = String::from_utf16_lossy(
-                    &name
-                        .as_chunks::<2>()
-                        .0
+                    &pairs
                         .iter()
-                        .map(|p| u16::from_le_bytes([p[0], p[1]]))
+                        .copied()
+                        .map(u16::from_le_bytes)
                         .collect::<Vec<_>>(),
                 );
                 report(format!(
@@ -2305,12 +2297,12 @@ fn check_extension_list<T: FsckIo>(
                 && entry.get(entry_name_at..entry_name_at + entry_name_len) == Some(name)
         });
         if !found {
+            let (pairs, _) = name.as_chunks::<2>();
             let name = String::from_utf16_lossy(
-                &name
-                    .as_chunks::<2>()
-                    .0
+                &pairs
                     .iter()
-                    .map(|p| u16::from_le_bytes([p[0], p[1]]))
+                    .copied()
+                    .map(u16::from_le_bytes)
                     .collect::<Vec<_>>(),
             );
             report(format!(
