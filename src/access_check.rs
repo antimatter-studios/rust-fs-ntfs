@@ -167,61 +167,10 @@ pub fn access_check(
     let (Some(owner), Some(_)) = (sd.owner, sd.group) else {
         return Err(AccessError::MissingOwnerOrGroup);
     };
-    // The SACL's access policies (integrity label, resource attributes,
-    // central access policy) are not evaluated, so a descriptor that holds
-    // one is refused rather than decided without it.
-    if let Some(sacl) = sd.sacl_state().acl() {
-        for (i, ace) in sacl.aces().enumerate() {
-            if matches!(
-                ace.ace_type,
-                SYSTEM_MANDATORY_LABEL_ACE_TYPE
-                    | SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE
-                    | SYSTEM_SCOPED_POLICY_ID_ACE_TYPE
-            ) {
-                return Err(AccessError::Unsupported {
-                    sacl: true,
-                    ace_index: i as u16,
-                    ace_type: ace.ace_type,
-                });
-            }
-        }
-    }
-    // Every DACL ACE that applies is decoded before any right is granted, so a
-    // refusal never depends on where the walk would have stopped.
-    let mut aces: Vec<(bool, u32, &[u8])> = Vec::new();
-    if let Some(dacl) = sd.dacl_state().acl() {
-        for (i, ace) in dacl.aces().enumerate() {
-            let index = i as u16;
-            if ace.flags & INHERIT_ONLY_ACE != 0 {
-                continue;
-            }
-            let deny = match ace.ace_type {
-                ACCESS_ALLOWED_ACE_TYPE | ACCESS_ALLOWED_OBJECT_ACE_TYPE => false,
-                ACCESS_DENIED_ACE_TYPE | ACCESS_DENIED_OBJECT_ACE_TYPE => true,
-                other => {
-                    return Err(AccessError::Unsupported {
-                        sacl: false,
-                        ace_index: index,
-                        ace_type: other,
-                    })
-                }
-            };
-            let fields = ace
-                .fields()
-                .ok()
-                .flatten()
-                .ok_or(AccessError::MalformedAce {
-                    sacl: false,
-                    ace_index: index,
-                })?;
-            // With no object type list (plain AccessCheck), an object ACE that
-            // names an object type applies to nothing.
-            if fields.object_type.is_some() {
-                continue;
-            }
-            aces.push((deny, fields.mask, fields.sid.as_bytes()));
-        }
-    }
+    let aces: Vec<(bool, u32, &[u8])> = applicable_aces(sd)?
+        .into_iter()
+        .map(|a| (a.deny, a.mask, a.sid))
+        .collect();
 
     let is_owner = holds(token, owner.as_bytes(), false);
     let owner_rights_present = aces.iter().any(|(_, _, sid)| *sid == OWNER_RIGHTS);
@@ -301,6 +250,178 @@ pub fn access_check(
         allowed: true,
     }
     .finish(wanted, maximum))
+}
+
+/// What decides one right in [`explain`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// `SeSecurityPrivilege` grants `ACCESS_SYSTEM_SECURITY`.
+    SecurityPrivilege,
+    /// `SeTakeOwnershipPrivilege` grants `WRITE_OWNER`.
+    TakeOwnershipPrivilege,
+    /// The owner's implicit `READ_CONTROL` and `WRITE_DAC`, given when the
+    /// DACL holds no OWNER RIGHTS ACE.
+    Owner,
+    /// A null or absent DACL grants every right.
+    NullDacl,
+    /// The access-allowed ACE at this position in the DACL grants the right.
+    Allow { ace_index: u16 },
+    /// The access-denied ACE at this position in the DACL denies the right.
+    Deny { ace_index: u16 },
+    /// Nothing grants the right, so it is not granted.
+    Unmatched,
+}
+
+impl Source {
+    /// Whether this source grants the right.
+    pub fn grants(self) -> bool {
+        !matches!(self, Self::Deny { .. } | Self::Unmatched)
+    }
+}
+
+/// The effective policy for one right: what decides it for the token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RightExplanation {
+    /// A single access right (one bit), after generic mapping.
+    pub right: u32,
+    pub source: Source,
+}
+
+/// Explains the effective policy behind `access_check`: for each right in
+/// `desired` (mapped with `mapping`; `MAXIMUM_ALLOWED` explains every right
+/// in `mapping.all`), lowest bit first, the privilege, owner rule, null DACL
+/// or DACL ACE that grants or denies it for `token`. A right is granted
+/// exactly when `access_check` with `MAXIMUM_ALLOWED` grants it, and a request
+/// is allowed exactly when every right it names is granted. Refuses what
+/// `access_check` refuses.
+pub fn explain(
+    sd: &SecurityDescriptor<'_>,
+    token: &Token,
+    desired: u32,
+    mapping: &GenericMapping,
+) -> Result<Vec<RightExplanation>, AccessError> {
+    let (Some(owner), Some(_)) = (sd.owner, sd.group) else {
+        return Err(AccessError::MissingOwnerOrGroup);
+    };
+    let aces = applicable_aces(sd)?;
+    let is_owner = holds(token, owner.as_bytes(), false);
+    let owner_rights_present = aces.iter().any(|a| a.sid == OWNER_RIGHTS);
+    let null_dacl = !matches!(sd.dacl_state(), AclState::Empty(_) | AclState::NonEmpty(_));
+    let mut wanted = mapping.map(desired & !MAXIMUM_ALLOWED);
+    if desired & MAXIMUM_ALLOWED != 0 {
+        wanted |= mapping.all;
+    }
+    let mut out = Vec::new();
+    for bit in (0..32).map(|b| 1u32 << b).filter(|b| wanted & b != 0) {
+        let source = if bit == ACCESS_SYSTEM_SECURITY {
+            // Only the privilege grants it; no ACE does.
+            if token.privileges.security {
+                Source::SecurityPrivilege
+            } else {
+                Source::Unmatched
+            }
+        } else if bit == WRITE_OWNER && token.privileges.take_ownership {
+            Source::TakeOwnershipPrivilege
+        } else if bit & (READ_CONTROL | WRITE_DAC) != 0 && is_owner && !owner_rights_present {
+            Source::Owner
+        } else if null_dacl {
+            Source::NullDacl
+        } else {
+            // The first ACE that applies to the token and names the right
+            // decides it; a later ACE never changes that.
+            aces.iter()
+                .find(|a| {
+                    a.mask & bit != 0
+                        && if a.sid == OWNER_RIGHTS {
+                            is_owner
+                        } else {
+                            holds(token, a.sid, a.deny)
+                        }
+                })
+                .map_or(Source::Unmatched, |a| {
+                    if a.deny {
+                        Source::Deny { ace_index: a.index }
+                    } else {
+                        Source::Allow { ace_index: a.index }
+                    }
+                })
+        };
+        out.push(RightExplanation { right: bit, source });
+    }
+    Ok(out)
+}
+
+/// A DACL ACE that takes part in a decision, with its position in the DACL.
+struct Applicable<'a> {
+    index: u16,
+    deny: bool,
+    mask: u32,
+    sid: &'a [u8],
+}
+
+/// The DACL ACEs a plain `AccessCheck` reads, in order. Every one is decoded
+/// before any right is granted, so a refusal never depends on where a walk
+/// would have stopped.
+fn applicable_aces<'a>(sd: &SecurityDescriptor<'a>) -> Result<Vec<Applicable<'a>>, AccessError> {
+    // The SACL's access policies (integrity label, resource attributes,
+    // central access policy) are not evaluated, so a descriptor that holds
+    // one is refused rather than decided without it.
+    if let Some(sacl) = sd.sacl_state().acl() {
+        for (i, ace) in sacl.aces().enumerate() {
+            if matches!(
+                ace.ace_type,
+                SYSTEM_MANDATORY_LABEL_ACE_TYPE
+                    | SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE
+                    | SYSTEM_SCOPED_POLICY_ID_ACE_TYPE
+            ) {
+                return Err(AccessError::Unsupported {
+                    sacl: true,
+                    ace_index: i as u16,
+                    ace_type: ace.ace_type,
+                });
+            }
+        }
+    }
+    let mut aces = Vec::new();
+    if let Some(dacl) = sd.dacl_state().acl() {
+        for (i, ace) in dacl.aces().enumerate() {
+            let index = i as u16;
+            if ace.flags & INHERIT_ONLY_ACE != 0 {
+                continue;
+            }
+            let deny = match ace.ace_type {
+                ACCESS_ALLOWED_ACE_TYPE | ACCESS_ALLOWED_OBJECT_ACE_TYPE => false,
+                ACCESS_DENIED_ACE_TYPE | ACCESS_DENIED_OBJECT_ACE_TYPE => true,
+                other => {
+                    return Err(AccessError::Unsupported {
+                        sacl: false,
+                        ace_index: index,
+                        ace_type: other,
+                    })
+                }
+            };
+            let fields = ace
+                .fields()
+                .ok()
+                .flatten()
+                .ok_or(AccessError::MalformedAce {
+                    sacl: false,
+                    ace_index: index,
+                })?;
+            // With no object type list (plain AccessCheck), an object ACE that
+            // names an object type applies to nothing.
+            if fields.object_type.is_some() {
+                continue;
+            }
+            aces.push(Applicable {
+                index,
+                deny,
+                mask: fields.mask,
+                sid: fields.sid.as_bytes(),
+            });
+        }
+    }
+    Ok(aces)
 }
 
 const DENIED: Decision = Decision {
@@ -605,5 +726,154 @@ mod tests {
             None,
         );
         assert_eq!(check(&sd, &bare, 0x1), DENIED);
+    }
+
+    fn explained(bytes: &[u8], token: &Token, desired: u32) -> Vec<(u32, Source)> {
+        let sd = SecurityDescriptor::parse(bytes).expect("test descriptor parses");
+        explain(&sd, token, desired, &GenericMapping::FILE)
+            .expect("explained")
+            .into_iter()
+            .map(|e| (e.right, e.source))
+            .collect()
+    }
+
+    #[test]
+    fn each_right_is_explained_by_the_ace_that_decides_it() {
+        // ACE 0 denies 0x1 to Everyone, ACE 1 grants 0x3 to Everyone, ACE 2
+        // (another SID) would grant 0x4 but does not apply.
+        let sd = descriptor(
+            &other(),
+            Some(&[
+                ace(1, 0, 0x1, &world()),
+                ace(0, 0, 0x3, &world()),
+                ace(0, 0, 0x4, &other()),
+            ]),
+            None,
+        );
+        assert_eq!(
+            explained(&sd, &token(), 0x7),
+            vec![
+                (0x1, Source::Deny { ace_index: 0 }),
+                (0x2, Source::Allow { ace_index: 1 }),
+                (0x4, Source::Unmatched),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_earlier_allow_wins_over_a_later_deny_and_inherit_only_keeps_its_index() {
+        let sd = descriptor(
+            &other(),
+            Some(&[
+                ace(0, INHERIT_ONLY_ACE, 0x1, &world()),
+                ace(0, 0, 0x1, &world()),
+                ace(1, 0, 0x3, &world()),
+            ]),
+            None,
+        );
+        assert_eq!(
+            explained(&sd, &token(), 0x3),
+            vec![
+                (0x1, Source::Allow { ace_index: 1 }),
+                (0x2, Source::Deny { ace_index: 2 }),
+            ]
+        );
+    }
+
+    #[test]
+    fn owner_privileges_and_a_null_dacl_are_named() {
+        let mut t = token();
+        t.privileges.take_ownership = true;
+        let empty = descriptor(&user(), Some(&[]), None);
+        assert_eq!(
+            explained(&empty, &t, READ_CONTROL | WRITE_DAC | WRITE_OWNER | DELETE),
+            vec![
+                (DELETE, Source::Unmatched),
+                (READ_CONTROL, Source::Owner),
+                (WRITE_DAC, Source::Owner),
+                (WRITE_OWNER, Source::TakeOwnershipPrivilege),
+            ]
+        );
+        // OWNER RIGHTS takes the owner's implicit rights away.
+        let owner_rights = descriptor(
+            &user(),
+            Some(&[ace(0, 0, READ_CONTROL, &OWNER_RIGHTS)]),
+            None,
+        );
+        assert_eq!(
+            explained(&owner_rights, &token(), READ_CONTROL | WRITE_DAC),
+            vec![
+                (READ_CONTROL, Source::Allow { ace_index: 0 }),
+                (WRITE_DAC, Source::Unmatched),
+            ]
+        );
+        let null = descriptor(&other(), None, None);
+        assert_eq!(
+            explained(&null, &token(), 0x1),
+            vec![(0x1, Source::NullDacl)]
+        );
+        let mut s = token();
+        s.privileges.security = true;
+        assert_eq!(
+            explained(&null, &s, ACCESS_SYSTEM_SECURITY),
+            vec![(ACCESS_SYSTEM_SECURITY, Source::SecurityPrivilege)]
+        );
+    }
+
+    #[test]
+    fn generic_and_maximum_requests_are_explained_right_by_right() {
+        // The request's generic bits are mapped; an ACE's mask is read as stored.
+        let read = GenericMapping::FILE.map(GENERIC_READ);
+        let sd = descriptor(&other(), Some(&[ace(0, 0, read, &world())]), None);
+        let got = explained(&sd, &token(), GENERIC_READ);
+        assert_eq!(got.iter().fold(0, |m, (r, _)| m | r), read);
+        assert!(got
+            .iter()
+            .all(|(_, s)| *s == Source::Allow { ace_index: 0 }));
+        let max = explained(&sd, &token(), MAXIMUM_ALLOWED);
+        assert_eq!(
+            max.iter().fold(0, |m, (r, _)| m | r),
+            GenericMapping::FILE.all
+        );
+        let granted_bits = max
+            .iter()
+            .filter(|(_, s)| s.grants())
+            .fold(0, |m, (r, _)| m | r);
+        assert_eq!(check(&sd, &token(), MAXIMUM_ALLOWED), granted(granted_bits));
+    }
+
+    #[test]
+    fn explanation_agrees_with_the_decision_and_refuses_what_it_refuses() {
+        let cases = [
+            descriptor(
+                &other(),
+                Some(&[ace(1, 0, 0x1, &world()), ace(0, 0, 0x3, &world())]),
+                None,
+            ),
+            descriptor(
+                &other(),
+                Some(&[ace(1, 0, 0x2, &admins()), ace(0, 0, 0x7, &world())]),
+                None,
+            ),
+            descriptor(&user(), Some(&[ace(1, 0, WRITE_DAC, &world())]), None),
+            descriptor(&other(), Some(&[]), None),
+            descriptor(&other(), None, None),
+        ];
+        for sd_bytes in &cases {
+            for desired in [0x1, 0x2, 0x3, 0x7, READ_CONTROL | WRITE_DAC, GENERIC_ALL] {
+                let ex = explained(sd_bytes, &token(), desired);
+                let all_granted = ex.iter().all(|(_, s)| s.grants());
+                assert_eq!(
+                    check(sd_bytes, &token(), desired).unwrap().allowed,
+                    all_granted
+                );
+            }
+        }
+        let callback = descriptor(&other(), Some(&[ace(0x09, 0, 0x1, &world())]), None);
+        let sd = SecurityDescriptor::parse(&callback).unwrap();
+        assert!(matches!(
+            explain(&sd, &token(), 0x1, &GenericMapping::FILE),
+            Err(AccessError::Unsupported { ace_index: 0, .. })
+        ));
     }
 }

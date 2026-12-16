@@ -5,7 +5,10 @@
 //! Run on Windows: cargo test --test main -- access_check_windows_oracle::.
 #![cfg(windows)]
 
-use fs_ntfs::access_check::{access_check, Decision, GenericMapping, Privileges, Token};
+use fs_ntfs::access_check::{
+    access_check, explain, Decision, GenericMapping, Privileges, RightExplanation, Source, Token,
+};
+use fs_ntfs::descriptor_edit::{authorize, required_access, AuthorizeError, Edit};
 use fs_ntfs::security_descriptor::SecurityDescriptor;
 use std::ffi::c_void;
 use std::ptr;
@@ -43,6 +46,27 @@ extern "system" {
         privileges_len: *mut u32,
         granted: *mut u32,
         status: *mut i32,
+    ) -> i32;
+    fn GetSecurityDescriptorOwner(sd: *const c_void, sid: *mut *mut c_void, d: *mut i32) -> i32;
+    fn GetSecurityDescriptorGroup(sd: *const c_void, sid: *mut *mut c_void, d: *mut i32) -> i32;
+    fn GetSecurityDescriptorDacl(
+        sd: *const c_void,
+        present: *mut i32,
+        acl: *mut *mut c_void,
+        defaulted: *mut i32,
+    ) -> i32;
+    fn GetAce(acl: *const c_void, index: u32, ace: *mut *mut c_void) -> i32;
+    fn InitializeAcl(acl: *mut c_void, size: u32, revision: u32) -> i32;
+    fn AddAce(acl: *mut c_void, revision: u32, start: u32, list: *const c_void, len: u32) -> i32;
+    fn AddAccessAllowedAce(acl: *mut c_void, revision: u32, mask: u32, sid: *mut c_void) -> i32;
+    fn InitializeSecurityDescriptor(sd: *mut c_void, revision: u32) -> i32;
+    fn SetSecurityDescriptorOwner(sd: *mut c_void, owner: *mut c_void, defaulted: i32) -> i32;
+    fn SetSecurityDescriptorGroup(sd: *mut c_void, group: *mut c_void, defaulted: i32) -> i32;
+    fn SetSecurityDescriptorDacl(
+        sd: *mut c_void,
+        present: i32,
+        acl: *mut c_void,
+        defaulted: i32,
     ) -> i32;
 }
 
@@ -276,5 +300,318 @@ fn our_decisions_match_windows_access_check_for_an_explicit_token() {
         assert_eq!(compared, descriptors.len() * desired.len());
         println!("access decisions compared with Windows: {compared}");
         CloseHandle(token);
+    }
+}
+
+/// A descriptor edit is authorized for a supplied token exactly when Windows'
+/// AccessCheckByType grants that token every right the edit needs (#1586,
+/// ACCESS-04). The edits set the owner to the token's own user (always
+/// assignable), the group, or the DACL; the descriptors decide WRITE_DAC and
+/// WRITE_OWNER apart, through deny ACEs, the owner's implicit WRITE_DAC and
+/// OWNER RIGHTS. A new owner the token does not hold is refused by name.
+#[test]
+fn edits_are_authorized_exactly_when_windows_grants_their_rights() {
+    unsafe {
+        let mut process = ptr::null_mut();
+        assert_ne!(
+            OpenProcessToken(GetCurrentProcess(), 0x0002 | 0x0008, &mut process),
+            0
+        );
+        let mut token = ptr::null_mut();
+        assert_ne!(DuplicateToken(process, 2, &mut token), 0);
+        CloseHandle(process);
+        let (ours, me) = explicit_token(token);
+        let other = "S-1-5-21-1586-3-3-1001";
+        let sy = vec![1u8, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+        let descriptors = [
+            format!("O:{other}G:SYD:(A;;WD;;;WD)"),
+            format!("O:{other}G:SYD:(A;;WO;;;WD)"),
+            format!("O:{other}G:SYD:(D;;WD;;;WD)(A;;0x000c0000;;;WD)"),
+            format!("O:{other}G:SYD:(A;;0x000c0000;;;{me})(D;;WO;;;WD)"),
+            format!("O:{me}G:SYD:"),
+            format!("O:{me}G:SYD:(A;;RC;;;OW)"),
+            format!("O:{other}G:SYD:"),
+        ];
+        let edit_lists: [Vec<Edit>; 4] = [
+            vec![Edit::SetDaclProtected(true)],
+            vec![Edit::SetGroup(sy.clone())],
+            vec![Edit::SetOwner(ours.user.clone())],
+            vec![Edit::SetGroup(sy.clone()), Edit::RemoveDaclAce { index: 0 }],
+        ];
+        let (mut compared, mut allowed, mut denied) = (0, 0, 0);
+        for sddl in &descriptors {
+            let text = wide(sddl);
+            let mut sd = ptr::null_mut();
+            let mut size = 0u32;
+            assert_ne!(
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    text.as_ptr(),
+                    1,
+                    &mut sd,
+                    &mut size
+                ),
+                0,
+                "Windows SDDL {sddl}: {}",
+                std::io::Error::last_os_error()
+            );
+            let bytes = std::slice::from_raw_parts(sd.cast::<u8>(), size as usize);
+            let parsed = SecurityDescriptor::parse(bytes).expect("Windows-made descriptor parses");
+            for edits in &edit_lists {
+                let need = required_access(edits);
+                let windows = windows_access(sd, token, need);
+                let decided = authorize(&parsed, edits, &ours);
+                println!(
+                    "{sddl}\t{need:#x}\twindows={:#x}/{}\tours={decided:?}",
+                    windows.granted, windows.allowed
+                );
+                if windows.allowed {
+                    assert_eq!(decided, Ok(()), "{sddl} edits {edits:?}");
+                    allowed += 1;
+                } else {
+                    assert!(
+                        matches!(decided, Err(AuthorizeError::Denied { required, .. }) if required == need),
+                        "{sddl} edits {edits:?}: Windows denies, ours {decided:?}"
+                    );
+                    denied += 1;
+                }
+                compared += 1;
+            }
+            // An owner the token does not hold is never assignable, even where
+            // Windows grants WRITE_OWNER.
+            if windows_access(sd, token, 0x8_0000).allowed {
+                let foreign = vec![1u8, 1, 0, 0, 0, 0, 0, 5, 7, 0, 0, 0];
+                assert_eq!(
+                    authorize(&parsed, &[Edit::SetOwner(foreign)], &ours),
+                    Err(AuthorizeError::OwnerNotAssignable { edit: 0 }),
+                    "{sddl}"
+                );
+            }
+            LocalFree(sd);
+        }
+        // Negative control: the cases must both allow and deny, or agreement proves nothing.
+        assert!(
+            allowed > 0 && denied > 0,
+            "allowed {allowed}, denied {denied}"
+        );
+        assert_eq!(compared, descriptors.len() * edit_lists.len());
+        println!("edit authorizations compared with Windows: {compared}");
+        CloseHandle(token);
+    }
+}
+
+/// What Windows grants with `MAXIMUM_ALLOWED` against `sd`'s owner and group
+/// and a DACL Windows builds itself: the first `keep` ACEs of `sd`'s DACL,
+/// copied with GetAce/AddAce, then (when `allow_all`) an ACE allowing every
+/// file right to Everyone.
+unsafe fn granted_with_prefix(
+    sd: *const c_void,
+    token: *mut c_void,
+    keep: usize,
+    allow_all: bool,
+) -> u32 {
+    let (mut owner, mut group, mut dacl) = (ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+    let (mut d, mut present) = (0i32, 0i32);
+    assert_ne!(GetSecurityDescriptorOwner(sd, &mut owner, &mut d), 0);
+    assert_ne!(GetSecurityDescriptorGroup(sd, &mut group, &mut d), 0);
+    assert_ne!(
+        GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut d),
+        0
+    );
+    assert!(present != 0 && !dacl.is_null(), "a prefix needs a DACL");
+    let mut acl = vec![0u64; 1024];
+    assert_ne!(InitializeAcl(acl.as_mut_ptr().cast(), 8192, 2), 0);
+    for i in 0..keep {
+        let mut ace = ptr::null_mut();
+        assert_ne!(GetAce(dacl, i as u32, &mut ace), 0, "GetAce {i}");
+        let len = u16::from_le_bytes([*ace.cast::<u8>().add(2), *ace.cast::<u8>().add(3)]);
+        assert_ne!(
+            AddAce(acl.as_mut_ptr().cast(), 2, u32::MAX, ace, len as u32),
+            0,
+            "AddAce {i}: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    let mut everyone = [1u8, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+    if allow_all {
+        assert_ne!(
+            AddAccessAllowedAce(
+                acl.as_mut_ptr().cast(),
+                2,
+                GenericMapping::FILE.all,
+                everyone.as_mut_ptr().cast()
+            ),
+            0
+        );
+    }
+    let mut absolute = [0u64; 8];
+    let a = absolute.as_mut_ptr().cast();
+    assert_ne!(InitializeSecurityDescriptor(a, 1), 0);
+    assert_ne!(SetSecurityDescriptorOwner(a, owner, 0), 0);
+    assert_ne!(SetSecurityDescriptorGroup(a, group, 0), 0);
+    assert_ne!(
+        SetSecurityDescriptorDacl(a, 1, acl.as_mut_ptr().cast(), 0),
+        0
+    );
+    windows_access(a, token, 0x0200_0000).granted
+}
+
+/// Checks one explained right against Windows: whether it is granted, and
+/// that the ACE named is the one that decides it.
+unsafe fn windows_confirms(
+    sd: *const c_void,
+    token: *mut c_void,
+    aces: usize,
+    full: u32,
+    e: RightExplanation,
+) -> Result<(), String> {
+    let r = e.right;
+    let has = |g: u32| g & r != 0;
+    if e.source.grants() != has(full) {
+        return Err(format!(
+            "{r:#x}: {:?} but Windows grants {full:#x}",
+            e.source
+        ));
+    }
+    match e.source {
+        Source::Allow { ace_index } => {
+            let i = ace_index as usize;
+            if !has(granted_with_prefix(sd, token, i + 1, false))
+                || has(granted_with_prefix(sd, token, i, false))
+            {
+                return Err(format!("{r:#x}: ACE {i} is not the allow that grants it"));
+            }
+        }
+        Source::Deny { ace_index } => {
+            let i = ace_index as usize;
+            if has(granted_with_prefix(sd, token, i + 1, true))
+                || !has(granted_with_prefix(sd, token, i, true))
+            {
+                return Err(format!("{r:#x}: ACE {i} is not the deny that refuses it"));
+            }
+        }
+        Source::Unmatched => {
+            if !has(granted_with_prefix(sd, token, aces, true)) {
+                return Err(format!("{r:#x}: a deny refuses it, yet none was named"));
+            }
+        }
+        Source::Owner | Source::TakeOwnershipPrivilege | Source::SecurityPrivilege => {
+            if !has(granted_with_prefix(sd, token, 0, false)) {
+                return Err(format!(
+                    "{r:#x}: {:?} grants nothing on an empty DACL",
+                    e.source
+                ));
+            }
+        }
+        Source::NullDacl => {}
+    }
+    Ok(())
+}
+
+/// The effective policy `explain` names for each file right is the one that
+/// decides it for Windows (#1586, ACCESS-04). Windows does not say which ACE
+/// decided, so each named source is put to Windows on DACLs Windows builds:
+/// an allow at index i grants the right with ACEs 0..=i and not with 0..i; a
+/// deny at index i refuses it with ACEs 0..=i followed by an allow-all, and
+/// stops refusing with 0..i; an unmatched right is granted once an allow-all
+/// follows the whole DACL; the owner's rights hold on an empty DACL. A shifted
+/// ACE index is a negative control and must be refused.
+#[test]
+fn explained_rights_name_the_entry_windows_decides_them_by() {
+    unsafe {
+        let mut process = ptr::null_mut();
+        assert_ne!(
+            OpenProcessToken(GetCurrentProcess(), 0x0002 | 0x0008, &mut process),
+            0
+        );
+        let mut token = ptr::null_mut();
+        assert_ne!(DuplicateToken(process, 2, &mut token), 0);
+        CloseHandle(process);
+        let (ours, me) = explicit_token(token);
+        let other = "S-1-5-21-1586-3-3-1001";
+        let descriptors = [
+            format!("O:{other}G:SYD:(D;;0x1;;;WD)(A;;0x3;;;WD)(A;;0x4;;;{other})"),
+            format!("O:{other}G:SYD:(A;IO;0x1;;;WD)(A;;0x1;;;WD)(D;;0x3;;;WD)"),
+            format!("O:{other}G:SYD:(D;;0x1;;;BA)(A;;0x7;;;WD)"),
+            format!("O:{me}G:SYD:(D;;WD;;;WD)(A;;FA;;;{me})"),
+            format!("O:{other}G:SYD:(A;;0x7;;;{me})(D;;0x2;;;AU)(A;;FA;;;WD)"),
+            format!("O:{other}G:SYD:NO_ACCESS_CONTROL"),
+            format!("O:{other}G:SYD:(A;;FR;;;BU)(A;;FW;;;SY)(D;;SD;;;WD)"),
+            format!("O:{me}G:SYD:"),
+        ];
+        let (mut compared, mut seen) = (0, [false; 4]);
+        for sddl in &descriptors {
+            let text = wide(sddl);
+            let mut sd = ptr::null_mut();
+            let mut size = 0u32;
+            assert_ne!(
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    text.as_ptr(),
+                    1,
+                    &mut sd,
+                    &mut size
+                ),
+                0,
+                "Windows SDDL {sddl}: {}",
+                std::io::Error::last_os_error()
+            );
+            let bytes = std::slice::from_raw_parts(sd.cast::<u8>(), size as usize);
+            let parsed = SecurityDescriptor::parse(bytes).expect("Windows-made descriptor parses");
+            let aces = parsed.dacl_state().acl().map_or(0, |a| a.aces().count());
+            let full = windows_access(sd, token, 0x0200_0000).granted;
+            let explained = explain(&parsed, &ours, 0x0200_0000, &GenericMapping::FILE)
+                .unwrap_or_else(|e| panic!("{sddl}: {e}"));
+            assert_eq!(
+                explained.iter().fold(0, |m, e| m | e.right),
+                GenericMapping::FILE.all,
+                "{sddl}: every file right is explained"
+            );
+            for &e in &explained {
+                println!("{sddl}\t{:#x}\t{:?}\twindows={full:#x}", e.right, e.source);
+                if let Err(why) = windows_confirms(sd, token, aces, full, e) {
+                    panic!("{sddl}: {why}");
+                }
+                match e.source {
+                    Source::Allow { .. } => seen[0] = true,
+                    Source::Deny { .. } => seen[1] = true,
+                    Source::Unmatched => seen[2] = true,
+                    Source::Owner => seen[3] = true,
+                    _ => {}
+                }
+                compared += 1;
+                // Negative control: the neighbouring ACE is not the one that decides.
+                let shifted = match e.source {
+                    Source::Allow { ace_index } => Some(Source::Allow {
+                        ace_index: ace_index + 1,
+                    }),
+                    Source::Deny { ace_index } => Some(Source::Deny {
+                        ace_index: ace_index + 1,
+                    }),
+                    _ => None,
+                };
+                if let Some(source) = shifted {
+                    if (source_index(source) as usize) < aces {
+                        let wrong = RightExplanation { source, ..e };
+                        assert!(
+                            windows_confirms(sd, token, aces, full, wrong).is_err(),
+                            "{sddl}: a shifted index {wrong:?} was confirmed"
+                        );
+                    }
+                }
+            }
+            LocalFree(sd);
+        }
+        assert_eq!(
+            seen, [true; 4],
+            "allow, deny, unmatched and owner all occur"
+        );
+        println!("effective policy explanations compared with Windows: {compared}");
+        CloseHandle(token);
+    }
+}
+
+fn source_index(source: Source) -> u16 {
+    match source {
+        Source::Allow { ace_index } | Source::Deny { ace_index } => ace_index,
+        _ => 0,
     }
 }
