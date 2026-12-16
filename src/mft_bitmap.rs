@@ -877,47 +877,9 @@ mod tests {
         );
     }
 
-    // -------------------------------------------------------------------------
-    // In-memory BlockIo for public-API tests.
-    // -------------------------------------------------------------------------
-
     use crate::block_io::BlockIo;
     use crate::data_runs::DataRun;
     use crate::test_image::ScratchVolume;
-
-    // A 2 KiB toy device holding one non-resident `$MFT:$Bitmap`; it holds
-    // no volume image. Formatted volumes use `ScratchVolume`, on disk.
-    struct MemDev {
-        buf: Vec<u8>,
-    }
-    impl MemDev {
-        fn new(size: usize) -> Self {
-            Self {
-                buf: vec![0u8; size],
-            }
-        }
-    }
-    impl BlockIo for MemDev {
-        fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
-            let off = offset as usize;
-            if off + buf.len() > self.buf.len() {
-                return Err(format!("read past end: off={off} len={}", buf.len()));
-            }
-            buf.copy_from_slice(&self.buf[off..off + buf.len()]);
-            Ok(())
-        }
-        fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), String> {
-            let off = offset as usize;
-            if off + buf.len() > self.buf.len() {
-                return Err(format!("write past end: off={off} len={}", buf.len()));
-            }
-            self.buf[off..off + buf.len()].copy_from_slice(buf);
-            Ok(())
-        }
-        fn size(&self) -> u64 {
-            self.buf.len() as u64
-        }
-    }
 
     /// A formatted volume whose `$MFT:$Bitmap` has been rewritten as a
     /// **resident** attribute, with `bitmap_bytes` as its value (one bit
@@ -964,9 +926,9 @@ mod tests {
 
     /// Non-resident MftBitmap whose bitmap data is at disk byte 0
     /// (LCN 0, cluster_size = 512 for easy byte arithmetic).
-    fn nonresident_bm(n_bitmap_bytes: u64) -> (MemDev, MftBitmap) {
+    fn nonresident_bm(n_bitmap_bytes: u64) -> (ScratchVolume, MftBitmap) {
         let cluster_size = 512u64;
-        let dev = MemDev::new((cluster_size * 4) as usize);
+        let dev = ScratchVolume::new("mft-bitmap-nonresident", cluster_size * 4);
         let bm_val = MftBitmap {
             params: params(cluster_size),
             layout: MftBitmapLayout::NonResident {
@@ -1074,7 +1036,7 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
-    // allocate_io / free_io — NonResident layout (real byte I/O through MemDev).
+    // allocate_io / free_io — NonResident layout, backed by a scratch file.
     // -------------------------------------------------------------------------
 
     #[test]
