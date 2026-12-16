@@ -182,8 +182,21 @@ are documented there.
 
 ## Changelog
 
-Reverse chronological highlights from `git log`. Full per-commit
-history available via `git log` in the repo.
+Release highlights in reverse chronological order. See [CHANGELOG.md](CHANGELOG.md)
+for the complete release history.
+
+### 2026-12-16 — 0.11.0
+
+- `fsck.ntfs` can save a dry-run repair plan and apply it either in place
+  or to a new copy. In-place repair journals progress so it can resume
+  after an interruption.
+- `fs.ntfs rescue` archives readable data from a damaged NTFS source and
+  can resume an interrupted scan.
+- The security descriptor API can decode descriptors into editable parts
+  and rebuild them byte for byte. `fs.ntfs acl show` reports stored
+  descriptors as JSON.
+- Directory writes handle nonresident index bitmaps, and deleting names
+  rebalances empty leaves in deep directory indexes.
 
 ### 2026-10-14 — 0.10.2
 
@@ -310,17 +323,6 @@ history available via `git log` in the repo.
   boundary: MFT record validation, on-disk lengths used as allocation
   sizes, an unclamped `$LogFile` fill, index-entry name walks, and two
   bitmap walks that could fail to terminate.
-
-### 2026-09-04 — 0.3.5
-
-- Dropped the git submodules: `rust-fs-core` and the Windows test harness
-  now resolve from sibling checkouts pinned by `chore siblings`, matching
-  the rest of the family. This was the last repo still using submodules.
-- The lockfile moves `rust-fs-core` 0.2.2 → 0.2.4 — it had been two
-  releases behind, which is the drift a per-consumer submodule pin hides.
-- Covered the create rollback: disabling either half of
-  `undo_new_record_io` had left the suite green. Four tests now pin it.
-- `clear_in_use: bool` → `NewRecordState::{BitmapOnly, RecordWritten}`.
 
 ## License
 

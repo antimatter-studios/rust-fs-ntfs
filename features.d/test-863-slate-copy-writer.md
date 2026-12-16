@@ -1,3 +1,0 @@
-## Interfaces
-
-| Slate copy-only writer step (test support) | Experimental: three copy-only writes use a separately Windows-graded uninitialized-log lab source, preserving every original driver capture and recording both source hashes. Resident writes use Slate's journaled mode; nonresident writes use direct mode. A dirty source, changed original, missing clean Windows grade, failed write or unchanged copy fails by case name | Unreleased (#1334) | #863, #864, #865, #1373, #1374, #690, #580 | `tests/scripts/slate-oracle.sh`, `tests/scripts/slate-lab-source.sh`, `tests/scripts/slate-write-workflow.sh` |
