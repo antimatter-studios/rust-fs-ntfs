@@ -8,6 +8,16 @@
 //! 23 clear -- as Windows' does -- had them handed to user files, and a
 //! file in a reserved record is one the metafile guard then refuses to
 //! write.
+//!
+//! UNIT TESTS: SELF-CONSISTENCY ONLY (#1602). The volume comes from this
+//! crate's own `mkfs` and the grown `$MFT` is read back with this crate's
+//! own `MftBitmap`, so these tests prove the writer and the reader agree,
+//! not that a grown record is one another implementation accepts. They
+//! count toward no STRUCT boundary. The `$MFT` growth they exercise is
+//! graded by Linux's ntfs3 in `kernel_ntfs3`'s
+//! `ntfs3_reads_files_in_records_mft_grew_to_hold`, which mounts a volume
+//! whose `$MFT` this crate grew, reads every file back, and has the kernel
+//! allocate records in it.
 
 use crate::common;
 

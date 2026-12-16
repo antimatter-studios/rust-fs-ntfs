@@ -1155,6 +1155,44 @@ mod tests {
         assert_eq!(count_free_io(&mut dev, &bm_val).unwrap(), before);
     }
 
+    /// Growth with a resident `$MFT:$Bitmap` is refused by name, and the
+    /// clusters taken for the new extent go back to the volume (#1602).
+    ///
+    /// No formatter this repository can run writes the resident form, so
+    /// the fixture is built by hand; with every record it describes in use,
+    /// the search reaches `grow_io` and its resident refusal.
+    #[test]
+    fn growing_a_resident_bitmap_is_refused_and_releases_its_clusters() {
+        let (mut dev, bm_val) = resident_bm(&[0xFF; 8]);
+        assert!(
+            matches!(bm_val.layout, MftBitmapLayout::Resident { .. }),
+            "fixture must produce the Resident layout"
+        );
+        assert_eq!(count_free_io(&mut dev, &bm_val).unwrap(), 0);
+        let volume = crate::bitmap::locate_bitmap_io(&mut dev).unwrap();
+        let free_before = crate::bitmap::count_free_io(&mut dev, &volume).unwrap();
+        let (_, record0_before) = read_mft_record_io(&mut dev, MFT_RECORD_NUMBER).unwrap();
+
+        let Err(err) = find_or_grow_free_record_io(&mut dev, FIRST_USER_RECORD) else {
+            panic!("a full resident $MFT:$Bitmap grew");
+        };
+        assert!(
+            err.to_string()
+                .contains("growing a resident $MFT:$Bitmap is not supported"),
+            "{err}"
+        );
+        assert_eq!(
+            crate::bitmap::count_free_io(&mut dev, &volume).unwrap(),
+            free_before,
+            "the refused growth kept clusters it had taken"
+        );
+        let (_, record0_after) = read_mft_record_io(&mut dev, MFT_RECORD_NUMBER).unwrap();
+        assert_eq!(
+            record0_after, record0_before,
+            "the refused growth changed $MFT's record"
+        );
+    }
+
     /// A resident bitmap read must still refuse a byte past its value.
     #[test]
     fn resident_read_past_bitmap_length_errors() {
