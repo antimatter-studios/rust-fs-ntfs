@@ -244,7 +244,7 @@ pub fn access_check(
         }
         granted |= ACCESS_SYSTEM_SECURITY;
     }
-    if token.privileges.take_ownership && (maximum || wanted & WRITE_OWNER != 0) {
+    if token.privileges.take_ownership && wanted & WRITE_OWNER != 0 {
         granted |= WRITE_OWNER;
     }
     if is_owner && !owner_rights_present {
@@ -551,6 +551,7 @@ mod tests {
             granted(ACCESS_SYSTEM_SECURITY)
         );
         assert_eq!(check(&sd, &held, WRITE_OWNER | 0x1), DENIED);
+        assert_eq!(check(&sd, &held, MAXIMUM_ALLOWED), DENIED);
     }
 
     #[test]
