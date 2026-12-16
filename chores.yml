@@ -527,20 +527,28 @@ tasks:
     cmds:
       - |
         set -eu
+        # A linked worktree shares the siblings beside the main checkout.
+        common="$(git rev-parse --path-format=absolute --git-common-dir)"
+        sibling_root="$(dirname "$(dirname "$common")")"
         # name<TAB>url<TAB>ref
         printf '%s\t%s\t%s\n' \
           rust-fs-core            https://github.com/antimatter-studios/rust-fs-core.git            '{{.FS_CORE_REF}}' \
           fs-windows-test-harness https://github.com/antimatter-studios/fs-windows-test-harness.git '{{.HARNESS_REF}}' \
           fs-linux-test-harness   https://github.com/antimatter-studios/fs-linux-test-harness.git   '{{.LINUX_HARNESS_REF}}' \
         | while IFS="$(printf '\t')" read -r name url ref; do
-            dir="../$name"
+            dir="$sibling_root/$name"
 
             # -e, not -d: a worktree's .git is a FILE naming its gitdir, and every
             # working copy here is a worktree, a pinned sibling included.
             if [ ! -e "$dir/.git" ]; then
               echo "siblings: cloning $name at $ref"
-              git clone --quiet --branch "$ref" "$url" "$dir"
-              continue
+              if [ "$name" != fs-linux-test-harness ] || [ "$ref" != latest ]; then
+                git clone --quiet --branch "$ref" "$url" "$dir"
+                continue
+              fi
+              mkdir "$dir"
+              git init --quiet "$dir"
+              git -C "$dir" remote add origin "$url"
             fi
 
             # Uncommitted work in the sibling: say so and stop. Anything
@@ -549,6 +557,26 @@ tasks:
               echo "siblings: $name has uncommitted changes — refusing to move it." >&2
               echo "          Commit or stash them in $dir, then re-run." >&2
               exit 1
+            fi
+
+            if [ "$name" = fs-linux-test-harness ] && [ "$ref" = latest ]; then
+              # Fetch the advertised tag and verify the pin in its history.
+              # Mirrors may refuse a request for the commit by itself.
+              git -C "$dir" fetch --quiet --no-tags origin '+refs/tags/latest:refs/tags/latest'
+              tagged="$(git -C "$dir" rev-parse 'refs/tags/latest^{commit}')"
+              pin="$tagged"
+              if [ -n "${LINUX_HARNESS_SHA:-}" ]; then
+                if ! pin="$(git -C "$dir" rev-parse --verify --end-of-options "$LINUX_HARNESS_SHA^{commit}" 2>/dev/null)" ||
+                   ! git -C "$dir" merge-base --is-ancestor "$pin" "$tagged"; then
+                  echo "siblings: expected $name at $LINUX_HARNESS_SHA, but refs/tags/latest is $tagged, which does not carry it." >&2
+                  exit 1
+                fi
+              fi
+              if [ "$(git -C "$dir" rev-parse --verify HEAD 2>/dev/null || true)" != "$pin" ]; then
+                echo "siblings: moving $name to $pin"
+                git -C "$dir" checkout --quiet --detach "$pin"
+              fi
+              continue
             fi
 
             # Already there? Say nothing. This task runs before every
@@ -578,6 +606,8 @@ tasks:
     cmds:
       - |
         set -eu
+        common="$(git rev-parse --path-format=absolute --git-common-dir)"
+        sibling_root="$(dirname "$(dirname "$common")")"
         # The `while` below runs in a subshell (right-hand side of a
         # pipe), so a variable set inside it does not survive. A file
         # does.
@@ -587,7 +617,7 @@ tasks:
           fs-windows-test-harness '{{.HARNESS_REF}}' \
           fs-linux-test-harness   '{{.LINUX_HARNESS_REF}}' \
         | while IFS="$(printf '\t')" read -r name ref; do
-            dir="../$name"
+            dir="$sibling_root/$name"
             # -e, not -d: a worktree's .git is a FILE naming its gitdir, and every
             # working copy here is a worktree, a pinned sibling included.
             if [ ! -e "$dir/.git" ]; then
@@ -598,10 +628,23 @@ tasks:
             have="$(git -C "$dir" describe --tags --always 2>/dev/null || echo '?')"
             dirty=""
             [ -n "$(git -C "$dir" status --porcelain)" ] && dirty=" [dirty]"
-            if [ "$(git -C "$dir" rev-parse HEAD)" = "$(git -C "$dir" rev-parse "$ref^{commit}" 2>/dev/null || echo x)" ]; then
+            want="$ref"
+            pin="$(git -C "$dir" rev-parse --verify "$ref^{commit}" 2>/dev/null || true)"
+            if [ "$name" = fs-linux-test-harness ] && [ "$ref" = latest ]; then
+              tagged="$(git -C "$dir" rev-parse --verify 'refs/tags/latest^{commit}' 2>/dev/null || true)"
+              pin="$tagged"
+              if [ -n "${LINUX_HARNESS_SHA:-}" ]; then
+                want="$LINUX_HARNESS_SHA"
+                if ! pin="$(git -C "$dir" rev-parse --verify --end-of-options "$want^{commit}" 2>/dev/null)" ||
+                   ! git -C "$dir" merge-base --is-ancestor "$pin" "$tagged" 2>/dev/null; then
+                  pin=""
+                fi
+              fi
+            fi
+            if [ -n "$pin" ] && [ "$(git -C "$dir" rev-parse --verify HEAD 2>/dev/null || true)" = "$pin" ]; then
               printf '  %-23s ok   %s%s\n' "$name" "$have" "$dirty"
             else
-              printf '  %-23s DRIFT have=%s want=%s%s\n' "$name" "$have" "$ref" "$dirty"
+              printf '  %-23s DRIFT have=%s want=%s%s\n' "$name" "$have" "$want" "$dirty"
               echo drift >> "$flag"
             fi
           done
