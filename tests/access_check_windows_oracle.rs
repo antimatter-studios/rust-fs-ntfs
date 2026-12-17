@@ -594,7 +594,7 @@ fn explained_rights_name_the_entry_windows_decides_them_by() {
                     if (source_index(source) as usize) < aces {
                         let wrong = RightExplanation { source, ..e };
                         assert!(
-                            windows_confirms(sd, token, aces, full, wrong).is_err(),
+                            windows_confirms(sd, token, aces, wrong).is_err(),
                             "{sddl}: a shifted index {wrong:?} was confirmed"
                         );
                     }
