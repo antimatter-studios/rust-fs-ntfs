@@ -97,3 +97,16 @@ test collector mechanics; Microsoft's formatter supplies the actual oracle.
 Sources: Microsoft's [Format-Volume documentation](https://learn.microsoft.com/en-us/powershell/module/storage/format-volume)
 and [format command documentation](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/format).
 No third-party NTFS implementation source is used.
+
+`test-disks/windows-small-volume-4k.tsv` retains the smallest-volume rows
+(#961) from run 49057497111 on `main` b62be2bd: every deterministic field of
+`small-volume.json`, leaving out only the formatter's Activity ID, the drive
+letter, the capture time and the runner image version. Windows accepted 3 MiB
+and up with 4 KiB clusters, 1 KiB file records and a 2 MiB log. This formatter
+accepted 5 MiB and up with its default 4 KiB file records and a 3,866,624-byte
+log, sized to match the restart pages it writes. `mkfs_plan_agreement` checks
+the captured native layout and compares capacity at every mutually accepted
+size (#1585, STRUCT-10). It also formats each accepted volume, compares the
+applied and dry-run plans, checks `$MFT` and `$MFTMirr` locations in the boot
+sector, and reads the file record size and actual `$LogFile` size through the
+independent `ntfs` reader.
