@@ -438,9 +438,9 @@ expect_exit = 0
 [ops.cli-rename]
 # fs.ntfs mv renames within a directory -- the same length, longer, shorter,
 # case only, a directory, a non-resident file, a Unicode name and a third of
-# a directory filled past one index level -- moves a file into another
-# directory, and refuses, writing nothing, a directory moved to another
-# directory and a name already there; then a clean
+# a directory filled past one index level -- moves a file or directory into
+# another directory, and refuses, writing nothing, a directory moved to
+# itself or below itself and a name already there; then a clean
 # fsck.ntfs. Writes <image>.manifest: every file under its new name, each new
 # name's exact case and each old name gone, for win-cli-verify.
 host = "host"

@@ -61,11 +61,11 @@
 #                                    same length, longer, shorter, case only, a
 #                                    directory, data that is not resident, a
 #                                    Unicode name, and a third of a directory
-#                                    filled past one index level; a file moved
-#                                    into another directory. A directory moved
-#                                    to another directory and a name already
-#                                    there are refused with every byte left as
-#                                    it was.
+#                                    filled past one index level; a file or
+#                                    directory moved into another directory.
+#                                    A directory moved into itself or below
+#                                    itself and a name already there are
+#                                    refused with every byte left as it was.
 #                                    IMAGE.manifest lists every file's SHA-256
 #                                    under its new name, the exact case of each
 #                                    new name and each old name now absent
@@ -514,15 +514,17 @@ case "$step" in
         renamed /e/carried.txt /docs/carried.txt
         renamed /e/moved.bin /docs/sub/arrived.bin
 
-        # Refusals, each leaving every byte as it was: a directory into
-        # another directory (a move this driver cannot make, exit 3), and the
-        # volume's state refusing it (exit 4, #1182): a name already there as
-        # Windows compares names, and a new name under a file.
-        refused 3 /docs/sub /e/sub
+        # A directory moved into another directory keeps its record, its
+        # children and their new place under /e/sub. A move below itself is
+        # refused by the cycle, and the volume's state refuses a name already
+        # there as Windows compares names and a new name under a file
+        # (exit 4, #1182).
+        renamed /docs/sub /e/sub
+        refused 1 /e/sub /e/sub/new
         refused 4 /x.dat /OMEGA.BIN
         refused 4 /e/stay.txt /e/STAY.TXT/x
 
-        printf 'dir\t%s\n' /docs /docs/sub /e /big >>"$manifest"
+        printf 'dir\t%s\n' /docs /e /e/sub /big >>"$manifest"
         while IFS="$(printf '\t')" read -r path size key; do
             printf 'file\t%s\t%s\t%s\n' "$path" "$size" "$(sha "$work/$key")" >>"$manifest"
         done <"$work/files"
