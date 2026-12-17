@@ -461,16 +461,14 @@ unsafe fn windows_confirms(
     sd: *const c_void,
     token: *mut c_void,
     aces: usize,
+    full: u32,
     e: RightExplanation,
 ) -> Result<(), String> {
     let r = e.right;
     let has = |g: u32| g & r != 0;
-    // Ask Windows for this right itself: MAXIMUM_ALLOWED omits a privilege-granted
-    // right when the process token has the privilege enabled.
-    let granted = windows_access(sd, token, r).granted;
-    if e.source.grants() != has(granted) {
+    if e.source.grants() != has(full) {
         return Err(format!(
-            "{r:#x}: {:?} but Windows grants {granted:#x}",
+            "{r:#x}: {:?} but Windows grants {full:#x}",
             e.source
         ));
     }
@@ -569,7 +567,7 @@ fn explained_rights_name_the_entry_windows_decides_them_by() {
             );
             for &e in &explained {
                 println!("{sddl}\t{:#x}\t{:?}\twindows={full:#x}", e.right, e.source);
-                if let Err(why) = windows_confirms(sd, token, aces, e) {
+                if let Err(why) = windows_confirms(sd, token, aces, full, e) {
                     panic!("{sddl}: {why}");
                 }
                 match e.source {
@@ -594,7 +592,7 @@ fn explained_rights_name_the_entry_windows_decides_them_by() {
                     if (source_index(source) as usize) < aces {
                         let wrong = RightExplanation { source, ..e };
                         assert!(
-                            windows_confirms(sd, token, aces, wrong).is_err(),
+                            windows_confirms(sd, token, aces, full, wrong).is_err(),
                             "{sddl}: a shifted index {wrong:?} was confirmed"
                         );
                     }
