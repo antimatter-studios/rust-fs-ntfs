@@ -1254,7 +1254,7 @@ mod tests {
         // Pages the update only runs into name it, and no record ends there.
         let first = j.pages[0];
         assert_eq!(
-            u64_at(l.page(first, j.update).unwrap(), 0x08).unwrap(),
+            u64_at(&l.page(first, j.update).unwrap(), 0x08).unwrap(),
             j.update
         );
         for at in (0..log.len()).step_by(lps) {
