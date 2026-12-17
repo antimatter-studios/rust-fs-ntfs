@@ -207,6 +207,7 @@ mod rescue_scan_windows;
 mod reserved_records_not_allocated;
 mod resident_resize_by_record;
 mod resident_threshold;
+mod reusable_workflow_grants;
 mod rewrite_nonresident_contents;
 mod salvage_streams_windows;
 mod security_descriptor_windows_oracle;
