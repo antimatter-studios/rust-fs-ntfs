@@ -6576,6 +6576,7 @@ fn add_file_name_io<T: BlockIo + ?Sized>(
     let target_seq = u16::from_le_bytes([target_record_bytes[0x10], target_record_bytes[0x11]]);
     let target_reference = crate::record_build::encode_file_reference(target_rec, target_seq);
     let nt_time = crate::record_build::nt_time_now();
+    let is_dir = crate::mft_io::record_flags(target_record_bytes) & MFT_FLAG_DIRECTORY != 0;
 
     // Step 1: append a new $FILE_NAME to the target record + bump
     // hard_link_count. A file that carries an $ATTRIBUTE_LIST, or whose
@@ -6586,7 +6587,7 @@ fn add_file_name_io<T: BlockIo + ?Sized>(
         parent_reference,
         new_basename,
         nt_time,
-        /* is_dir */ false,
+        is_dir,
     )?
     .len();
     let through_list = attr_io::find_attribute(target_record_bytes, AttrType::AttributeList, None)
@@ -6598,7 +6599,7 @@ fn add_file_name_io<T: BlockIo + ?Sized>(
             parent_reference,
             new_basename,
             nt_time,
-            /* is_dir */ false,
+            is_dir,
         )?;
         // Resident value starts at 24; FILE_NAME's namespace is at +65.
         fn_attr[24 + 65] = namespace;
@@ -6615,7 +6616,7 @@ fn add_file_name_io<T: BlockIo + ?Sized>(
                 parent_reference,
                 new_basename,
                 nt_time,
-                /* is_dir */ false,
+                is_dir,
             )?;
             // Resident value starts at 24; FILE_NAME's namespace is at +65.
             fn_attr[24 + 65] = namespace;
@@ -6632,7 +6633,7 @@ fn add_file_name_io<T: BlockIo + ?Sized>(
         parent_reference,
         new_basename,
         nt_time,
-        /* is_dir */ false,
+        is_dir,
     )?;
     index_io::set_entry_namespace(&mut entry, namespace)?;
     let insert_res = insert_entry_in_parent_io(
@@ -9448,11 +9449,30 @@ pub fn move_to_io<T: BlockIo + ?Sized>(
     }
 
     let (_, file_record_bytes) = read_mft_record_io(io, file_rec)?;
-    if crate::mft_io::record_flags(&file_record_bytes) & MFT_FLAG_DIRECTORY != 0 {
-        return Err(Error::refused(format!(
-            "move: '{old_path}' is a directory, and a directory is not yet moved into \
-             another directory"
-        )));
+    let is_dir = crate::mft_io::record_flags(&file_record_bytes) & MFT_FLAG_DIRECTORY != 0;
+    if is_dir {
+        // A directory below itself would detach its whole subtree from the root:
+        // refuse the cycle before anything is written.
+        let mut ancestor = new_parent;
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            if ancestor == file_rec {
+                return Err(Error::invalid(format!(
+                    "move: '{old_path}' cannot move into '{new_parent_path}', which is \
+                     itself or below it"
+                )));
+            }
+            if ancestor == crate::read::ROOT_RECORD_NUMBER {
+                break;
+            }
+            if !seen.insert(ancestor) {
+                return Err(Error::io(format!(
+                    "move: the parents of '{new_parent_path}' form a cycle at record \
+                     {ancestor}"
+                )));
+            }
+            ancestor = crate::read::read_parent_record(io, ancestor)?;
+        }
     }
     // A long name Windows gave an 8.3 alias is two $FILE_NAMEs, WIN32 and
     // DOS, both indexed in the old directory. Moving one would leave the
@@ -13758,7 +13778,7 @@ mod tests {
                 ("/a/f", "/nowhere", "g", crate::error::Kind::NotFound),
                 ("/a/f", "/a/f", "g", crate::error::Kind::NotDirectory),
                 ("/a/f", "/b", "bad:name", crate::error::Kind::Invalid),
-                ("/a/d", "/b", "d", crate::error::Kind::Refused),
+                ("/a/d", "/a/d", "d", crate::error::Kind::Invalid),
                 ("/$MFT", "/b", "m", crate::error::Kind::Refused),
                 ("/a/f", "/$Extend", "g", crate::error::Kind::Refused),
             ] {
