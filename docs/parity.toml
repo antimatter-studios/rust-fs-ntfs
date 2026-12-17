@@ -262,9 +262,9 @@ owner = "#1397"
 evidence = [
   "`fsck.ntfs` / `fsck::check_io`: dirty flag, `$LogFile`, `$MFTMirr`",
   "`fsck.ntfs` / `fsck::check_io`: each base record's hard-link count",
-  "`fsck.ntfs` / `fsck::check_io`: indexes",
+  "`fsck.ntfs` / `fsck::check_io`: full index structure and ordering",
 ]
-note = "Indexes are not checked yet (Not supported on the features page)."
+note = "Full index structure and ordering is not checked yet (Not supported on the features page)."
 
 [[row]]
 capability = "Dry-run/copy/in-place repair plans, external journal, resume/cancel and final audit"

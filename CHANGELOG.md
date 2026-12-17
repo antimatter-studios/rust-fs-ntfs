@@ -5,6 +5,1389 @@ pull request; a release gathers them into a section here.
 
 ## [Unreleased]
 
+## [0.11.0] — 2026-12-17
+
+### Added
+
+- **A salvage plan can carry the file's name and times.** `NtfsAdapter::plan_metadata` returns the candidate's name and the base record's created, modified and accessed FILETIMEs, in decimal, for `Plan::metadata`. Times are left absent when zero, and when the record cannot be read, does not validate or has another sequence number than the candidate's (#1390).
+- **`FILE` records and `INDX` blocks can be carved from a volume with no `$MFT` map to trust.** `PrimitiveAPI::carve_file_records` looks for the signatures wherever a record or index block could start, in bounded calls that say where to go on, and reports unreadable byte ranges. Each candidate keeps its damage and says whether it lies in `$MFTMirr`'s slots. `reconstruct_relationships` reports competing slots, extension records and the state of their base, names and index entries with the state of the record and parent they refer to (stale sequence, not in use, missing, ambiguous), cross-linked clusters, runs past the volume, and disagreements with a given `$Bitmap`. The result is never marked complete (#1393).
+- **The layers salvage adapter carves records outside the live `$MFT`.**
+  `NtfsAdapter::find_candidates` finds a file record wherever its signature
+  starts on a 512-byte boundary of the scanned range: one the live `$MFT`
+  maps keeps its number, and one found anywhere else, such as an orphaned
+  copy in free space or a record a damaged `$MFT` no longer reaches, is
+  marked `carved` and numbered by its own header. When neither `$MFT` nor
+  `$MFTMirr` gives a map, every record is carved instead of the scan
+  finding nothing.
+- **Named streams are salvage candidates.** Each alternate data stream is a
+  candidate of its own, named `file:stream`, located at the attribute
+  holding its first extent, in the base record or in an extension record
+  the `$ATTRIBUTE_LIST` names; its walk joins every extension, and a torn
+  extension record makes it `Broken`. A candidate's detail names its
+  stream, its base record's offset and its extension records.
+- `NtfsVolume::streams` lists a file's `$DATA` streams with their sizes, and
+  `NtfsVolume::read_stream_at` reads one, following the `$ATTRIBUTE_LIST`.
+
+- `chore prove` runs every task the Linux CI jobs run (formatting, both clippy targets, the `$LogFile` decoder, the shell and PowerShell script tests, the unit, fixture-free, operation-sequence, readonly, Python ABI, interrupted-bootstrap, full-suite, integration, ASan, kernel and CLI tiers, the Darwin cross-build and semver) one after another, keeps going after a failure, and ends with a verdict naming each task and its log. A script test fails when a Linux CI command has no task in `prove`.
+
+- **Changing the EAs of a file whose `$EA` is split keeps its extents
+  true (#1058, part of #805).** A non-resident `$EA` whose run list was
+  split into extents across records could not be changed: the driver
+  refused an attribute split across records. The `$EA` is now rewritten
+  whole, as a split named stream is: every old extent's clusters are
+  freed, the extents no longer needed go with their list entries,
+  extension records left empty are freed, and the new `$EA` is split again
+  when its run list needs it. The 64 KiB cap on a file's EAs is unchanged.
+
+- **A `$LogFile` holding `UpdateRecordDataAllocation` redo is replayed**
+  (#137). Once a volume's file owners outnumber what `$Quota`'s `$Q` index
+  root holds, their entries move into index blocks, and NTFS logs each
+  charge to them as this operation. `fsck` and every read-write mount that
+  replays refused any log holding one. They now overwrite the entry's data
+  and leave the block's LSN where it was, as Windows does. A volume Windows
+  left mid-write with 48 owners, new in `test-disks/`, replays to what
+  Windows' own restart produced from it.
+- **The `$LogFile` capture's `mix: views` gives every file one of 48
+  owners**, so `$Q` outgrows its root and captures hold
+  `UpdateRecordDataAllocation` (#137).
+
+- A directory grows past 64 index blocks: its resident `$Bitmap:$I30` lengthens while the MFT record has room (#1398).
+
+- A malformed security descriptor names the damaged part: `security_descriptor::DecodeError` carries `component` and `ace_index`, and `fs_ntfs_sd_error_t` carries `component` (`FS_NTFS_SD_IN_*`) and `ace_index` (#1399).
+
+- C ABI `fs_ntfs_sd_parse` and `fs_ntfs_sd_ace` decode a caller-held self-relative security descriptor into offsets over the same buffer, with ACL states, ACEs in stored order and a located error for malformed input (#1399).
+- `security_descriptor::Ace::fields` decodes basic, object, audit and callback ACE layouts and keeps callback application data as raw bytes (#1399).
+
+- **`fs.ntfs export --recursive` copies a directory tree out of the
+  image.** It goes through the shared bounded tree transfer: each file is
+  read a chunk at a time (a compressed one, one compression unit at a time),
+  published only when complete, and reported. `--max-depth` bounds the walk,
+  reparse points are reported and never followed, and an encrypted file is
+  refused by name while its siblings continue.
+- **`fs.ntfs export --verify`** reads each staged file back and checks its
+  length and SHA-256 before publishing it.
+- **`fs.ntfs import --recursive` imports a local directory tree.**
+  Directories merge, and each file is staged, synced and renamed like a
+  single import. A refused or failed item, such as a name Windows cannot
+  hold or an existing name spelled differently, leaves its siblings
+  imported and nothing of its own. `--preserve=times` sets each file's
+  times. `--recursive` with `--verify` or stdin is refused by name.
+
+- **`fs.ntfs import --preserve=times` keeps the source's times.** The
+  modification and access times are written into the staged file before it
+  is renamed, so PATH appears with them. `--preserve=links`, `sparse` and
+  `xattrs` are refused with exit 3, by name, before the image is written;
+  `--preserve=times` with stdin is a usage error. `fs.ntfs export` accepts
+  `--preserve` too, and refuses every value with exit 3, since it keeps no
+  metadata yet.
+
+- `fs.ntfs write --atomic` exits 3 without reading stdin or changing the image. The driver cannot replace a file in one step because it does not log its own changes in `$LogFile`. Plain `write` still overwrites in place.
+
+- The read-only NTFS checker reports directory entries missing a matching `$FILE_NAME` and file names missing from their parent directory index, including hard links stored in extension records. (#1506)
+
+- **A resident metadata change can be recorded in `$LogFile` as NTFS
+  records it (part of #581).** `logfile_write::append_resident_update`
+  appends an `UpdateResidentValue` record, holding the new bytes and the
+  old, and the `ForgetTransaction` that ends its transaction, after the
+  last record of an LFS 2.x log, in memory, and returns the LSN the changed
+  MFT record must carry. Both records are encoded exactly as Windows
+  encodes them. The write path does not use it yet, and it refuses an LFS
+  1.x log, a log marked clean, a log in which `$MFT`'s `$DATA` is not open,
+  a record that crosses a log page and a log that would wrap.
+
+- **A file moves into another directory (part of #600).** `write::move_to`
+  and `fs.ntfs mv` move a regular file into another directory, under its
+  own name or a new one, into and out of directories whose index lives in
+  INDX blocks, and one name of a hard-linked file while its other names
+  stay. The new name is added before the old one goes, so a move cut short
+  leaves the file with both names and a link count of two, never with no
+  name. A directory, and a file with a separate DOS 8.3 name, are still
+  refused before anything is written.
+
+- **A read-only Python ctypes client reads volume information through the
+  C ABI** (#604). `python/fs_ntfs_volume_info.py` loads a shared library from
+  an explicit absolute path, declares the argument and return types of
+  `fs_ntfs_mount`, `fs_ntfs_umount`, `fs_ntfs_get_volume_info_v2`,
+  `fs_ntfs_last_errno` and `fs_ntfs_last_error`, and mirrors
+  `fs_ntfs_volume_info_v2_t`. A volume is a context manager whose `close()`
+  is idempotent; use after close, an embedded NUL in the image path and C
+  ABI failures each raise a named error. `cargo rustc --release --lib
+  --crate-type cdylib` builds the shared library without changing the
+  crate's declared staticlib and rlib outputs. CI compiles a C probe that
+  reports the compiler's own `offsetof` and `sizeof` and the values a C
+  caller reads, and requires the Python client to agree with both on a
+  Windows-recovered fixture.
+- **The Python client lists directories read-only through the C ABI**
+  (#604). `Volume.open_dir` returns a context-managed iterator over
+  `fs_ntfs_dir_open`, `fs_ntfs_dir_next`, `fs_ntfs_dir_skipped` and
+  `fs_ntfs_dir_close` that copies each borrowed `fs_ntfs_dirent_t` before
+  the next call, bounds `name_len` by the name buffer, refuses an embedded
+  NUL, raises on a non-zero errno, and refuses use after close; closing a
+  volume closes its open iterators first. `Volume.list_dir` raises
+  `IncompleteListingError` when the library reports skipped index entries
+  rather than returning a partial listing as complete. CI compiles an
+  independent C caller and requires the Python names, types and record
+  numbers to match it on the same fixture. A Windows producer now captures
+  controlled ASCII, Unicode and empty directory listings, unchanged native
+  file IDs and native FILE records on that same image. The consumer checks
+  both Python and C against the image-hash and exact-head-bound record,
+  validates the full-reference-to-ordinal bridge against Windows bytes,
+  and requires zero skipped tests and index entries. Exact-head native
+  and full-suite green evidence remains outstanding.
+
+- `fs.ntfs acl show` decodes ACCESS_ALLOWED and ACCESS_DENIED ACEs: the numeric `mask`, its documented rights by exact Windows constant name, the `unknown_mask` bits no name covers, and the trustee `sid`. Every other ACE type reports those fields as null and keeps its raw bytes; no effective access is computed.
+
+- `fs.ntfs acl show PATH` reports a file's persisted security descriptor as JSON: owner and group SIDs, raw control bits, and each ACL with an explicit absent, null, empty or present state and its ACEs in on-disk order with raw type, flags and bytes, unknown ACE types included. It is read-only and evaluates no access.
+
+- `fs.ntfs TARGET acl catalog [--id ID] [--jsonl]` lists every copy in
+  `$Secure:$SDS` in stream order, read-only. Each copy is reported with:
+  - its physical offset and the logical offset its header claims;
+  - its security id, size, and stored and computed hash, with whether each
+    verifies;
+  - for a primary, whether its mirror 256 KiB on is the same, different or
+    missing;
+  - its descriptor, decoded as `acl show` decodes one.
+
+  `--id` keeps one security id's copies, and `--jsonl` prints one compact
+  object a line. A malformed entry ends the walk: the copies before it are
+  printed, and the command exits 1 naming its offset (#606).
+
+- A bounded, allocation-free Rust view decodes self-relative security descriptor headers and optional owner/group SIDs, retaining every control bit, the full 48-bit SID authority and the original bytes. ACL and ACE lengths are validated against their declared bounds, with ordered ACE types, flags and raw payloads preserved. ACE semantics and authorization remain outside this API.
+
+- `fs_ntfs_read_security_descriptor(image, path, out_buf, out_buf_len,
+  out_len)` reads a file's stored security descriptor through the C ABI.
+  It is the file's own `$SECURITY_DESCRIPTOR`, else the `$Secure:$SDS` copy
+  its security id names: a verified primary, else its verified mirror,
+  never an unverified copy. It follows `fs_ntfs_read_reparse_point`'s size
+  query: 1 copied, 2 the buffer is too small and nothing is written, -1 an
+  error. `sds::file_descriptor` and `sds::file_descriptor_io` are the
+  Rust side, and `fs.ntfs acl show` now reads through them (#606).
+
+- `sds::catalog` walks a `$Secure:$SDS` stream copy by copy, allocating
+  nothing. Each copy is reported with:
+  - its physical and logical offset, security id and unpadded size;
+  - its stored and computed hash, and whether it is a primary or a mirror.
+
+  The walk follows the 256 KiB primary and mirror regions. After a region's
+  last entry the rest must be zero padding. A truncated entry, a size below
+  the header, an entry crossing its region and bytes that are not padding
+  are each a located error that ends the walk. `sds::find_descriptor`
+  returns a verified primary, else its verified mirror, and refuses when
+  neither verifies; `sds::mirror_state` compares a primary with its
+  mirror (#606).
+
+- `logfile_replay::walk_records` walks `$LogFile` records in LSN order,
+  read-only. By default it starts where replay's analysis does, at the
+  in-use client's checkpoint start; otherwise from a given LSN. Each
+  record comes with its header view, its byte offset and the next LSN, read
+  through replay's own page model. The walk is bounded by a record count
+  and a per-record byte budget. A record that cannot be read ends it with
+  the reason named and everything before it kept; an LFS 1.x log is
+  refused as lookup refuses it (#607).
+
+- A bounded internal scanner reports complete directory-index allocation slack entries with their offsets, names, and unverified references.
+
+- **`mft_inventory::inventory_batch_io` lists in-use MFT records in bounded,
+  resumable batches (#609).** Each call examines at most the requested
+  number of slots, unused ones included, returns each record's full file
+  reference with its sequence number, and returns the first slot it did not
+  read as an explicit cursor. A zero bound, a cursor past the table, a
+  `$MFT` length that is not a whole number of records, and a table larger
+  than a 48-bit reference can name are refused. Nothing is written.
+- **`mft_inventory::inventory_batch_cancellable_io` stops a batch when its
+  caller cancels (#609).** It asks before the first metadata read and before
+  each record read, and reports `InventoryOutcome::Interrupted` with the
+  first unread slot and any records already read, so an interrupted batch
+  cannot be mistaken for a finished table and resumes with nothing lost or
+  repeated.
+
+- **`fs.ntfs <target> inventory --max-slots N [--cursor SLOT]` prints one
+  bounded, read-only MFT batch as JSON Lines (#609).** Each in-use record is
+  a `record` line with its sequence number and its file and base-record
+  references as decimal strings, so 64-bit values survive any JSON reader;
+  each record that failed its fixup check is a `damaged` line; a final
+  `batch` line reports slots examined, unused slots, `finished`, and the
+  `next_cursor` that resumes the table. The bound counts unused slots, and
+  successive batches are not an atomic view of a changing volume.
+- **Ctrl-C or SIGTERM interrupts an inventory batch cleanly (#609).** The
+  batch stops before its next record read, prints the records already read,
+  and ends with a `batch` line carrying `"interrupted": true`,
+  `"finished": false` and the first unread slot as `next_cursor`, so
+  resuming from it neither loses nor repeats a record.
+
+- A saved change-journal cursor is admitted against `USN_JOURNAL_DATA_V0` with its full 64-bit journal identity, and a reset journal, purged records, a cursor past `NextUsn` and contradictory journal bounds each report their own state instead of an empty batch (#609).
+
+- **An image's change journal reads offline (#609).** `usn_image::journal_state_io`
+  reports whether a volume has a change journal -- absent, being deleted, or
+  active -- and an active journal's ID, `FirstUsn`, `NextUsn`,
+  `LowestValidUsn`, maximum size and allocation delta from `$UsnJrnl:$Max`
+  and `$J`, with no Windows API. `usn_image::read_records_io` reads a bounded
+  batch of `USN_RECORD_V2` records from a saved cursor and returns the
+  cursor of the first record it did not read; a cursor the journal can no
+  longer answer is refused with the reason, never answered with an empty
+  batch.
+
+- **`usn::decode_usn_record_v2` decodes one change-journal record from
+  Microsoft's documented `USN_RECORD_V2` layout (#609).** It keeps the full
+  64-bit file and parent references, all 32 reason bits and the UTF-16 name,
+  reads nothing past `RecordLength` or the buffer, and refuses a version
+  other than 2.0, a truncated buffer, a record shorter than its header and a
+  name outside the record. `usn::decode_usn_records_v2` decodes consecutive
+  records up to a caller's bound and returns where it stopped. The Windows CI
+  job captures real records with `FSCTL_READ_USN_JOURNAL` and checks the
+  decoded file reference against `fsutil file queryfileid`.
+
+- **An EA set too large for a resident `$EA` is stored non-resident, as
+  Windows stores it (#661, part of #480).** A 2000-byte EA on 1 KiB records
+  was refused, although a file's EAs may total 64 KiB. `$EA` now goes into
+  clusters when no record holds it resident, through the file's
+  `$ATTRIBUTE_LIST` where it has one, and stays there as the set is
+  rewritten; removing every EA gives the clusters back. A set over 64 KiB
+  is still refused, with nothing written.
+
+- **Unlinking one of several names of a file that has an `$ATTRIBUTE_LIST`
+  takes the name out through the list (#778, part of #662).** It was refused
+  with "unlink a hard link: the record carries an $ATTRIBUTE_LIST". The
+  `$FILE_NAME` is now found in whichever record holds it, base or extension,
+  as Windows lays them out, and removed with its list entry; an extension
+  record it leaves empty is freed, and the base record counts one link fewer.
+
+- **A hard link whose `$FILE_NAME` the base record cannot hold is added
+  through the file's `$ATTRIBUTE_LIST` (#779, part of #662).** `link` used to
+  put the new name in the base record alone, so it was refused once that
+  record was full or carried a list. The name now goes wherever the list
+  puts it, base or extension record, as Windows lays names out, with its
+  list entry; a file with no list whose base record is full is given one.
+
+- **A whole rewrite of the unnamed `$DATA` of a file that has an
+  `$ATTRIBUTE_LIST` goes through the list (#788, part of #663).** A file
+  Windows made with its unnamed `$DATA` in an extension record was refused
+  with "unnamed $DATA attribute not found", and the stream of a listed file
+  was only ever written in the base record. `write_file_contents` now writes
+  it where the list keeps it, resident while it fits a record and otherwise
+  in new clusters, moving it only when its record cannot hold it; a base
+  record too full for even the stream's non-resident form gains a list.
+
+- **A partial write to the unnamed `$DATA` of a file that has an
+  `$ATTRIBUTE_LIST` goes through the list (#789, part of #663).**
+  `write_at` on a file Windows made with its unnamed `$DATA` in an
+  extension record was refused with "unnamed $DATA attribute not found",
+  and on any listed file it edited the base record alone. It now reads the
+  stream through the list and writes it where the list keeps it, into the
+  middle or past the end, resident or in clusters, moving it only when its
+  record cannot hold it.
+
+- **A truncate of the unnamed `$DATA` of a file that has an
+  `$ATTRIBUTE_LIST` goes through the list (#790, part of #663).**
+  `truncate` on a file Windows made with its unnamed `$DATA` in an
+  extension record was refused with "unnamed $DATA attribute not found",
+  and on any listed file it resized the stream in the base record alone.
+  It now reads the stream through the list, cuts it short or extends it
+  with zeros, and writes it where the list keeps it, resident or in
+  clusters, freeing the clusters past the new end once nothing names them.
+
+- **A write through a file's `$ATTRIBUTE_LIST` takes several runs when no
+  free run holds the stream (#798, part of #664).** The unnamed `$DATA`
+  and the named streams of a listed file went into clusters as one run, so
+  on fragmented free space, where every free run was shorter than the
+  stream, the write was refused with "no contiguous free run" however much
+  space the volume had. As Windows does, the stream is now placed in as
+  many runs as it takes, while its mapping pairs still fit one MFT record.
+
+- **A run list too long for one MFT record is split into extents named in
+  the `$ATTRIBUTE_LIST` (#799, part of #664).** A stream written through a
+  file's `$ATTRIBUTE_LIST` onto fragmented free space takes a run per hole,
+  and once its mapping pairs outgrew one MFT record the write was refused.
+  As Windows does, the run list is now split into extents with ascending
+  starting VCNs, each in an extension record with its own lowest and
+  highest VCN and its own list entry, the first carrying the stream's
+  sizes.
+
+- **Growing, partly writing and truncating a split unnamed `$DATA` keep its
+  extents true (#800, part of #664).** A stream whose run list was split
+  into extents across records could not be rewritten, written at an offset
+  or truncated: the driver refused an attribute split across records. The
+  stream is now rewritten whole: every old extent's clusters are freed,
+  the extents no longer needed go with their list entries, extension
+  records left empty are freed, and the new stream is split again when its
+  run list needs it.
+
+- **Rewriting a split named stream keeps its extents true (#805, part of
+  #664).** A named stream whose run list was split into extents across
+  records could not be rewritten: the driver refused an attribute split
+  across records. The stream is now rewritten whole, as a split unnamed
+  `$DATA` is: every old extent's clusters are freed, the extents no longer
+  needed go with their list entries, extension records left empty are
+  freed, and the new stream is split again when its run list needs it.
+
+- **A reparse point set on a file that has an `$ATTRIBUTE_LIST`, or whose base
+  record has no room for it, goes through the list (#808, part of #665).** It
+  was refused with "the record carries an $ATTRIBUTE_LIST" or "exceeds record
+  capacity". The `$REPARSE_POINT` now stays where it is while its record holds
+  it and goes to an extension record, with its list entry, when it does not;
+  removing it takes the entry out. The reparse bit in `$STANDARD_INFORMATION`
+  and the `$Extend\$Reparse:$R` entry follow as before.
+
+- **An object id set on a file that has an `$ATTRIBUTE_LIST`, or whose base
+  record has no room for it, goes through the list (#809, part of #665).** It
+  was refused with "the record carries an $ATTRIBUTE_LIST" or "exceeds record
+  capacity". The `$OBJECT_ID` now stays where it is while its record holds it
+  and goes to an extension record, with its list entry, when it does not;
+  removing it takes the entry out. The `$Extend\$ObjId:$O` entry follows as
+  before.
+
+- **`fsck.ntfs --apply PLAN --in-place --resume --journal FILE` resumes a stopped in-place repair (#963).** FILE is the journal the stopped apply left: units it marks applied are skipped, the open unit is redone and the rest are applied, through the library's `resume_in_place`, which checks the journal against the plan and the volume before writing. `--resume` naming a journal that does not exist, or the volume itself, exits with the usage status and writes nothing. Without `--resume` an existing journal is still refused.
+
+- **`fsck.ntfs --apply PLAN --in-place --journal FILE` reports progress and stops on SIGINT at a unit boundary (#964).** While it applies, and while `--resume` continues, each unit marked applied prints a `progress: U of N units, B of T bytes` line on stderr. A SIGINT is seen before the next unit begins, so the unit in hand is finished first; the apply then names the units applied and exits with fsck(8)'s operational status (8), leaving a journal that `--resume` finishes.
+
+- **`fsck.ntfs --apply PLAN --in-place --journal FILE` also stops at a unit boundary on SIGTERM (#967).** SIGTERM, what a service manager, a shutdown or `timeout` sends, is handled as SIGINT is: the apply, or a `--resume`, finishes the unit in hand, names the units applied and exits with fsck(8)'s operational status (8), leaving a journal that `--resume` finishes.
+
+- **A security descriptor taken apart rebuilds byte for byte (part of #1586, ACCESS-01).** `security_descriptor::DescriptorParts` holds the header and raw control, owner and group SIDs, each ACL's header, padding and ACEs in stored order, and each ACE's decoded fields or exact opaque payload. `encode` preserves stored order, shared offsets, gaps and the single tail beyond every stored component. Absent, null and empty ACLs stay distinct. Components that overlap at different offsets rebuild in canonical order. Windows reads the same SDDL from twelve rebuilt descriptors and reads an edited mask as the edit. The Windows oracle also checks that the bytes beyond the native descriptor length survive as one tail.
+
+- **A named stream that its file's base record cannot hold goes to an
+  extension record named in an `$ATTRIBUTE_LIST`, as Windows does (#480).**
+  A third or fourth stream on a full 1 KiB record was refused with "no room
+  for new attribute". The file is now given a list naming every attribute,
+  its named streams move to extension records, and the list goes to
+  clusters once the base record cannot hold it. The named streams of a
+  file that already has a list, whichever implementation made it, are
+  written, rewritten and deleted through it, and an extension record left
+  empty is freed. Any other attribute added to or removed from
+  such a file is still refused, and so is a stream that a directory's
+  record cannot hold.
+- **`rust-ntfs stream` writes or deletes one of a file's named streams.**
+
+- **An EA that its file's base record cannot hold, or one written to a file
+  that has an `$ATTRIBUTE_LIST`, goes through the list, as Windows does
+  (#660, part of #480).** An EA on a full 1 KiB record was refused with
+  "exceeds record capacity", and any EA on a file with a list was refused
+  outright. The file is now given a list when it has none, and `$EA` and
+  `$EA_INFORMATION` are written, rewritten and removed wherever the list
+  puts them; listing a file's EAs follows the list. An EA set too large for
+  any record is still refused, and so are the EAs of a directory whose
+  record cannot hold them.
+- **`rust-ntfs ea` sets or removes one of a file's extended attributes.**
+
+- **An EA a directory's base record cannot hold goes through an
+  `$ATTRIBUTE_LIST` (#814, part of #666).** It was refused with "exceeds
+  record capacity", and a directory that already had a list refused it with
+  "is a directory, whose attributes this driver does not move between
+  records". A directory now takes the list as a file does: `$EA` and
+  `$EA_INFORMATION` go to an extension record, its `$INDEX_ROOT` and
+  `$FILE_NAME` stay in the base record, and names added and removed
+  afterwards leave the list true. Removing such a directory frees its
+  extension records and the clusters they map with its base record.
+
+- Removing names from a directory with an `$ATTRIBUTE_LIST` keeps index attributes and their list entries true, including an extension-hosted bitmap, and returns index storage when the remaining names fit in `$INDEX_ROOT` (#817).
+
+- A directory with an `$ATTRIBUTE_LIST` can outgrow its resident index
+  (#816, part of #666). Root growth moves named streams and EAs out first;
+  promotion places `$INDEX_ALLOCATION` and `$BITMAP` through the list,
+  in the base record while they fit and in extension records otherwise.
+  Independent directory enumeration and fsck cover resident and nonresident
+  lists, extension placement, and subsequent INDX splits. The Windows
+  directory-stream scenario now grows the index before chkdsk grades it.
+
+- **A reparse point on a directory goes through its `$ATTRIBUTE_LIST`
+  (#1212).** Setting or removing one on a directory that already has a
+  list, or setting one too large for the directory's base record, now
+  takes the list path a file takes, with the directory's index left in its
+  base record. Both were refused before.
+
+- **Named streams on a full directory record use its `$ATTRIBUTE_LIST`
+  (#815, part of #666).** Streams spill into extension records while the
+  directory's index stays in its base record. The directory support added
+  for EAs also enables this path; regression checks now require every
+  stream to read back through the independent `ntfs` crate and the
+  directory's entries to remain intact.
+
+- **Cluster allocation rebuilt from the file records.** `PrimitiveAPI::derive_allocation(map, cluster_count)` walks every record an `MftMap` covers, skipping those `$MFT`'s own `$BITMAP` marks free, and claims every cluster of every non-resident attribute of every in-use record, base and extension, the metafiles and `$BadClus:$Bad` included, as chkdsk rebuilds `$Bitmap`. `DerivedAllocation` gives the claimed cluster ranges, the records that could not be read (count and ranges), records read only in part, runs past the volume, and whether the result is complete. A map from `read_mft_map_from_mirror` walks a volume whose record 0 is lost (#1388).
+
+- **Change journal and `$LogFile` evidence from a read-only device.** `evidence::usn_journal_state`, `read_usn_records`, `logfile_state`, `read_logfile` and `walk_logfile` take an `fs_core::BlockRead`, which has no write, where the existing entry points needed a `BlockIo`. `evidence::replay_logfile_in_memory` runs the same Windows-compatible replay `fsck` writes, with every write held in memory, and returns a `ReplayedVolume`: a `BlockRead` showing the volume as the replay leaves it, which `Volume::open` reads like the recovered volume, with the report and the byte ranges the replay changed. The device is never written (#1318, #1307).
+
+- **Salvage reads follow a record's `$ATTRIBUTE_LIST` and decode LZNT1.** `PrimitiveAPI::read_mft_map` reads where the file records are from `$MFT`'s own record (following its attribute list when it has one), and `MftMap::contiguous` states the hypothesis when that record is lost. `read_mapped_record` reads a record by number, `resolve_salvage_record` returns every attribute a base record's list names from whichever extension record holds it, with `streams()`, `stream(name)` and `file_names()` across all of them, and `read_resolved_stream_at` reads a joined stream, decoding LZNT1 units. An extension record that is missing, torn, free, or names another base record leaves the streams it held a part of incomplete, and an incomplete stream is refused naming why, never read short; an undecodable compression unit is an error, never zeros; encrypted streams are refused (#1379).
+
+- **NTFS through rust-fs-core's three API layers.** `fs_ntfs::layers::NtfsVolume` implements rust-fs-core 0.5's `VolumeAPI` and `OpenVolume` (the boot sector, its backup, geometry, health from the dirty flag and `$LogFile`, and a salvage open from the backup boot sector when the primary is gone), `PrimitiveAPI` with the on-disk structures (boot sectors, `$MFT`, `$MFTMirr`, `$LogFile`, `$Bitmap`, the root) and `NtfsAdapter` as its `SalvageAdapter`, and `FileAPI` by record and sequence number. The adapter's candidates are file records, live and deleted; a walk places each run at its file offset, with uninitialized bytes flagged, LZNT1 units as encoded extents and resident values in the record as stored; the tree's parent claims are every hard-link name. `NtfsAdapter::from_source` builds the adapter from whichever boot sector validates (#1385).
+
+- **Volumes on 4096-byte sectors with 1024-byte file records are read.** Windows formats a disk presenting 4096-byte sectors this way by default and keeps one update sequence word per 512 bytes of each record and index block. The boot sector is no longer refused for a record smaller than its sector, and the fixup reader takes the stride from each record's own array, the sector or 512 bytes, so every stride's tail is still checked. `PrimitiveAPI` inspects such records too (#1384).
+
+- Directory-index slack candidates retain both device and index-stream byte offsets, including candidates read from fragmented allocation blocks (#1224).
+
+- `fs.ntfs TARGET export PATH DEST [--replace]` copies an uncompressed regular
+  file through core's shared bounded transfer, with SHA-256 reporting, stdout,
+  existing-name refusal and complete-file publication (#832). Directories,
+  reparse points and transformed streams are refused; recursive export is
+  tracked separately in #833.
+
+- `fs.ntfs export` copies an LZNT1-compressed file, decompressing one
+  compression unit at a time so memory stays bounded by one unit plus the
+  transfer's chunk; ranged reads of a compressed stream no longer
+  decompress the whole stream (#835). Encrypted (EFS) streams stay refused.
+
+- **`mkfs.ntfs --dry-run` reports the format plan.** The JSON report carries a `plan` object: bytes per sector, sectors per cluster, cluster, record and index block sizes, total sectors and clusters, where `$MFT`, `$MFTMirr` and `$LogFile` go, and the label and serial. A format reports the plan it applied, the same one a dry run with the same flags reports. Library users get it from `fs_ntfs::mkfs::plan_format`, and `format_with_plan` writes exactly the plan given.
+
+- **The checker reports an `$ATTRIBUTE_LIST` entry naming a record that is
+  not the file's extension.** `fsck::check_io` now reads every base
+  record's list and reports a `BadAttributeList` (`bad_attribute_list` in
+  `fs.ntfs fsck --json`) for an entry naming a record `$MFT`'s bitmap marks
+  free, whose header is not in use, whose sequence number is not the
+  entry's, or whose base reference names another file (#820).
+
+- `fsck::check_io` reports an `$ATTRIBUTE_LIST` that lists itself, naming
+  the base file record and entry offset even when the entry identifies the
+  list attribute correctly. Checking remains read-only (#1040, part of #823).
+
+- `fsck::check_io` reports each `$ATTRIBUTE_LIST` entry whose named record holds no attribute matching its type, exact name, lowest VCN and instance, naming the base record, entry offset, target record and expected attribute identity, without writing to the volume (#821, part of #667).
+
+- `fsck::check_io` reports descending attribute type codes in an
+  `$ATTRIBUTE_LIST`, naming the base file record, offending entry offset,
+  and both type codes. Checking remains read-only (#1043, part of #1041).
+
+- **`fsck.ntfs --dry-run --plan FILE` saves the repair plan to an external file (#906).** The dry run's plan is written through `repair_plan::save_plan` to FILE, bound to the volume's size and serial number, for `--apply` to load; the volume is opened read-only and the exit status is `-n`'s. FILE naming the volume itself (by path, or the same device and inode), FILE naming a file that exists, and `--plan` without `--dry-run` are each refused with a message naming the reason, before the volume is opened and with nothing written. A plan the repair refuses saves no file and exits 8.
+
+- **The checker reports a hard-link count its file's names do not make
+  (#583).** `fsck::check_io` and `fsck.ntfs` now compare each base
+  record's hard-link count with the `$FILE_NAME` attributes it holds,
+  every one but a DOS short name, and report a `LinkCountDrift`
+  (`link_count_drift` in the JSON report) when they differ. A file with
+  an `$ATTRIBUTE_LIST`, whose names may sit in extension records, is not
+  compared yet.
+
+- **The checker reports a file whose quota charge drifted.** On a volume
+  tracking quotas, `check_io` (and `fs.ntfs fsck`) compares each charged
+  file's own charge in `$STANDARD_INFORMATION` with what its allocation
+  costs (its MFT record plus each non-resident `$DATA` stream's allocated
+  size), and reports every file that differs as `QuotaChargeDrift`
+  (`quota_charge_drift` in the CLI's JSON), naming the record and both
+  numbers. Directories, files with an `$ATTRIBUTE_LIST`, and sparse or
+  compressed streams are not compared yet.
+
+- **The checker reports quota accounting drift.** On a volume tracking
+  quotas, `check_io` (and `fs.ntfs fsck`) sums what each owner's files are
+  charged in their `$STANDARD_INFORMATION` and compares it with the owner's
+  usage in `$Extend\$Quota:$Q`, reporting every owner whose usage differs as
+  `QuotaUsageDrift` (`quota_usage_drift` in the CLI's JSON), with the owner
+  id and both numbers. A volume with tracking off is not checked, and a
+  `$Q` that cannot be read is reported as `QuotaUnreadable`.
+
+- `fsck::check_io` reports every extension attribute that its base record's
+`$ATTRIBUTE_LIST` does not name by record reference, type, exact UTF-16 name,
+lowest VCN and instance, including extensions omitted from the list entirely.
+Findings identify the base record, extension record and attribute without
+writing to the volume (#822, part of #667).
+
+- `fs.ntfs TARGET import SRC PATH [--verify]` imports one regular local file,
+  or stdin, through core's shared bounded transfer into a staging name beside
+  PATH and renames it to PATH only when complete (#842). An existing PATH is
+  refused and `--replace` exits 3; tree import is tracked in #843. Stdin is spooled beside TARGET while it
+  is read, and the spool is removed on every return.
+
+- **`fs.ntfs ln TARGET PATH` adds a hard link, and `ln -s` makes a symbolic
+  link.** A hard link gives the file at TARGET a further name in any
+  directory; a symbolic link's target is the text as given, relative, from
+  the volume's root or a drive path, through the library's `link` and
+  `create_symlink`. A directory is given no second name, a file no more
+  than the 1024 Windows allows, and a name already at PATH, compared as
+  Windows compares names, is refused. Every refusal is decided on a
+  read-only open, with the edit rehearsed in full, so a refused command
+  leaves the image byte-identical. Windows reads every file through each of
+  its names, lists them with `fsutil hardlink list`, follows each symbolic
+  link to its target and finds the volume clean with `chkdsk` (#646).
+
+- Read-only, bounded `$LogFile` record lookup by LSN reuses replay's page fixups, tail-copy selection and continuation handling. Captured Windows restart LSNs grade record identity; full-field independent decoding remains outstanding (#607, #620).
+- The $LogFile comparisons read four pinned Windows checkpoint captures, so a commit gets the same verdict on every run; a daily workflow takes fresh captures and runs the same comparisons over them without gating merges (#620).
+
+- **`fs.ntfs ls --recursive PATH` (`-R`) walks a tree within stated bounds.**
+  Entries add the volume-root path and depth, in deterministic byte-sorted
+  depth-first order. Symlinks and junctions are listed without following
+  any reparse point, hard links retain every name, and repeated directory
+  records are marked `revisited`. The default depth is 64 and entry limit
+  100000; exact fits succeed, while overflow or an unreadable directory
+  keeps the partial report and exits 1. Windows supplies the independent
+  recursive enumeration and file identities (#644).
+
+- **`$MFTMirr` is a salvage source.** `BootParams` gains `mft_mirror_lcn` (boot sector offset 0x38), `mft_mirror_offset()` and `mft_mirror_records()`. `PrimitiveAPI::read_mirror_record` reads one of `$MFT`'s first records from the mirror with the same fixup checks and damage reports as a `$MFT` read, and `read_mft_map_from_mirror` builds the map of where file records are from the mirror's copy of record 0, saying so in its limitations, for a volume whose own record 0 is damaged (#1386).
+
+- **`fs.ntfs mkdir --parents PATH` (`-p`) makes every missing directory on
+  the way to PATH.** A directory already at PATH, or at any step, is
+  success, and the report lists only what was made:
+  `{"path": ..., "created": [...]}`. Names are found as Windows finds them,
+  without regard to case, and `.` and `..` are read from the text of PATH as
+  Windows reads them. A file or a symbolic link on the way or at PATH, a
+  name Windows cannot address and a dirty volume are refused on a read-only
+  open, with the whole chain rehearsed through the library's `mkdir`, so a
+  refused command makes no part of the chain and leaves the image
+  byte-identical. Windows lists every directory made, spelled exactly so,
+  refuses the chains a file blocks as `fs.ntfs` does, and finds the volume
+  clean with `chkdsk` (#647).
+
+- **`fs.ntfs mv SOURCE PATH` renames a name within its directory.** PATH is
+  the new name itself, through the library's rename: the same length,
+  longer, shorter or case only, for a file or a directory. A move to another
+  directory answers `not implemented` (exit 3) rather than being attempted.
+  A name already at PATH, compared as Windows compares names, is refused,
+  never replaced. Every refusal is decided on a read-only open, with the
+  rename rehearsed in full, so a refused command leaves the image
+  byte-identical. Windows reads every renamed file back under its new name
+  and `chkdsk` finds the volume clean (#645).
+
+- **A directory whose `$Bitmap:$I30` is non-resident grows and shrinks.**
+  Windows moves the index bitmap out of a full directory record. Adding names
+  that need new index blocks, and removing names so blocks are freed, now
+  writes the bitmap in its own clusters instead of refusing with "growing a
+  non-resident `$Bitmap:$I30` is not supported". The new blocks are marked in
+  use before anything routes to them, and replaced blocks are freed only after
+  the routing has landed. A bitmap split over several records, or one that
+  would need more clusters than it has, is still refused unchanged.
+
+- **`fs_ntfs::quota` reads `$Extend\$Quota:$Q`.** `entries_io` returns each
+  owner's entry, with its usage, warning limit, hard limit and exceeded time,
+  and the quota control entry, whose `tracking_enabled` and
+  `enforcement_enabled` say whether the volume tracks and enforces quotas.
+
+- `fs.ntfs TARGET read --stream NAME PATH` reads one named data stream using
+  Windows case-insensitive name lookup, the existing chunked reader and
+  `-o FILE` atomic output. A missing stream fails without stdout; plain
+  `read` still reads unnamed data, and colon suffixes never select streams
+  (#758, part of #657).
+
+- **The C ABI repairs a volume in place, with progress and cancellation callbacks (#957).** `fs_ntfs_repair_apply_in_place` applies a saved plan file to a device through a new external journal, as `fsck.ntfs --apply PLAN --in-place --journal FILE` does, and `fs_ntfs_repair_resume_in_place` continues one from the journal it left. Both take an `fs_ntfs_repair_progress_fn`, told the units and bytes applied of the plan's total, and an `fs_ntfs_repair_cancel_fn`, asked before each unit begins whether to stop, over the library's `ApplyObserver`. A cancelled repair returns `FS_NTFS_REPAIR_CANCELLED` with every unit it began applied and its journal resumable. They are Unix only and behind the `plan-file` feature.
+
+- **`fsck.ntfs --apply PLAN --to TARGET` copy-repairs a volume into a new target (#910).** It loads the plan file and applies it through `repair_plan::copy_repair`: the volume is opened read-only and checked against the plan, and only then is TARGET created, the volume copied into it and the plan applied there. `--to` naming the volume itself (by path, or the same device and inode), `--to` naming a file that exists, `--apply` without `--to`, and `--apply` beside `-y`, `-p` or `--dry-run` are each refused with a message naming the reason, before anything is created.
+
+- **`fsck.ntfs --apply PLAN --in-place --journal FILE` repairs a volume in place through an external journal (#922).** FILE is checked with `repair_journal::check_journal_location`, the volume opened with `PathIo::open_exclusive` and checked against the plan with `repair_plan::check_plan_source`, and only then is FILE created and the plan applied through `repair_journal::apply_in_place`. In-place is never the default: `--in-place` without `--journal`, `--journal` without `--in-place`, `--in-place` beside `--to`, `--dry-run` or `-y`, a refused journal location, a volume another process holds and a volume the plan does not fit are each refused with a message naming the reason, before anything is created or written.
+
+- **An in-place repair writes each unit only after its preimage and redo are durable in the journal, and marks it applied only after reading it back (#919).** `repair_journal::apply_in_place` applies a plan to the device it was made from through an external journal: each unit is checked on the device, its intent record is appended, flushed and read back, its writes go to the device and are flushed and read back, and only then is its applied record appended and flushed. A device that reads a unit back different from its redo stops the apply, naming the unit and byte range, with that unit not marked applied. The result is byte for byte the target copy-repair makes from the same plan. It is behind the `plan-file` feature.
+
+- **An in-place repair reports its progress and is cancelled only at a unit boundary (#956).** `repair_journal::apply_in_place_observed` and `resume_in_place_observed` take an `ApplyObserver`, which is told the units and bytes applied of the plan's total before the first unit and after each unit is marked applied, and asked before each unit begins whether to stop. A stop asked for while a unit is being written is honoured once that unit is written, read back and marked applied, so the apply returns `InPlaceError::Cancelled` with no unit open and its journal always resumes. A stop asked for during the last unit finds nothing left to stop, and the apply returns `Ok`. `apply_in_place` and `resume_in_place` are the same calls with nobody watching. It is behind the `plan-file` feature.
+
+- **`fsck.ntfs --dry-run` reports every write a repair would make, and makes none (#709).** It opens the target read-only and runs the library's own repair over an overlay that records each write instead of making it, so the plan is the repair rather than a copy of it. The plan is a list of units, each the writes made between two flushes, each write by offset, length and the SHA-256 of the bytes before and after it; `--clear-dirty` plans that too. A repair the library refuses is refused by the dry run in the same words. The library entry point is `repair_plan::plan_fsck_io`, whose plan carries the before- and after-images themselves.
+
+- **An in-place repair refuses a journal location that is missing or on the device being repaired, before anything is written (#921).** `repair_journal::check_journal_location(journal, target)` refuses, naming the reason, a journal whose directory does not exist, a journal that is the target by path or as a hard link or symlink to it, a journal whose directory is on a filesystem the target device holds (its `st_dev` is the device's `st_rdev`), and a journal path where something already exists. Nothing is created at the journal path and nothing is written to the target either way.
+
+- **A repair journal read back reports which units an in-place apply marked applied and which it left open (#926).** `repair_journal::progress` reads a journal against its plan and returns the units marked applied and the unit whose intent has no applied record, the point a resume starts from. An intent record whose writes are not exactly its plan unit's is refused, naming the unit and write. It is behind the `plan-file` feature.
+
+- **A resumed in-place repair redoes a unit whose device write was torn in the middle (#928).** `repair_journal::resume_in_place` now redoes the open unit when a write's range holds part of its new bytes and part of its old ones, in any order, as a power cut during the write leaves it: a range counts as torn when every byte equals the same byte of the preimage or of what the unit leaves there. It is behind the `plan-file` feature.
+
+- **A stopped in-place repair resumes from its journal (#927).** `repair_journal::resume_in_place` continues an in-place apply on the same device and journal: units the journal marks applied are read back and skipped, never rewritten; the open unit is redone from its redo when each of its ranges holds its whole preimage or redo, without a second intent record; and every later unit is applied as before. A torn final record is dropped, and a journal holding no whole record starts again from its header. It is behind the `plan-file` feature.
+
+- **Repair journal records encode an append-only external journal (#918).** Behind `plan-file`, the record encoders bind a header to a plan and source, record each unit's preimages and redo, and mark applied units. The version 2 format verifies each frame's length before identifying a torn tail (#1251), then verifies the complete record's SHA-256 and ordering. The caller owns file placement, appending, torn-tail truncation, flushing and syncing; the encoders themselves provide no durability guarantee. See `docs/repair-journal-file.md`.
+
+- **An in-place repair opens its device exclusively, and a device another process holds is refused with nothing written (#920).** `block_io::PathIo::open_exclusive` opens a device or image read-write and holds an exclusive, non-blocking lock on it (`flock(LOCK_EX | LOCK_NB)` through `File::try_lock`) for as long as the handle lives; on Linux a block device is also opened with `O_EXCL`. A device another holder has locked is refused at once with an error saying it is held by another process. Only the in-place repair path of the standalone fsck CLI uses it; `open_rw` and `open_ro` are unchanged.
+
+- **Applying a repair plan re-checks every unit on the target immediately before writing it (#914).** `repair_plan::apply_plan_units`, and so `repair_plan::copy_repair`, checks each unit with `repair_plan::check_unit_on_device` at its turn; a unit whose ranges no longer hold their before-images stops the apply before it with `CopyRepairError::Target`, naming the unit, the write and its byte range, and every earlier unit stays written and flushed. It is behind the `plan-file` feature.
+
+- **A repair plan is applied by copy-repair, never writing its source (#909).** `repair_plan::copy_repair` opens the source read-only, checks it against the plan, and only then creates the target (refusing a path that already exists), copies the source into it and applies the plan's units there with `repair_plan::apply_plan_units`, which flushes after every unit and never inside one. A source the check refuses leaves no target behind; a failure once the target exists leaves it at its path, which is not a repaired volume. It is behind the `plan-file` feature.
+
+- **A repair plan saves to a file of its own and loads back only when intact (#905).** `repair_plan::save_plan` writes a plan as a versioned file bound to its source's size and boot-sector volume serial number, with the SHA-256 of every unit's before-image and a SHA-256 over the whole file; `repair_plan::load_plan` refuses a file that is truncated, longer than it says, of a newer format version, or changed anywhere, naming why. Both are behind the `plan-file` feature, which `cli` turns on. The format, and what a reader must refuse, is `docs/repair-plan-file.md`.
+
+- **A repair plan made for an in-place apply opens with units that set the dirty flag (#939).** `repair_plan::plan_in_place_io` plans what `plan_fsck_io` plans, preceded by the writes `fsck::set_dirty_io` makes -- `$Volume`'s flags, then its `$MFTMirr` copy -- each a unit of its own, flushed before the repair's first write; a volume whose flag is already set gains nothing. Because the flag is set by units of the plan, an in-place apply journals, checks and resumes them like any other, so a repair cut at any unit leaves a volume Windows checks at its next mount. `plan_fsck_io`, and so copy-repair, is unchanged.
+
+- **A loaded repair plan is checked against its source before it is applied (#908).** `repair_plan::check_plan_source` reads the source and refuses it when its size or boot-sector volume serial number is not the plan's, or when it does not hold a write's before-image at that write's turn (the source's bytes under the plan's earlier writes), naming the unit and write. Nothing is written. It is behind the `plan-file` feature.
+
+- **Applying a repair plan checks the written device's size and serial before the first unit (#915).** `repair_plan::apply_plan_units`, and so `repair_plan::copy_repair`, checks the target with the new `repair_plan::check_device_identity` before anything is written: a target whose size in bytes or boot-sector volume serial is not the plan's source's is refused with `CopyRepairError::Target`, naming the size or serial, and no unit reaches it. It is behind the `plan-file` feature.
+
+- **A repair plan unit is checked on the device about to receive it (#913).** `repair_plan::check_unit_on_device` reads the device as it stands at that unit's turn, the plan's earlier units already written, lays only the unit's own earlier writes over it, and refuses the unit when a write's range does not hold its before-image, naming the unit, the write and its byte range. Nothing is written. It is behind the `plan-file` feature.
+
+- **A read-only rescue scan archives what a failing source can still give.**
+  `fs_ntfs::rescue::scan` and `scan_to_path` copy every readable byte of a
+  source into a new, append-only external archive of CRC-32-checked records.
+  A bulk read that fails with a media error is retried one sector at a time,
+  so a bad sector costs only itself, and every unreadable span is recorded
+  explicitly with no payload rather than filled in. The source is never
+  written, an existing file is never taken as the archive, and each record is
+  flushed before the scan reads past it. The layout is in
+  `docs/rescue-archive.md`.
+
+- **`fs.ntfs SOURCE rescue ARCHIVE` runs the rescue scan from the command
+  line.** It creates a new rescue archive of the source, or with `--resume`
+  carries on an interrupted one after checking the archived sectors still
+  read the same. `--offset` rescues a partition inside a whole-disk source and
+  `--sector-size` sets the retry unit. The JSON report gives the bytes
+  archived, the unreadable bytes and spans, the split by metadata, allocated
+  and free space, and whether the archive is complete. The exit status is 0
+  for a complete archive, 5 when some spans are still unreadable, and 1 when
+  the rescue failed or was refused; an existing archive is refused without
+  `--resume`, with the source and the archive unchanged.
+
+- **An incomplete rescue export leaves the NTFS volume dirty.** When
+  `fs_ntfs::rescue::export_with` writes an image with missing spans, it sets
+  `VOLUME_IS_DIRTY` in the image's `$Volume` `$VOLUME_INFORMATION`, mirrored
+  into `$MFTMirr`, so Windows checks the volume before trusting it. The
+  report's `dirty_flag` and the error manifest say whether the flag was set;
+  a `$Volume` record lost to a missing span is never fabricated, and the
+  manifest says why the flag is not set. A complete export never touches the
+  flag.
+
+- **An incomplete rescue archive exports on explicit request.**
+  `fs_ntfs::rescue::export_with` with `ExportOptions { allow_incomplete:
+  true }` exports an archive that lacks some source bytes, writing every
+  missing span as zeros and checking it reads back as zeros. An error
+  manifest beside the image (`export_manifest_path`) lists each span by
+  byte offset and length, and lands before the image does. The report names
+  the spans and `is_complete()` is false. Without the request the archive is
+  refused as before, and an existing manifest is refused like an existing
+  image.
+
+- **A complete rescue archive exports to a new image, and an incomplete one
+  is refused.** `fs_ntfs::rescue::export_to_path` refuses an archive with any
+  source byte no data record holds, naming the first missing span, before
+  anything is created. Otherwise it writes a temporary file beside the
+  destination, flushes it, reads every data record's span back, and only
+  then renames it into place, reporting the image's byte count and SHA-256.
+  An existing destination is refused, and the archive is only read.
+
+- An incomplete rescue export's error manifest names, beside each missing
+  span, the MFT records whose bytes the span covers (`records=N,...`), and
+  `ExportReport::mft_records` reports them. A span outside the `$MFT`, or
+  any span when the `$MFT` record itself is missing, names no owner (#1145).
+
+- **A rescue archive reads back to its last whole record.**
+  `fs_ntfs::rescue::read_archive` checks the header and every record's
+  CRC-32 and returns the whole records with where each starts in the archive.
+  A record an interruption cut short at the end of the file is left out and
+  its bytes reported, so a resumed scan knows where to append; a whole record
+  with a bad checksum, kind, class or length is refused as damage, naming its
+  archive byte.
+
+- **An interrupted rescue scan resumes in place.** `fs_ntfs::rescue::resume`
+  cuts the torn trailing record from an archive and reads again only the
+  ranges no data record holds, including the spans the earlier pass recorded
+  as unreadable. A span that reads now gains a data record; the earlier
+  unreadable record stays as history, and no whole record is rewritten.
+
+- **Resuming a rescue archive refuses a source whose retained bytes changed.**
+  `fs_ntfs::rescue::resume` reads each archived data record's span from the
+  source again before it cuts or appends anything. A sector that still reads
+  and differs refuses the resume, naming that sector's offset, with the
+  archive unchanged; another NTFS volume is refused the same way. A sector
+  that no longer reads is not a difference.
+
+- **Free clusters can be retired into `$BadClus`.**
+  `fs_ntfs::repair_plan::plan_retire_clusters_io` plans the writes that map
+  each free cluster at its own LCN in `$BadClus:$Bad`, merged with the runs
+  already there, and mark it in use in `$Bitmap`; nothing is written to the
+  volume it is planned from, so copy-repair applies it to a new target. A
+  cluster `$BadClus` already maps plans nothing, and a cluster in use is
+  refused, since mapping it would cross-link the attribute that owns it.
+
+- **A salvaged record's names, times and own number are decoded by the driver.** `RecordEvidence` gains `record_number` (read only where the update sequence array starts after it, so the Linux ntfs3 driver's records report none), `file_names()`, `standard_information()`, `has_attribute_list()`, `volume_information()` and `volume_name()`, so a recovery caller no longer decodes `$FILE_NAME` and `$STANDARD_INFORMATION` itself. A name that overruns its attribute is skipped, and an unpaired surrogate is reported as an invalid name. `mft_io::parse_boot_sector` validates the geometry of a boot sector held in memory, such as a saved copy or the backup in the last sector (#1378).
+
+- **`fs.ntfs stat PATH` reports one path in full.** The record number,
+  type, link count, size, allocated bytes, a link's target, and the access,
+  modification, MFT change and creation times as seconds plus nanoseconds,
+  in the shape every `fs.<fs> stat` shares. NTFS's own fields are under
+  `ntfs`: the sequence number, the named attributes (unknown bits kept as
+  hex), the security ID, the reparse tag, the object ID, the counts of named
+  streams and EAs, and every `$FILE_NAME` with its parent, namespace and
+  four times. NTFS keeps no POSIX owner, so `uid` and `gid` are null. A
+  symlink or junction is reported rather than followed. Every field Windows
+  reports is checked against Windows itself on a volume it wrote (#642).
+
+- `fs.ntfs TARGET streams PATH` lists named data streams with their logical
+  and allocated sizes, residency, sparse and compression flags, as JSON or
+  `--text`. It includes directory streams and streams in extension records,
+  excludes unnamed data, and opens the image read-only (#757, part of #657).
+
+- Separate Rust FileAPI, PrimitiveAPI, and VolumeAPI interfaces sharing the existing NTFS readers, writers, and device transport, while retaining the existing C ABI and facade.
+- Persistent normal filesystem handles with volume-instance and MFT-sequence validation, read-only capability enforcement, and explicit writable mount checks.
+- Raw FILE-record evidence and bounded extraction from resident or complete uncompressed, unencrypted non-resident streams without requiring a working namespace; torn fixups and unresolved attribute extents remain explicit limitations.
+
+- `fs.ntfs TARGET truncate PATH SIZE` changes a regular file's length in bytes, shrinking resident or non-resident data and zero-filling growth. Unsupported shapes and predictable failures are refused before a writable open, leaving the image byte-identical.
+
+- Reparse points and object ids can be inserted into their `$Extend` view indexes after the indexes spill into INDX blocks, with full roots promoted and full leaves split under `COLLATION_NTOFS_ULONGS` (#571).
+- Object id uniqueness is checked across the whole index, including entries in INDX blocks.
+
+- **`fs.ntfs write --at BYTES PATH` patches an existing regular file.** The
+  driver's positioned writer preserves the prefix and suffix, grows past EOF
+  with a zero-filled gap, and leaves the file unchanged for empty input.
+  Predictable refusals are rehearsed before a writable open; `--offset`
+  remains the device offset. Reports include path, position, bytes and size.
+
+- **A file's Linux owner, group and mode persist in WSL's `$LXUID`,
+  `$LXGID` and `$LXMOD` attributes (#1195, part of #599).**
+  `write::set_unix_metadata` and `write::read_unix_metadata`, and
+  `Filesystem::set_unix_metadata` and `Filesystem::unix_metadata`, store
+  and read them beside the native security descriptor, which is left
+  untouched; Linux's ntfs3 reads what is written and is read back. A mode
+  naming another kind of file, a device, FIFO, socket or symbolic link, or
+  any mode on a reparse point is refused, with nothing written.
+
+- `fs.ntfs TARGET xattr PATH` lists native NTFS extended attributes with
+  stored names, value lengths and NEED_EA flags. Adding NAME reads its raw
+  bytes to stdout or `-o FILE`; inspection opens the source read-only (#658).
+
+- **`fs_ntfs::rescue::scan_to_new_archive`** scans any `RescueSource` into a
+  new archive whose directory entry is durable before the scan starts.
+
+- **`fs_ntfs::quota` reads `$Extend\$Quota`'s two indexes (#1085).** `tables_io` returns every `$O` entry (owner SID to owner id) and every `$Q` record (flags, bytes used, change time, limits and SID), `QuotaRecord::parse` and `sid_string` decode them, and `charge_io` reads the owner id and charge in one file's `$STANDARD_INFORMATION`. `examples/quota_dump.rs` prints all of it.
+
+- A Windows matrix scenario grades directories with an `$ATTRIBUTE_LIST`, EAs and named streams after index growth and fold-back, checking every surviving name and metadata value (#818).
+
+- Windows CI grades the three corrupted attribute-list extension records
+  and untouched control with read-only `chkdsk`, retaining raw reports,
+  checker findings, image hashes, and explicit disagreements (#826).
+
+- A test proves a compressed stream whose run list is split into extents
+  named in the `$ATTRIBUTE_LIST` is read through every extent: raw,
+  LZNT1-compressed and deallocated units, including a unit whose hole
+  crosses an extent boundary, by whole and ranged reads (#1073).
+
+- **`rust-ntfs times` sets the four `$STANDARD_INFORMATION` times of a file
+  or directory, and `rust-ntfs security-id` points one at a descriptor
+  already in `$Secure` (#1065).** Each time is a decimal FILETIME, or `-` to
+  leave it as it is; a security id that names no descriptor is refused.
+- **The native `$LogFile` writer records a change whose record runs across
+  log pages.** `logfile_write::append_resident_update` no longer refuses a
+  record longer than what is left of its log page: the record continues on
+  the pages after it, flagged and headed as Windows writes them, and both
+  this crate's reader and an independent decoder read it whole. A record
+  that would wrap past the log's end is still refused.
+- **The native `$LogFile` writer can roll a change back before its
+  transaction ends.** `logfile_write::append_abandoned_resident_update`
+  records a resident change, then the compensation record that writes the
+  old bytes back, then the record that ends the transaction. The
+  compensation is laid out as Windows lays out every compensation record in
+  a Windows-made log, and a restart leaves the change undone, with nothing
+  left to undo twice.
+
+- **A salvage plan states a stream's data and initialized sizes.**
+  `NtfsAdapter::plan` rebuilds a candidate's stream from its walk, with the
+  name and times `plan_metadata` gives. When the walk is complete, the plan's
+  final length is the data size and its valid length the initialized size, so
+  a consumer can tell the bytes the file holds from the zeros NTFS reads past
+  what was ever written. An incomplete walk's plan states neither.
+
+- Adding a security descriptor to `$Secure:$SDS` can now be planned before anything is written,
+  the way Windows does it: byte-identical descriptors reuse the stored security id; anything else
+  gets the next id, a 16-byte aligned place that never crosses its 256 KiB region, its mirror copy,
+  and its `$SII` and `$SDH` keys. An invalid descriptor, a damaged stream, or an entry whose hash,
+  offset or mirror does not verify is refused, and nothing is planned beside it.
+- A security descriptor can now be added to a volume's `$Secure` in one step. A byte-identical
+  descriptor already stored gives back its id and writes nothing. Anything else is appended to `$SDS`
+  with its mirror, and indexed in `$SII` and `$SDH`, so a file can be given the new id. Everything
+  that can refuse is checked before the first byte is written: an invalid descriptor, a damaged
+  stream, a `$SDS` this writer cannot place the entry in, no free run for the space it grows by,
+  and both index inserts. A step that fails after writing has begun puts back the steps before it,
+  byte for byte, also when `$SII` and `$SDH` have spilled into index blocks.
+- `$SDS` now grows as Windows grows it: an entry that does not fit the allocation extends the stream
+  by the 256 KiB region pair it starts in, primary and mirror, in one contiguous run of new clusters.
+  Earlier entries keep their offsets, and `$SII` and `$SDH` index every entry.
+- `rust-ntfs security-id <image> <path> sd:<hex>` gives a file a security descriptor written out in
+  hexadecimal. `$Secure` reuses the id of an identical descriptor it already holds, or adds this one,
+  and the file takes that id.
+
+- `sds::SiiEntry` reads a `$Secure:$SII` entry's data: the hash, security
+  id, `$SDS` offset and size of the descriptor it points at.
+  `sds::descriptor_for_sii` reads that descriptor as Windows does: the
+  primary copy at the offset `$SII` names, when its header is byte for byte
+  the `$SII` value and its hash holds, else its mirror 256 KiB on. A copy
+  that disagrees with `$SII`, or an offset in a mirror region, is refused
+  with the offset named (#1586).
+
+- `access_check::access_check(sd, token, desired, mapping)` decides a request
+  as Windows' `AccessCheck` does, for an explicit token: its user, its groups
+  with their enabled and deny-only attributes, and its enabled
+  `SeSecurityPrivilege` and `SeTakeOwnershipPrivilege`. Generic rights are
+  mapped first, ACEs are read in order, inherit-only ACEs are skipped, a null
+  DACL grants everything and an empty one nothing, and the owner may read and
+  write the DACL unless an OWNER RIGHTS ACE says otherwise. `MAXIMUM_ALLOWED`
+  is supported. The host's own identity conveys nothing. A descriptor holding
+  a policy that is not evaluated (a callback or unknown DACL ACE, or a
+  mandatory label, resource attribute or scoped policy in the SACL) is
+  refused with the ACE's index, never guessed (#1586).
+
+- **A security descriptor is edited as Windows edits it, keeping every byte the edit does not name (part of #1586, ACCESS-04).** `descriptor_edit::plan` sets the owner, the group or DACL protection, and inserts an access-allowed or access-denied ACE at an index or removes one. Everything else is kept exactly: the SACL, every other ACE (object, callback and unknown kinds included), the other control bits, the layout and the tail. The plan is a preview: `EditPlan::after` holds the bytes it writes, the result is read back before it is offered, and `EditPlan::apply` refuses as stale when the bytes re-read just before writing are not the ones it was planned against. An edit it does not support, a null or absent DACL, an index out of range, a malformed SID or a result too large is refused by name, and the input is left unchanged. Windows grades five edits on descriptors it made: its own `AddAce`, `DeleteAce`, `SetSecurityDescriptor*` and `MakeSelfRelativeSD` produce the same ACE bytes and the same SDDL.
+- **A supplied token is authorized for a descriptor edit as Windows authorizes it (part of #1586, ACCESS-04).** `descriptor_edit::required_access` names the rights an edit list needs (`WRITE_OWNER` for an owner or group, `WRITE_DAC` for the DACL or its protection), and `descriptor_edit::authorize` asks them of `access_check` against the descriptor being edited, so deny ACEs, the owner's implicit rights and refused policies decide as they do for any other access. A new owner must be the token's user or one of its groups marked `SE_GROUP_OWNER` that is not deny-only. A refusal names the rights required and those granted, or the edit whose owner cannot be assigned.
+- **The effective policy behind an access decision is explained right by right (part of #1586, ACCESS-04).** `access_check::explain` names, for each right asked for (or every file right, for `MAXIMUM_ALLOWED`), what decides it for the token: the access-allowed or access-denied ACE by its DACL index, the owner's implicit `READ_CONTROL` and `WRITE_DAC`, a privilege, a null DACL, or nothing. A right is granted exactly when `access_check` grants it, and a policy that `access_check` refuses is refused here too. Windows grades it: on DACLs Windows builds, the allow named for each right grants it once that ACE is included and not before, the deny named refuses it ahead of an allow-all, and an unmatched right is granted once an allow-all is appended.
+- **The MFT inventory lists each record's names and the folders they are in
+  (#1588).** Every inventory entry, and every `fs.ntfs inventory` record line,
+  now carries each `$FILE_NAME` in the record: the parent folder's file
+  reference with its sequence number, the namespace, and the name. The name's
+  UTF-16 code units are kept as they are on disk, so a name that is not valid
+  UTF-16 is not lost. A record whose attributes do not parse to their end is
+  flagged as damaged instead of being skipped or failing the batch.
+
+### Changed
+
+- **Pull requests run the quick checks; the merge queue runs the full pipeline.** Every pull request, each layer of a stack included, and every push to main run the unit, script, lint and semver checks on Linux. The merge queue, tags, manual dispatches and any unexpected event run every tier: the ARM64 and macOS legs, the Windows fixtures and their readers, the Windows format gate when format-relevant code changes, and the kernel oracle. `ci-ok` refuses a run whose depth decision is missing or invalid, and on a quick run excuses only the full jobs' skips.
+
+- **The Windows native fixture builder names the phase it is in.** Each
+  fixture prints one timestamped line per lifecycle boundary (image, init,
+  mount, format, populate, sync, cleanup), names the failing phase on error,
+  and reports whether its owned VHD is still attached after cleanup.
+
+- `NtfsCandidate` has four new fields (`stream`, `recordOffset`, `carved`,
+  `extensions`); serialized candidates without them still read. A scan's
+  candidates come in the order they lie on the source, and a stopped scan
+  resumes one byte past the last candidate it streamed.
+
+- **An in-place plan asked to clear the dirty flag ends with marked clear-dirty units (#1132).** `plan_in_place_io` with `FsckOptions::clear_dirty` keeps the flag set through the repair's own units and ends the plan with `clear_dirty_io`'s writes, which `RepairPlan::clear_dirty_from` and `SavedPlan::clear_dirty_from` name; without it the plan clears nothing. The plan file is now format version 2, carrying that mark after the volume serial number; version 1 files still load, with no clear-dirty units.
+
+- **`fsck.ntfs --apply PLAN --in-place` reports the audit of the repaired volume (#1136, part of #943).** The report now carries an `audit` object with the dirty flag, `$LogFile`'s state and every finding `check_io` makes of the volume once the last unit is applied, with or without `--resume`. The dirty flag the in-place repair leaves set is expected and the exit status stays 0; any other finding exits 4, fsck(8)'s "errors left uncorrected".
+
+- Writable mounts admit 4Kn volumes with 1 KiB FILE records, whose update
+  sequence arrays use the verified 512-byte stride. Windows' `chkdsk`,
+  listing and hashes accept the files and directories created, written,
+  renamed and removed on such a volume. Other volumes
+  with records smaller than their sectors are still read only.
+
+- **`evidence::walk_logfile` reads `$LogFile` a page at a time (#1588).**
+  It read the whole log into memory before walking it, so inspecting a
+  device cost as much memory as its log was long. It now holds only the
+  restart and tail-copy pages and reads each record page when a record needs
+  it, never more than one log page in a single read, and walks the same
+  records with the same refusals as before.
+
+- **An in-place repair audits the whole repaired volume after its last unit (#941).** `apply_in_place` and `resume_in_place` (and their `_observed` forms) now return the `fsck::check_io` report of the device as it reads after the last unit, instead of `()`. The audit writes nothing, so the dirty flag the repair set stays set and the report shows it; any other finding is one the repair left. The audit's scope is `check_io`'s, not a structural check of the whole volume.
+
+- `read_salvage_stream_at` decodes an LZNT1-compressed stream held in one record instead of refusing it, and its refusal of a record with an `$ATTRIBUTE_LIST` names `resolve_salvage_record`. `AttributeEvidence` gains `attribute_id`, `last_vcn` and `compression_unit` (#1379).
+
+- rust-fs-core is required as 0.5 with its `layers` feature.
+- The driver's own traits are `NtfsVolumeAPI`, `NtfsPrimitiveAPI` and `NtfsFileAPI`, holding what is NTFS's own: records, streams, `$MFTMirr`, the allocation rebuilt from the records, and the writable surface. Their old names, `VolumeAPI`, `PrimitiveAPI` and `FileAPI`, remain for one release as deprecated traits that forward to them (#1385).
+
+- A writable mount of a volume whose file records are smaller than its sectors is refused by name, and a write of such a record is refused, because the writers build update sequence arrays with the sector stride (#1384).
+
+- **A dry run refuses what formatting would refuse.** `mkfs.ntfs --dry-run` (and `rust-ntfs format -n`) used to accept a geometry the formatter then refused, such as a 3000-byte cluster or a volume too small for the layout; it now exits 1 with the formatter's reason and writes nothing.
+- **`format_filesystem` refuses a label longer than 32 UTF-16 code units**, which `$VOLUME_NAME` cannot hold, instead of writing it. The command line already refused one.
+- **4K and larger formats initialize `$Quota`'s default policy control**, which Slate requires and Windows may not create on first mount. Smaller cluster sizes retain the initialized quota record required by `chkdsk`.
+
+- `fsck.ntfs --apply --in-place` holds its journal exclusively for the whole
+  apply or resume, so a second resume of a journal another one holds is
+  refused, naming the journal, before anything is written (#936).
+
+- **A resumed in-place repair names the bytes changed while it was stopped (#929).** When something else changed the device while an in-place apply was stopped, `repair_journal::resume_in_place` refuses before writing anything to the device or the journal, and its `OpenUnitRange` or `DeviceReadBack` refusal now names the unit, the write and the bytes that changed, from the first to the last, rather than the write's whole range. It is behind the `plan-file` feature.
+
+- **A resumed in-place repair accepts a torn final journal record only as the start of the record the plan expects next (#934).** `repair_journal::resume_in_place` used to treat any final record running past the end of the journal as a torn append, so a record whose length field was raised with its frame checksum to match, or a torn tail with a byte changed, was overwritten and the resume carried on. It now refuses such a tail with `JournalFault::TornTailDiffers`, naming the record, before writing anything to the device or the journal; a true prefix of the expected record still resumes. It is behind the `plan-file` feature.
+
+- **Rescue archive records name the class of space their span was in.** The
+  archive layout is now version 2: each record header carries a class
+  (unclassified, NTFS metadata, allocated, free, or the tail past the last
+  cluster) before its CRC-32, and `ScanReport::class` counts archived and
+  unreadable bytes per class. A linear scan marks every record unclassified.
+  The layout is in `docs/rescue-archive.md`.
+
+- **A cluster in use is left alone, not refused, when retiring clusters, and
+  its owning file is named.** `fs_ntfs::repair_plan::plan_retire_clusters_io`
+  still retires every free cluster it is asked for; a cluster `$Bitmap` marks
+  in use is no longer an error for the whole plan but is reported in
+  `RetirePlan::in_use` with the MFT record number and path of the file whose
+  attribute maps it, so an unreadable sector inside a file is traced to that
+  file instead of being cross-linked into `$BadClus`.
+
+- **The rescue scan archives an NTFS source metadata first.** When the boot
+  sector parses and `$Bitmap` reads in full, the scan reads the boot sector
+  and its backup, `$MFT` and `$MFTMirr` first, then the clusters `$Bitmap`
+  marks allocated, then the free ones, then the tail, so the bytes that
+  matter most are copied before a failing medium gets worse. A source with no
+  readable layout is still scanned linearly with every record unclassified.
+
+- **The rescue scan works in the source's own sector size.** A failed bulk
+  read is retried in the bytes per sector the NTFS boot sector names, 4096
+  included, so an unreadable span is a whole number of the volume's sectors,
+  and the archive records that size. A caller-given sector size that
+  disagrees with the boot sector is refused, as is resuming an archive
+  against a source of another sector size. `ScanOptions::sector_size` is now
+  an `Option`, `None` by default.
+
+- **`fs.ntfs`'s namespace verbs exit 4 when the volume's state refuses them
+  (#1182).** `rm`, `rmdir`, `mv`, `ln`, `mkdir`, `truncate` and
+  `write --at` return `refused`, exit 4, with `"code": 4` in the JSON error,
+  when they meet a directory that is not empty, a name already there, a
+  missing target or a part of the path that is not a directory. They
+  returned 1 before. Every other failure keeps its status, as the CLI
+  contract has it.
+- **Built on rust-fs-core 0.3.17**, for `CliError::refused_by_state`.
+
+- **`fs.ntfs streams`, `xattr` and `acl show` report a missing path with
+  the `not_found` error kind (#1194).** Given a path that is not there, or
+  one whose parent is not there, they still exit 1 and now carry
+  `"kind": "not_found"` in the JSON error, as `ls`, `stat`, `read` and
+  `export` do. A missing EA keeps its own error and no kind.
+
+- A `$LogFile` replay refused for a shape no capture has held yet names the open issue tracking that shape, instead of #137: `WriteEndOfFileRecordSegment` (#650), `DeleteDirtyClusters` (#651), `UpdateRelativeDataInIndex` and `UpdateRelativeDataInIndex2` (#652), `HotFix` (#1158), a prepared or committed transaction not forgotten (#653), a checkpoint dirty-page entry of no clusters (#654), and an LFS 1.x log (#1159).
+
+- **`fs.ntfs` reports a missing path with the `not_found` error kind
+  (#1191).** `ls`, `ls -R`, `stat`, `read` and `export` given a path that is
+  not there, or one whose parent is not there, still exit 1 and now carry
+  `"kind": "not_found"` beside `code` and `error` in the JSON error. A
+  script can match that across drivers, whatever the message says. Only
+  path resolution is reported this way, so metadata missing part-way
+  through a read is still an ordinary failure.
+- **Built on rust-fs-core 0.4.2**, for `CliError::not_found`.
+
+- **A copy-repair leaves the source's empty space empty.** `fsck --apply PLAN --to TARGET` and `repair_plan::copy_repair` wrote and flushed every byte of the source, so a 133 MB image holding 4 MB of data cost 133 MB of writes. Blocks of zeroes are now holes in the target. Blocks the plan writes are still written, so applying the plan fills no hole.
+
+### Fixed
+
+- **A record whose update sequence array is misplaced is refused.** An array lying over the 8-byte record header, or reaching the last word of the first stride, is now refused by name for FILE records, index blocks and log pages. Such an array overlapped the bytes it protects (#1392).
+- `truncate_by_record_number` resizes a resident unnamed `$DATA`: it cuts, zero-extends and promotes it, and refuses a compressed, encrypted or sparse one (#1398).
+- **A resumed in-place repair refuses a volume the plan was not made from (#1397).** `resume_in_place`, `fs_ntfs_repair_resume_in_place` and `fsck.ntfs --apply --in-place --resume` compared only the bytes in the plan's ranges, so another volume holding the same bytes was written. The device's size and volume serial number are now checked before anything is written, by a new apply too; the C ABI answers `EINVAL`.
+- **A new in-place apply refuses a journal that already holds bytes (#1397).** `apply_in_place` wrote its header over an earlier journal, which could hold the only copy of that apply's preimages. It now returns `InPlaceError::JournalNotEmpty`.
+- **The C ABI in-place repair holds its journal exclusively (#1397).** A journal another holder had was opened and written; it is now refused with nothing written, as the CLI already did.
+- **A rescue of a block device works in the device's logical sector size.** On Linux and Android block devices and macOS disk devices, a zero or unreadable boot sector no longer drops a 4096-byte device to 512-byte sectors. A boot sector, a `--sector-size` or an archive that disagrees with the device is refused, naming both sizes. `fs.ntfs rescue --offset` must be a whole number of device sectors. `RescueSource` gains `logical_sector_size`, which defaults to `None`.
+
+- **A reparse or size change reaches every directory entry of a file with
+  many names (#1491).** A name the `$ATTRIBUTE_LIST` puts in an extension
+  record was missed: its directory entry kept the old reparse tag, packed
+  EA size or file size while the change reported success. `read_file_names`
+  left such names out, and now gives them too.
+
+- Removing or renaming the last name of a directory index leaf no longer
+  leaves the leaf empty in the index, which Windows' `chkdsk` reports as an
+  error in the directory.
+- Renaming a file whose name a large directory's index holds above a leaf no
+  longer writes a damaged index block.
+- Renaming a file to a name of another length no longer makes Windows list it
+  as empty.
+
+- **`fs.ntfs export` never writes over the image it reads.** A destination
+  that is the backing image, by its own name or another link to it, is
+  refused before anything is staged, even with `--replace`, which used to
+  publish the exported file over the volume. `fs.ntfs import` uses the same
+  check for its source, which now also covers Windows and a second device
+  node for the same disk.
+
+- Path-based readonly changes update only the addressed directory index key's readonly bit, preserving the lazy MFT `$FILE_NAME` copy and other names. Exact-head full-suite and Windows chkdsk validation remain pending.
+
+- `fs.ntfs acl show` looks a file's security id up through the checked
+  catalog. It used to take the first entry carrying the id, whether or not
+  that copy's hash and offset held, so a torn primary was reported instead
+  of its intact mirror (#606).
+
+- Complete leaf terminal headers in index slack are consumed before scanning resumes, preventing their length and flags from being reported as a file reference.
+
+- The Windows test harness lets Windows detach a scenario's VHD before copying the volume back into the scenario image from the wrapper file, with no forced dismount and no offline/online cycle, and a detach that fails fails the copy instead of producing an image (#609).
+
+- **Renaming a name of a file with an `$ATTRIBUTE_LIST` rewrites its
+  `$FILE_NAME` wherever it lives (#780, part of #662).** `rename` looked for
+  the `$FILE_NAME` in the base record alone, so a name held in an extension
+  record, as Windows lays names out, was renamed in the directory and left as
+  it was in the file. The name is now rewritten in the record that holds it,
+  and one that no longer fits there once renamed moves through the list,
+  with its list entry.
+
+- On-disk `$EA` entries retain their aligned length in the last entry too,
+  matching Windows-authored bytes instead of copying the API buffer's zero
+  terminator; chkdsk reported corrupt EA information after attribute-list EA
+  writes (#745).
+
+- Interrupted-capture classification distinguishes a refused replay from a replay that leaves damage, reports its redo count and remaining findings, and preserves the classification artifact when grading fails (#1231).
+- A `$LogFile` replay that rewrites `$Volume`'s own record keeps the volume's dirty flag set. The log puts back the flags Windows logged, so an in-place repair of a capture whose log touched `$Volume` (the `freed` capture) cleared the flag before its audit; `fsck` now clears it only when asked (#519, #716).
+
+- **`fs.ntfs write --at` and `fs.ntfs truncate` accept a file whose unnamed
+  `$DATA` lives only in an extension record (#1328).** A base record full
+  of named streams and EAs moves the whole `$DATA` attribute out when it
+  goes non-resident. The driver writes and resizes such a stream through
+  the `$ATTRIBUTE_LIST`, but both verbs read the attribute's flags from the
+  base record alone and refused the file with "no unnamed $DATA in the base
+  record". They now read the flags from the record the list names for the
+  stream's first extent.
+- **A write into a file with an `$ATTRIBUTE_LIST` no longer needs free
+  space the size of the whole file (#1347).** A write at an offset, a whole
+  rewrite or a truncate of an unnamed `$DATA` reached through the list
+  copied the stream into new clusters before it freed the old ones, so
+  patching a few bytes of a large, fragmented file failed with "no N free
+  clusters" on a volume with less than the file's size free. The stream is
+  now rewritten in the clusters it already has; only the clusters it grows
+  by are allocated, and those past a shorter end are freed.
+- **`fs.ntfs write` replaces a file whose unnamed `$DATA` lives only in an
+  extension record (#1347).** The whole-file replacement looked for the
+  stream in the base record alone and refused such a file with "has no
+  unnamed $DATA". A file with an `$ATTRIBUTE_LIST` is now replaced through
+  the list, as the library's whole rewrite already was.
+
+- New files and directories reuse a parent's defined nonzero security ID
+  instead of dropping its catalog reference. An undefined nonzero parent ID
+  is refused before allocating a record.
+
+- Added hard-link names use the Windows-observed namespace in both their
+  file record and directory index, instead of creating another combined
+  DOS name for a short link. Existing names retain their namespace.
+
+- **A hard link to a file already at 1024 links is refused, as Windows
+  refuses it.** The library's `link` did not check the count, and added a
+  name past it whenever the file's record had room (#646).
+
+- Deleting names from a deep directory index rebalances an empty leaf even
+  when its immediate parent has no separator keys.
+
+- **A file or directory created on a volume that tracks quotas is charged
+  to an owner (#848, part of #676).** `create_file` and `mkdir` left a new
+  record's `owner_id` and `quota_charged` at 0, so on a volume with quota
+  tracking on it was charged to nobody and its owner's usage in
+  `$Extend\$Quota:$Q` did not count it. A record created in a directory
+  charged to an owner now takes that owner, is charged its MFT record as
+  Windows charges a new file, and the owner's `$Q` usage grows by the
+  charge. The owner is the parent directory's until it follows the new
+  file's security descriptor (#849).
+
+- **A create finds `$Secure:$SII` when `$ATTRIBUTE_LIST` moved its attributes.**
+  The index reader followed `$ATTRIBUTE_LIST` only for `$I30`, so creating a file
+  on a volume whose `$SII` had moved failed with `$INDEX_ALLOCATION:$SII not found`.
+
+- Formatting an 8 MiB NTFS volume no longer fails when metadata extends past
+  the midpoint. The MFT mirror moves past that metadata when needed, while
+  the existing overlap and backup-boot bounds remain enforced (#1290).
+
+- **An `fs.ntfs import` killed before its rename no longer leaves a staging file nothing removes (#1078).** The staging name is one per destination, `.dj-import-<hash>.partial` beside PATH, and the next import of the same PATH removes the file a killed one left there before it stages again. A directory at that name is refused rather than removed.
+
+- **A zero-length `write_at` to a path that does not exist is refused**
+  (#1168). It returned `Ok(0)` before the path was looked up, so writing
+  nothing to a missing file succeeded. The path now resolves first, and a
+  write of nothing to a file that exists is still a no-op that leaves the
+  image untouched.
+
+- **A `$LogFile` replay that rewrites a non-resident attribute's header
+  keeps the record whole** (#1231). Windows logs `UpdateResidentValue` over
+  the 72-byte header of a compressed file's non-resident `$DATA`; the replay
+  read that header's lowest VCN as a resident value's offset and length,
+  took the write for a value growing to 72 bytes and shrank the attribute by
+  8. `fsck -y` and `mount_rw_replaying_log` then left the records they
+  rebuilt with no end marker, or no `FILE` signature, on every volume
+  Windows was writing compressed files to when it stopped. The header is
+  now overwritten in place, as Windows' restart does.
+- **A compressed file reads as zeros past its initialized size** (#1238).
+  Its compressed units were decompressed to the end of its data, so a file
+  Windows was still writing when it stopped read back bytes Windows reads
+  as zeros. Uncompressed files already read that way.
+
+- **A fragmented write no longer stops when its mapping pairs outgrow their
+  attribute (#1240).** The non-resident attribute now grows into the room the
+  record has, moving the attributes after it. Only a record with no room left
+  still refuses.
+
+- **`chore staticlib` stages the library cargo built when `CARGO_TARGET_DIR` is set.** It copied from `target/` regardless, so with the variable set it shipped a stale `libfs_ntfs.a` left there earlier, or failed when none was. It now copies from `$CARGO_TARGET_DIR`, and from `target/` when the variable is unset.
+
+- Change-journal reads refuse zeroed bytes that are not the padding Windows leaves at the end of a 4096-byte page, with `JournalReadError::ZeroGap`, instead of skipping them and returning a shorter or empty batch (#1421). Zeroed records at the end of a page remain indistinguishable from padding when the next page starts with a record longer than all the zeros before it.
+
+- **A namespace verb's missing path keeps the `not_found` kind.**
+  `fs.ntfs rm`, `rmdir`, `mv` and `ln` on a path that is not there still
+  exit 4, and their JSON error now carries `"kind": "not_found"` as every
+  reading verb's does, so a script can match a missing path the same way on
+  every verb.
+
+- **The release tarball carries its attribution.** It now ships `NOTICE`,
+  which names the Windows data the binary embeds, and
+  `THIRD-PARTY-LICENSES.md`, the licence and notice files of every crate the
+  command-line tools link, beside `LICENSE-APACHE` and `LICENSE-MIT`. Before,
+  it shipped only this crate's own licences.
+
+- **Renaming a hard link no longer renames the file's name in another
+  directory (#1495).** A file linked as `/same` and `/d/same` holds two
+  `$FILE_NAME`s called `same`. A rename looked its name up by spelling
+  alone, so renaming one link renamed the other directory's `$FILE_NAME`
+  too, and a rename to a name of another length also wrote the renamed
+  link's directory over the other's parent. The other directory still
+  listed `same`, but the file no longer had that name. A rename now changes
+  only the `$FILE_NAME` whose parent is the directory in the path.
+
+- **A regular file named like `$Extend` in another case no longer stands in for the system directory.** A volume written by a case-sensitive driver can hold a root file such as `$EXTEND` beside `$Extend`. `fsck.ntfs -n` reported such a healthy volume's quota unreadable and exited 4, and reading the change journal or quota table, setting or removing a reparse point or object ID, and creating a file in a directory charged to a quota owner each failed with "is not a directory". `$Extend` is now found as MFT record 11, so all of these work, and the regular file can still be reached by its own spelling.
+
+- **No committed NTFS image carries formatter boot code (#487).** The two
+  mkntfs-made fuzz volumes, their boot-sector seeds and the fragmented-INDX
+  fixture keep their BPBs and signatures with the boot code zeroed, and the
+  fuzz-corpus builder zeroes it before writing a seed. CI now checks every
+  tracked NTFS image, every boot-sector seed and the data files the crate
+  embeds.
+
+- **Windows interrupted-write fixtures contain no formatter bootstrap code (#619).** All 26 partitions retain their BPBs, boot signatures, filesystem state and Windows recovery expectations. Primary and backup boot code and `$Boot` sectors 1–15 are zeroed, and the capture builder scrubs both captured and recovered VHDs before publication. CI checks every registered partition and tests the scrub's preservation and refusal behavior. Other fixture families and builders remain tracked by #487.
+
+- **A replayed `UpdateFileNameRoot` or `UpdateFileNameAllocation` leaves
+  the block's LSN where Windows' restart leaves it** (#643). These
+  operations refresh the copy of a file's `$FILE_NAME` that an index entry
+  holds. `fsck` and every read-write mount that replays stamped the MFT
+  record or index block with the redo's LSN. Windows' restart keeps the LSN
+  of the block's newest other change. On every captured Windows volume in
+  `test-disks/`, each replayed MFT record and index block now carries the
+  LSN that Windows' restart left. The only exception is a block that undo
+  rolls back.
+
+- **A `$LogFile` record that wraps onto the first page of the record area is
+  read from that page** (#654). The replay took the first page found at its
+  own home for the start of the record area. When a record wrapped past the
+  log's end and left only its continuation on the first page, that page
+  named the log's last page, so the continuation was read from the page
+  after it, and the records written there were read as dirty page table
+  entries: `fsck -y` refused the volume with "a dirty page of no clusters".
+  The record area now starts after the two restart pages and the 32
+  tail-copy pages.
+
+- **A replay leaves `$LogFile` as a clean Windows dismount does (#762).**
+  It filled the log with `0xFF`, and Windows, mounting the volume
+  afterwards, could start its own log at LSNs at or below those the replay
+  left in MFT records and index blocks, which its next restart would then
+  skip. The replay now leaves two clean restart pages and a checkpoint with
+  empty tables, naming a current LSN one wrap past the last it replayed.
+  `fsck.ntfs` reports such a log as `clean` rather than `empty`.
+
+- **A rename of a name held in an extension record keeps that name's
+  namespace in the rebuilt index entry (#785, part of #662).** A rename to a
+  name of another length rebuilds the parent's index entry, and took the
+  old name's namespace from the base record alone. A name held in an
+  extension record, such as the WIN32 half of a WIN32 + DOS pair, got the
+  namespace worked out from the new name instead, so the directory and the
+  file disagreed. The namespace is now read from whichever record holds the
+  name.
+
+- **A reparse point kept in an extension record is read back (#812, part
+  of #665).** Since a reparse point can be written through a file's
+  `$ATTRIBUTE_LIST`, it can live in an extension record, but
+  `read_reparse_point_io` looked only in the base record and reported none.
+  A file with a list now has its `$REPARSE_POINT` found through the list.
+
+- **A freshly formatted volume's `$Secure` passes Slate's checker (#837).**
+  `mkfs` now allocates `$Secure:$SDS` as one contiguous run from the primary
+  block through the mirror, with no attribute flags, and no longer marks
+  `$Secure` sparse, matching what Windows `format` writes. The sparse layout
+  it used before was accepted by Windows `chkdsk` but made Slate refuse the
+  whole security-descriptor inventory with `InvalidSecurity`.
+
+- **A freshly formatted volume's `$Extend` index agrees with its children (#838).**
+  `mkfs` now keys `$Extend`'s `$I30` entries for `$ObjId`, `$Reparse` and
+  `$Quota` with each child's own `$FILE_NAME` times, sizes and attributes, as
+  Windows `format` writes them. The zeroed keys it wrote before were accepted
+  by Windows `chkdsk` but reported by Slate as `index-duplicate-information`.
+
+- Applying a saved repair plan refuses a target that cannot flush its writes to stable storage before any write or flush, including an empty plan, and names the ordering requirement (#518, #1253).
+
+- **A truncate by record number resizes a listed file's unnamed stream
+  through the `$ATTRIBUTE_LIST`.** It used to edit the base record alone,
+  so a file whose unnamed `$DATA` lives in an extension record was refused
+  or had the wrong attribute resized; it now goes through the list, as the
+  path-based truncate does.
+
+- **A truncate to zero of a stream reached through the `$ATTRIBUTE_LIST`
+  frees every cluster.** The stream used to keep one cluster allocated for
+  no bytes; it now stays non-resident with no runs, as a truncate to zero
+  leaves a file without a list.
+
+- **A failed copy-repair copy leaves no target.** `repair_plan::copy_repair`
+  and `fsck.ntfs --apply PLAN --to TARGET` copy under a hidden name beside the
+  target and move the copy to the target path once it is complete and flushed,
+  so a copy that fails leaves nothing there and can be run again.
+
+- **Adding a name to an empty folder no longer damages its record, and is no longer wrongly refused.** When the folder's record had no room for the name, eight zero bytes were written past the end of its index. In some folders with an `$ATTRIBUTE_LIST`, the create reported success and saved a record without its end marker. In other folders, the create or mkdir failed with "no 0xFFFFFFFF end marker found", for example for a long name in a new folder that itself has a long name, on a volume with 1 KiB records.
+
+- **A dropped exclusive open releases its device lock.** In-place repair now
+  unlocks the device and journal explicitly, so a process the host spawns at
+  the same moment cannot keep them reported as held by another process.
+
+- The finished-phases case gives its child 90 seconds instead of 20. It runs
+  twenty phases at 30 seconds each, and a busy Windows runner needs seconds to
+  start the interpreter and run each phase: run 49426413981 killed the child at
+  `124 != 0` with every phase inside its own deadline, so the case reported a
+  timeout where the run it exists to prove was normal.
+
+- The fixture-process deadline cases tolerate a busy Windows runner's
+  interpreter start. Three runs failed with every check passing: `125 != 124`
+  after `the owned fixture process did not exit after termination`, "no ready
+  file", and "the descendant never started", in the `blocked dotnet` phase and in
+  `test_timeout_kills_descendants_not_just_the_parent`. A 3-second phase and a
+  1-second child are below what a scanned Windows runner needs to start Python,
+  so the checks moved together with the runner's speed: the child's deadline is
+  8 s against the descendant's 15 s marker, and the phase is 20 s against the
+  leaf's 40 s marker, so the watchdog still lands after `ready` and before the
+  marker in both cases, which is what those tests exist to prove.
+
+- The job memory sampler's `start` removes the previous sampler's pid file
+  before it starts its own. The wait for the file to appear therefore waits
+  for the sampler it had just made; before, a start after another one returned
+  at once on the old file, and `report` then stopped the pid written there — a
+  dead process, or, once the kernel reused the number, one that was not the
+  sampler — while the sampler this job had started kept running. The family's
+  `rust-fs-xfs` run 48951861375 measured it as "the sampler N outlived the
+  report" ten seconds after the report, on a pull request that changed nothing
+  in the sampler. The check here no longer waits a fixed 0.3 s on `kill -0`
+  either: a killed process answers `kill -0` until its parent reaps it, and a
+  reused number answers for a process that is not the sampler, so `ps` decides
+  and `kill -0` stays the fallback for a host with no `ps`.
+
+- **The job memory report stops its sampler.** The sampler runs under
+  `setsid` and waits on its own `sleep`, so a SIGTERM to the shell alone was
+  handled only when that sleep returned, and the script guard sometimes found
+  the sampler still alive after the report ("not ok the sampler N outlived the
+  report"). The report now terminates the sampler's process group, and the
+  process on its own where `setsid` made no new group.
+
+- **An in-place repair refuses a journal on a partition of the whole disk it repairs, or on the whole disk holding the partition it repairs (#948).** `repair_journal::check_journal_location` compared only the journal directory's `st_dev` with the target's `st_rdev`, so a journal on `/dev/disk2s1` was accepted while `/dev/disk2` was repaired. It now resolves both devices to their whole disk, through BSD names on macOS (a raw `rdisk` is the same device as its `disk`) and through `/sys/dev/block` on Linux, and refuses the same device, a partition of the target and the disk holding the target, each naming the relationship. The relationship is the pure `repair_journal::device_relation` over `DeviceRecord` values; another disk, or another partition of the target's disk, is still accepted.
+
+- **An in-place repair follows device-mapper and md layers from a journal to the disk it repairs (#952).** `repair_journal::check_journal_location` related the journal's device and the target only directly, so a journal on `/dev/dm-0` or `/dev/md0` built on the disk being repaired was accepted. It now follows each device down through `/sys/class/block/<name>/slaves` on Linux, recursively and a partition of a layered disk through its disk, and refuses when a device at the bottom of one stack is the same as, a partition of, or the disk holding a device at the bottom of the other, naming both devices. The resolution is the pure `repair_journal::layered_refusal` over a lookup of the devices under a device, and `repair_journal::sysfs_lower_devices` reads that lookup from sysfs. APFS containers on macOS are not followed yet (#1139).
+
+- The memory report no longer fails a job whose runner puts no cap on the
+  cgroup it samples. Where the runner caps the job at the limit the workflow
+  names, the cgroup is the job; where it does not, the cgroup is a parent that
+  sums every job inside it, and the figure is not this job's. Five heads failed
+  that way — 4165, 4177, 4231 and 4233 MiB with every step passing, on runner
+  services whose `memory.max` is `max` — while this job's own work measures
+  655 MiB whole, scripts and tests together, on a host with PowerShell and
+  PyYAML installed. The figure is still printed, with the reason it is not
+  judged, and a job on a capped runner still fails over its limit.
+
+- **A freshly formatted volume's `$Extend\$Quota` holds what Windows
+  formats (#862).** mkfs left `$Q` empty at 4K clusters and wrote only
+  the quota control entry below that, with an empty `$O`. It now writes
+  what two Windows-formatted volumes hold at 4K and 1K clusters: the
+  control entry (owner id 1) and the default owner's entry (owner id
+  0x100, BUILTIN\Administrators) in `$Q`, and that owner's SID in `$O`,
+  with each `$Q` entry's change time set to the format time, and the
+  four bytes padding that `$O` entry holding 0x20 as Windows' do. A
+  volume with 512-byte records, a size Windows does not format, keeps
+  the control entry alone and an empty `$O`, all its record holds. A
+  Windows scenario grading these volumes is #1111.
+
+- `fs.ntfs write` reports a missing parent with the CLI contract's `not_found` kind and keeps exit 1 and its message (#1637).
+
+- **A power cut while a directory's index block was splitting no longer hides names that were already there.** The split used to rewrite the full block in place, keeping only its lower half, before the directory pointed at the block holding the upper half; a cut between the two left those names unreachable. Both halves now go to new blocks, and the old block is left whole until the pointer to the new ones has been written. Every release that splits index blocks had the fault, from v0.5.0 through v0.10.2.
+- **Listing a directory, finding a name to remove, rename or patch now follow the index from its root, not every allocated block.** A block a cut left allocated after its names moved is no longer listed twice or removed from in place of the live copy. The salvage adapter still reads every allocated block, so it keeps showing such names.
+
+- **A log replay that was stopped and run again now leaves `$MFTMirr` matching the records it replayed.** From 0.8.0 to 0.10.2, the second run found each record already written, changed nothing, and so copied nothing to the mirror before it emptied the log: the records `$MFTMirr` holds (0 to 3, or a whole cluster's worth on large-cluster volumes) could then differ from their mirror copies. A record the log names and finds already written is now copied to the mirror when its copy there differs, and is first checked against where this volume's `$MFT` has it, so a log that is not this volume's is refused before anything is written.
+
+- **Writing or deleting a named stream moves its file's quota charge (#851,
+  part of #677).** `write_named_stream` and `delete_named_stream` changed a
+  file's allocation without moving what it is charged, so on a volume with
+  quota tracking on its owner's usage in `$Extend\$Quota:$Q` drifted from
+  what Windows counts. Both now charge the file its MFT record, a separate
+  record-sized amount for each named stream even when resident or empty,
+  and the allocated size of each non-resident `$DATA` stream, and move its
+  owner's usage by the difference. The resident-only named-stream writer
+  uses the same accounting. Windows measurements with 1024- and 4096-byte
+  file records establish the per-stream charge.
+
+- **Rewriting, truncating or extending a file on a volume that tracks
+  quotas moves its charge (#675, part of #510).** With quota tracking on,
+  Windows charges each file its MFT record plus the allocated size of its
+  non-resident `$DATA`, and keeps each owner's usage in
+  `$Extend\$Quota:$Q`. `write_file_contents`, `write_at` and `truncate`
+  changed a charged file's allocation and left both alone, so the owner's
+  usage drifted from what its files held. Each now sets the file's
+  `quota_charged` to its record and data allocation, and moves its owner's
+  `$Q` usage by the difference, in the index root or in an index block. A
+  file with an `$ATTRIBUTE_LIST` keeps its charge for now.
+
+- **A write to a file with an `$ATTRIBUTE_LIST` moves its quota charge
+  (#1092, part of #853).** The recharge after a write left any file with
+  extension records at its old charge, so a stream whose first extent sits
+  in an extension record could grow or shrink without its owner's
+  `$Extend\$Quota:$Q` usage following. The recharge now reads each
+  stream's first extent through the list, wherever it sits. Extension
+  records themselves are not charged until what Windows charges for them
+  is measured (#1093).
+
+- **A write whose quota recharge cannot succeed is refused before any of
+  its data lands (#1081, part of #847).** On a volume that tracks quotas,
+  `write_file_contents`, `write_at` and `truncate` moved a charged file's
+  charge only after its data was written, so a file whose owner had no
+  `$Extend\$Quota:$Q` entry, or was charged less than the file, got an
+  error back with its data already changed. The owner's `$Q` entry is now
+  checked first, and such a write is refused with the file and `$Q`
+  exactly as they were.
+
+- **A file deleted on a volume that tracks quotas gives its charge back
+  to its owner (#674, part of #510).** With quota tracking on, Windows
+  charges each file to an owner, and `$Extend\$Quota:$Q` holds each
+  owner's usage. Unlinking a file's last name, removing a directory and
+  renaming over a file freed the record and left the owner charged for a
+  file that was gone, which `chkdsk` reports. Each now takes the file's
+  `quota_charged` off its owner's `$Q` usage, in the index root or in an
+  index block. An owner with no `$Q` entry, or one charged less than the
+  file, refuses the delete with nothing written. Creates do not yet
+  charge a file (#676).
+
+- Path-based readonly changes update only the addressed directory index key's readonly bit, preserving the lazy MFT `$FILE_NAME` copy and other names. Exact-head full-suite and Windows chkdsk validation remain pending.
+
+- `fsck` and a mount that replays `$LogFile` plan the replay first, and look for Windows' hibernation on the volume both as it is and as the replay leaves it, before they write anything. A replay cut short could lose a block of the root folder, and both then refused a volume its log could repair. A `hiberfil.sys` that only the log held was not seen, and the volume was written.
+- `fsck.ntfs -y` refuses a volume Windows is hibernated on whose `$LogFile` holds work, and writes nothing. It replayed the log.
+- A volume is taken as not hibernated only when that is shown: the way to `hiberfil.sys` through the root folder's index was read and there is none, or its header is all zeros or begins `wake`. A folder that could not be searched read as one without it, and any header but `hibr` and `HIBR` as not hibernated.
+- A saved repair plan is not applied or resumed on a volume Windows is hibernated on. `replay_logfile`, `reset_logfile`, setting or clearing the dirty flag and the other calls that write to a volume by its path, the C functions and `fs.ntfs set dirty` included, refuse one too. The `_io` building blocks below them still make no check, except `replay_logfile_io` and `reset_logfile_io`: call the new `refuse_hibernated_io` before them. `apply_plan_units` is for a new copy only, and refuses a volume that reads as hibernated.
+- `fsck.ntfs -y` says on stderr, before it replays a log, that Windows hibernated on another drive cannot be seen. It asks nothing, and the report and exit status are the same.
+- A folder of several index blocks on a volume whose clusters are larger than those blocks (over 4 KiB) can be read: a look-up in one failed, so every write to a volume with such a root folder was refused. Writing to a block past the first is still refused.
+- A volume whose root folder is damaged where `hiberfil.sys` would be listed is not refused when `$MFT`, read whole, shows there is no such file. A refusal says what can be done. A saved plan cut while it wrote that block, or after a unit that left it unreadable, can be resumed.
+
+- **`fs.ntfs SOURCE rescue ARCHIVE` syncs a new archive's parent directory
+  before it reports success.** It reported an archive a power cut could still
+  lose. A rescue whose directory cannot be synced now fails and leaves no
+  archive, and so does `fs_ntfs::rescue::scan_to_path`, which left an empty
+  file behind.
+- **A rescue refused for its sector size creates no archive.** The command
+  line left an empty file that blocked the corrected command.
+
+- **A rescue export never replaces a destination created after its check.**
+  `fs_ntfs::rescue::export_to_path` moves its finished image into place with
+  `renameat2(RENAME_NOREPLACE)` on Linux, `renamex_np(RENAME_EXCL)` on macOS,
+  or a hard link where neither is available, instead of a rename that
+  replaces whatever is at the destination by then. A file created there
+  during the export is left byte-for-byte unchanged, the export fails naming
+  the destination, and no `.partial` file is left behind; where none of
+  those moves works the export fails rather than replacing. The error
+  manifest beside an incomplete export moves into place the same way.
+
+- Slate's offline checker and copy-only writer no longer consume later case-table rows when they read standard input.
+
+- **Windows lists a written symlink as a link.** Writing or removing a
+  reparse point now sets or clears the reparse bit and tag in every
+  directory entry of the file, as Windows does for its own symlinks.
+  Before this, Windows listed a symlink this crate wrote as a plain file,
+  and opening that file followed the link (#1357).
+
+- **A write no longer leaves a change journal that does not record it
+  (#479).** On a volume with an active change journal (`$Extend\$UsnJrnl`),
+  this crate's writes were never appended to `$UsnJrnl:$J`, and the journal
+  kept its id and its next USN, so a reader carrying on from its last USN
+  (Windows Search, backup, DFS-R, antivirus) missed them with no way to
+  tell. Before its first write the crate now sets `$Volume`'s `0x0008`
+  flag, the mark of a writer that does not keep the journal, and Windows
+  answers it on its next mount by giving the journal a new id, which tells
+  every reader to scan the volume again. The journal stays active, at the
+  size it was created with. A journal that cannot be retired refuses the
+  write. The writes themselves are not yet recorded in the journal.
+
+- **A Windows native fixture that stalls or fails cleans up after itself.**
+  Each lifecycle phase now fails on its own once it runs past
+  `FIXTURE_PHASE_TIMEOUT_SECONDS` (600 s by default), naming the phase; a
+  native command that exits nonzero while populating fails the fixture; and
+  on any failure the builder detaches the VHD and removes that run's partial
+  image and scratch VHD, while a finished image is kept for its consumers.
+  Cleanup and one recovery attempt each have their own
+  `FIXTURE_CLEANUP_TIMEOUT_SECONDS` deadline (30 s by default); cleanup
+  failure invalidates the image and never removes an attached scratch VHD.
+
+- **The formatter writes the 512-byte MFT records its planner accepts.**
+  `format_with_plan` failed with "system record 9 too small" for every
+  plan with 512-byte records. `$Secure`'s streams now move to extension
+  records through an attribute list, and `$Extend` and the root directory
+  index into allocated blocks when their entries do not fit a record
+  (#1295).
+- **`$Extend`'s children survive a mirror of more than sixteen records.**
+  With 1024-byte records at 32 KiB or 64 KiB clusters, and 512-byte
+  records at 16 KiB clusters or more, the formatter overwrote
+  `$ObjId`, `$Reparse` and `$Quota` with free records (#1297).
+
+- Newly created files and directories inherit a valid descriptor from `$Secure:$SII`.
+- `fs.ntfs acl show` resolves a file's security id through `$Secure:$SII`.
+  It used to take the first verified `$SDS` entry carrying the id, so when
+  `$SDS` held two entries with one id it could show a descriptor Windows
+  does not apply, and it showed one for an id `$SII` has no entry for,
+  which Windows treats as no descriptor (#1586).
+
+- **`access_check::explain` names no privilege right for `MAXIMUM_ALLOWED` unless the request asked for it explicitly (#1586).** Windows `AccessCheck` leaves `SeTakeOwnershipPrivilege` and `SeSecurityPrivilege` out of `MAXIMUM_ALLOWED`, so the explanation of `WRITE_OWNER` and `ACCESS_SYSTEM_SECURITY` now follows the DACL, the owner rule or says unmatched, matching the decision.
+
+- **A full `$MFT` grows on a volume whose free space is fragmented.** Growing `$MFT` for 64 more records took only one contiguous free run, so a volume with enough free clusters, none of them in one run that long, refused every new file once `$MFT` was full. Growth now takes as many runs as the free space has, zeroes each before record zero's run list names it, and gives every cluster back when it is refused. With fewer free clusters than the growth needs, the refusal is "no N free clusters for $MFT growth", reported as no space, and changes nothing.
+- **An interrupted `$MFT` update preserves cluster ownership.** Growth flushes the initialized record bitmap before publishing record zero. After a primary sync or mirror failure, growth restores record zero before releasing prospective clusters. If restoring record zero fails, the clusters stay allocated and the error reports why.
+
+### Security
+
+- **A copy-repair target is private.** On Unix a target is created with mode
+  0600 whatever its source's mode, so a copy of a volume cannot be read by
+  users who could not read the source.
+
+- **`serde_json` moves to 1.0.157, which closes two advisories.**
+  RUSTSEC-2026-0649 (a `RawValue` deserialized from a `Map` skipped
+  validation) and RUSTSEC-2026-0650 (a maliciously crafted `Value` could
+  overflow the stack) both land on 1.0.151, which `criterion` pulls in as a
+  dev-dependency, so `cargo deny --all-features check` failed every run.
+  1.0.157 fixes both, and `criterion`'s `1.0` requirement already allows it.
+
 ## [0.10.2] — 2026-10-14
 
 ### Fixed
