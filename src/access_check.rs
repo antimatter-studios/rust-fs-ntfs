@@ -307,20 +307,22 @@ pub fn explain(
     let is_owner = holds(token, owner.as_bytes(), false);
     let owner_rights_present = aces.iter().any(|a| a.sid == OWNER_RIGHTS);
     let null_dacl = !matches!(sd.dacl_state(), AclState::Empty(_) | AclState::NonEmpty(_));
-    let mut wanted = mapping.map(desired & !MAXIMUM_ALLOWED);
+    let explicit = mapping.map(desired & !MAXIMUM_ALLOWED);
+    let mut wanted = explicit;
     if desired & MAXIMUM_ALLOWED != 0 {
         wanted |= mapping.all;
     }
     let mut out = Vec::new();
     for bit in (0..32).map(|b| 1u32 << b).filter(|b| wanted & b != 0) {
         let source = if bit == ACCESS_SYSTEM_SECURITY {
-            // Only the privilege grants it; no ACE does.
-            if token.privileges.security {
+            // Only the privilege grants it, and only when it was asked for:
+            // AccessCheck does not include a privilege right in MAXIMUM_ALLOWED.
+            if token.privileges.security && explicit & bit != 0 {
                 Source::SecurityPrivilege
             } else {
                 Source::Unmatched
             }
-        } else if bit == WRITE_OWNER && token.privileges.take_ownership {
+        } else if bit == WRITE_OWNER && token.privileges.take_ownership && explicit & bit != 0 {
             Source::TakeOwnershipPrivilege
         } else if bit & (READ_CONTROL | WRITE_DAC) != 0 && is_owner && !owner_rights_present {
             Source::Owner
@@ -794,6 +796,14 @@ mod tests {
                 (WRITE_OWNER, Source::TakeOwnershipPrivilege),
             ]
         );
+        // MAXIMUM_ALLOWED does not bring in a right only a privilege grants.
+        let all = explained(&empty, &t, MAXIMUM_ALLOWED);
+        assert!(all.contains(&(WRITE_OWNER, Source::Unmatched)));
+        assert!(!all
+            .iter()
+            .any(|&(_, s)| s == Source::TakeOwnershipPrivilege));
+        assert!(explained(&empty, &t, MAXIMUM_ALLOWED | WRITE_OWNER)
+            .contains(&(WRITE_OWNER, Source::TakeOwnershipPrivilege)));
         // OWNER RIGHTS takes the owner's implicit rights away.
         let owner_rights = descriptor(
             &user(),
