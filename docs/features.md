@@ -143,6 +143,7 @@ States:
 | Durable rescue archive creation (`fs.ntfs SOURCE rescue ARCHIVE`, `fs_ntfs::rescue::scan_to_new_archive`): on Unix the new archive's parent directory is synced before the scan and any report; an unsyncable directory or a refused sector size leaves no archive | Experimental; Windows has no parent directory sync | 0.11.0 (#1417) | #1400 | `cli_rescue.rs` |
 | Windows grades corrupted attribute-list extension-record ownership, sequence and in-use flags against an untouched control | Pending Windows verdict | 0.11.0 (#1055) | #826, #820 | `check_io_attribute_list_records`; `attribute-list-record-checks` CI artifact contains read-only chkdsk verdicts and explicit disagreements |
 | Complete salvage plans expose final and valid stream lengths (`NtfsAdapter::plan`) | Supported | 0.11.0 (#1627) | #1588 | `tests/common_initialized_size.rs`, `tests/layers_salvage.rs` |
+| Bounded MFT inventory lists each record's hard links and parent folders (`mft_inventory`, `fs.ntfs inventory`) | Supported; every name Windows created matches a link whose parent is the root folder, sequence included, on a Windows-made volume with reused slots; malformed records are flagged, and the decoder is fuzzed | 0.11.0 (#1629) | #1588 | `mft_inventory_windows_oracle.rs::inventory_references_are_the_ones_windows_reports` |
 
 ## Writing
 
