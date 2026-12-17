@@ -110,3 +110,10 @@ debug-assertions = true
 overflow-checks = true
 
 [patch.crates-io]
+
+[[bin]]
+name = "inventory_links"
+path = "fuzz_targets/inventory_links.rs"
+test = false
+doc = false
+bench = false

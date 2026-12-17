@@ -42,8 +42,20 @@ impl InventoryCursor {
     pub const START: InventoryCursor = InventoryCursor { next_record: 0 };
 }
 
+/// One `$FILE_NAME` in a record: a hard link and the folder it is in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InventoryLink {
+    /// The parent folder's file reference, sequence included, as stored.
+    pub parent_reference: u64,
+    /// 0 POSIX, 1 Win32, 2 DOS, 3 Win32 and DOS.
+    pub namespace: u8,
+    /// The name's UTF-16 code units, unmodified, so a name that is not
+    /// valid UTF-16 survives.
+    pub name: Vec<u16>,
+}
+
 /// One in-use MFT record.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InventoryEntry {
     pub record_number: u64,
     /// The record header's sequence number, unmodified.
@@ -53,6 +65,80 @@ pub struct InventoryEntry {
     pub is_directory: bool,
     /// The base record's file reference; zero for a base record.
     pub base_reference: u64,
+    /// Every `$FILE_NAME` in this record, in record order. A file's links
+    /// can sit in its extension records: join on `base_reference` to see
+    /// all of them.
+    pub links: Vec<InventoryLink>,
+    /// The attributes did not parse to the end mark, or a `$FILE_NAME`
+    /// was malformed; `links` holds those read before the fault.
+    pub links_damaged: bool,
+}
+
+/// The `$FILE_NAME`s of a fixed-up record, and whether every attribute
+/// parsed to the end mark. Each length is checked before it is used, so
+/// any byte string returns rather than panics.
+pub fn decode_links(record: &[u8]) -> (Vec<InventoryLink>, bool) {
+    let u16_at = |at: usize| {
+        record
+            .get(at..at.checked_add(2)?)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+    };
+    let u32_at = |at: usize| {
+        record
+            .get(at..at.checked_add(4)?)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let mut links = Vec::new();
+    let Some(first) = u16_at(0x14) else {
+        return (links, true);
+    };
+    let mut at = usize::from(first);
+    loop {
+        let Some(kind) = u32_at(at) else {
+            return (links, true);
+        };
+        if kind == u32::MAX {
+            return (links, false);
+        }
+        let Some(length) = u32_at(at + 4).map(|l| l as usize) else {
+            return (links, true);
+        };
+        let Some(end) = at.checked_add(length) else {
+            return (links, true);
+        };
+        if length < 0x18 || !length.is_multiple_of(8) || end > record.len() {
+            return (links, true);
+        }
+        if kind == AttrType::FileName as u32 {
+            match decode_file_name(&record[at..end]) {
+                Some(link) => links.push(link),
+                None => return (links, true),
+            }
+        }
+        at = end;
+    }
+}
+
+/// One resident `$FILE_NAME` attribute, or `None` when it is malformed.
+fn decode_file_name(attr: &[u8]) -> Option<InventoryLink> {
+    if *attr.get(8)? != 0 {
+        return None;
+    }
+    let size = u32::from_le_bytes(attr.get(0x10..0x14)?.try_into().ok()?) as usize;
+    let offset = usize::from(u16::from_le_bytes(attr.get(0x14..0x16)?.try_into().ok()?));
+    let value = attr.get(offset..offset.checked_add(size)?)?;
+    let units = usize::from(*value.get(0x40)?);
+    let namespace = *value.get(0x41)?;
+    let name = value
+        .get(0x42..0x42 + 2 * units)?
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    Some(InventoryLink {
+        parent_reference: u64::from_le_bytes(value.get(..8)?.try_into().ok()?),
+        namespace,
+        name,
+    })
 }
 
 /// What one bounded call produced.
@@ -216,12 +302,15 @@ pub fn inventory_batch_cancellable_io<T: BlockIo + ?Sized>(
                 .try_into()
                 .expect("8 bytes"),
         );
+        let (links, links_damaged) = decode_links(&buf);
         batch.entries.push(InventoryEntry {
             record_number,
             sequence,
             file_reference: file_reference(record_number, sequence)?,
             is_directory: flags & MFT_FLAG_DIRECTORY != 0,
             base_reference,
+            links,
+            links_damaged,
         });
     }
     if end < total_slots {
@@ -258,7 +347,7 @@ mod tests {
         let mut batches = Vec::new();
         loop {
             let batch = inventory_batch_io(&mut io, cursor, bound).expect("batch");
-            entries.extend(batch.entries.iter().copied());
+            entries.extend(batch.entries.iter().cloned());
             let next = batch.next;
             batches.push(batch);
             match next {
@@ -267,6 +356,66 @@ mod tests {
             }
         }
         (entries, batches)
+    }
+
+    fn utf16(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn every_record_carries_its_names_and_parent_references() {
+        let path = image("links");
+        let (entries, _) = full_scan(&path, 7);
+        let root = entries.iter().find(|e| e.record_number == 5).expect("root");
+        for (record, name) in [(0, "$MFT"), (5, "."), (6, "$Bitmap")] {
+            let entry = entries
+                .iter()
+                .find(|e| e.record_number == record)
+                .expect("system record");
+            assert!(
+                !entry.links_damaged,
+                "record {record} parses to its end mark"
+            );
+            assert_eq!(entry.links.len(), 1, "record {record} has one name");
+            let link = &entry.links[0];
+            assert_eq!(link.name, utf16(name), "record {record}");
+            assert_eq!(
+                link.parent_reference, root.file_reference,
+                "record {record} is in the root, sequence included"
+            );
+            assert_eq!(link.namespace, 3, "a system name is Win32 and DOS");
+        }
+    }
+
+    #[test]
+    fn a_damaged_record_returns_without_panicking_and_says_so() {
+        let path = image("links-damaged");
+        let mut io = PathIo::open_ro(&path).expect("open");
+        let (params, _) = mft_slot_count_io(&mut io).expect("slots");
+        let offset = mft_io::mft_record_offset_io(&mut io, &params, 5).expect("offset");
+        let mut record = vec![0u8; params.file_record_size as usize];
+        io.read_exact_at(offset, &mut record).expect("read");
+        apply_fixup_on_read(&mut record, params.bytes_per_sector).expect("fixup");
+        let (whole, damaged) = decode_links(&record);
+        assert!(!damaged);
+        assert_eq!(whole.len(), 1);
+        // Every truncation is either whole or flagged, never a panic.
+        for cut in 0..record.len() {
+            let (links, damaged) = decode_links(&record[..cut]);
+            assert!(damaged || links == whole, "cut at {cut}");
+            assert!(links.len() <= whole.len());
+        }
+        // Every single-byte flip returns.
+        for at in 0..record.len() {
+            let mut bent = record.clone();
+            bent[at] ^= 0xFF;
+            let _ = decode_links(&bent);
+        }
+        // A length that runs past the record is damage, not a short read.
+        let first = u16::from_le_bytes([record[0x14], record[0x15]]) as usize;
+        let mut bent = record.clone();
+        bent[first + 4..first + 8].copy_from_slice(&0x7FFF_FFF8u32.to_le_bytes());
+        assert_eq!(decode_links(&bent), (Vec::new(), true));
     }
 
     #[test]
@@ -444,7 +593,7 @@ mod tests {
         let mut cursor = resume;
         loop {
             let batch = inventory_batch_io(&mut io, cursor, 3).expect("resume");
-            entries.extend(batch.entries.iter().copied());
+            entries.extend(batch.entries.iter().cloned());
             match batch.next {
                 Some(next) => cursor = next,
                 None => break,

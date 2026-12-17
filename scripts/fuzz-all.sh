@@ -93,7 +93,7 @@ for target in $targets; do
     # would make it look four times the size it is and need updating
     # four times.
     case "$target" in
-        decode_runs|decode_eas|iter_attributes|decompress_unit) seeds=mft_record ;;
+        decode_runs|decode_eas|iter_attributes|decompress_unit|inventory_links) seeds=mft_record ;;
         *) seeds="$target" ;;
     esac
 
