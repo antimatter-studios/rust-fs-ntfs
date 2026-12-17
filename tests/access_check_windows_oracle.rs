@@ -461,14 +461,16 @@ unsafe fn windows_confirms(
     sd: *const c_void,
     token: *mut c_void,
     aces: usize,
-    full: u32,
     e: RightExplanation,
 ) -> Result<(), String> {
     let r = e.right;
     let has = |g: u32| g & r != 0;
-    if e.source.grants() != has(full) {
+    // Ask Windows for this right itself: MAXIMUM_ALLOWED omits a privilege-granted
+    // right when the process token has the privilege enabled.
+    let granted = windows_access(sd, token, r).granted;
+    if e.source.grants() != has(granted) {
         return Err(format!(
-            "{r:#x}: {:?} but Windows grants {full:#x}",
+            "{r:#x}: {:?} but Windows grants {granted:#x}",
             e.source
         ));
     }
@@ -567,7 +569,7 @@ fn explained_rights_name_the_entry_windows_decides_them_by() {
             );
             for &e in &explained {
                 println!("{sddl}\t{:#x}\t{:?}\twindows={full:#x}", e.right, e.source);
-                if let Err(why) = windows_confirms(sd, token, aces, full, e) {
+                if let Err(why) = windows_confirms(sd, token, aces, e) {
                     panic!("{sddl}: {why}");
                 }
                 match e.source {
