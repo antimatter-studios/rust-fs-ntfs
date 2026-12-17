@@ -559,7 +559,7 @@ jobs:
         env:
           CARGO_BUILD_JOBS: 2
         run: nice -n 10 cargo test --locked --manifest-path scripts/logfile-record-oracle/Cargo.toml --test raw_location -- --nocapture
-      - name: The independent decoder reads the native writer's resident update and forget
+      - name: The independent decoder reads the native writer's records, within a page and across pages
         if: always()
         timeout-minutes: 8
         env:
