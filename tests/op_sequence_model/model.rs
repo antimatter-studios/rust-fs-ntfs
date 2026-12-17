@@ -118,35 +118,47 @@ impl Model {
         }
     }
 
-    fn lookup(&self, path: &str) -> Result<usize, Error> {
-        if path == "/" {
-            return Ok(0);
+    /// The names a path stands for, under the driver's own rules
+    /// (`read::resolve_path`): a leading separator is optional, an empty
+    /// component and `.` stay put, `..` is the parent, and the root is its own
+    /// parent. A name that is not valid is refused rather than looked up.
+    fn path_names(path: &str) -> Result<Vec<&str>, Error> {
+        let mut names: Vec<&str> = Vec::new();
+        for component in path.split('/') {
+            match component {
+                "" | "." => continue,
+                ".." => {
+                    names.pop();
+                }
+                name if Self::valid_name(name) => names.push(name),
+                _ => return Err(Error::InvalidPath),
+            }
         }
-        if !path.starts_with('/') || path[1..].split('/').any(|c| !Self::valid_name(c)) {
-            return Err(Error::InvalidPath);
-        }
+        Ok(names)
+    }
+
+    fn descend(&self, names: &[&str]) -> Result<usize, Error> {
         let mut id = 0;
-        for component in path[1..].split('/') {
-            id = self
-                .dir(id)?
-                .get(&self.key(component))
-                .ok_or(Error::Missing)?
-                .1;
+        for name in names {
+            id = self.dir(id)?.get(&self.key(name)).ok_or(Error::Missing)?.1;
         }
         Ok(id)
     }
 
+    fn lookup(&self, path: &str) -> Result<usize, Error> {
+        self.descend(&Self::path_names(path)?)
+    }
+
     fn entry(&self, path: &str) -> Result<(usize, Vec<u16>, usize), Error> {
-        let id = self.lookup(path)?;
-        if id == 0 {
-            return Err(Error::InvalidPath);
-        }
-        let (parent, name) = path.rsplit_once('/').unwrap();
-        Ok((
-            self.lookup(if parent.is_empty() { "/" } else { parent })?,
-            self.key(name),
-            id,
-        ))
+        let names = Self::path_names(path)?;
+        let (name, parents) = names.split_last().ok_or(Error::InvalidPath)?;
+        let parent = self.descend(parents)?;
+        let id = self
+            .dir(parent)?
+            .get(&self.key(name))
+            .ok_or(Error::Missing)?
+            .1;
+        Ok((parent, self.key(name), id))
     }
 
     pub fn stat(&self, path: &str) -> Result<Stat, Error> {

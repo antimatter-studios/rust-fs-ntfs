@@ -120,9 +120,10 @@ fn invalid_paths_names_and_sizes_are_atomic_refusals() {
     ] {
         assert_eq!(m.create("/", name, false), Err(Error::InvalidName));
     }
-    for path in ["file", "//file", "/file/", "/./file", "/../file"] {
-        assert_eq!(m.write(path, 0, b"x"), Err(Error::InvalidPath));
-    }
+    // A path spelling is not one of these refusals: the driver's own walk
+    // resolves `file`, `//file`, `./` and `../` to the same file
+    // (`read::resolve_path`), and `paths_resolve_as_the_drivers_own_walk_resolves_them`
+    // covers it.
     assert_eq!(m.write("/file", usize::MAX, b"x"), Err(Error::FileTooLarge));
     assert_eq!(
         m.truncate("/file", MAX_FILE_BYTES + 1),
@@ -366,4 +367,23 @@ fn a_move_into_another_directory_keeps_the_node_and_refuses_atomically() {
     m.move_to("/a", "/b", "a2").unwrap();
     assert_eq!(m.stat("/b/a2").unwrap().id, a);
     assert!(m.stat("/b/a2/TAKEN").is_ok());
+}
+
+#[test]
+fn paths_resolve_as_the_drivers_own_walk_resolves_them() {
+    let mut m = tree();
+    m.create("/", "d", true).unwrap();
+    m.create("/d", "f", false).unwrap();
+    m.write("/d/f", 0, b"xy").unwrap();
+    // A leading separator is optional and an empty component stays put, as
+    // `read::resolve_path` treats both.
+    assert_eq!(m.stat("d//f").unwrap().size, 2);
+    // `.` stays put, `..` is the parent, and the root is its own parent.
+    assert_eq!(m.read("/d/./f").unwrap(), b"xy");
+    assert_eq!(m.stat("/d/../d/f").unwrap().size, 2);
+    assert_eq!(m.stat("/../d/f").unwrap().size, 2);
+    assert!(m.stat("/d/..").unwrap().directory);
+    // A parent written with an empty component is the same directory.
+    m.create("d//", "g", false).unwrap();
+    assert_eq!(m.stat("/d/g").unwrap().size, 0);
 }
