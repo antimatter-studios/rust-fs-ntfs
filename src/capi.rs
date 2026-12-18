@@ -4842,7 +4842,7 @@ mod ffi_guard_tests {
     /// calling the existing ones cannot see.
     #[test]
     fn every_c_entry_point_goes_through_the_guard() {
-        let source = concat!(include_str!("lib.rs"), include_str!("capi_sd.rs"));
+        let source = concat!(include_str!("capi.rs"), include_str!("capi_sd.rs"));
         let mut lines = source.lines().peekable();
         let mut checked = 0;
         let mut bare = Vec::new();
