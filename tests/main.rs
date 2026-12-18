@@ -96,6 +96,7 @@ mod errno_kinds;
 mod error_paths;
 mod extend_view_indexes;
 mod facade;
+mod ffi_is_opt_in;
 mod field_exhaustion_ea;
 mod field_exhaustion_fn;
 mod field_exhaustion_objid;
