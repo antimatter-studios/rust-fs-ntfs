@@ -5,6 +5,12 @@ pull request; a release gathers them into a section here.
 
 ## [Unreleased]
 
+## [0.12.0] — 2026-12-18
+
+### Added
+
+- **A directory moves into another directory with its children.** `write::move_to` keeps the directory's record, adds its new name in the parent before dropping the old one, and refuses a move into itself or below itself without changing the volume.
+
 ## [0.11.0] — 2026-12-17
 
 ### Added

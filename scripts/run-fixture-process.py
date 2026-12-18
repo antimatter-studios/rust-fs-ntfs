@@ -173,9 +173,11 @@ class WindowsJob:
 
 def terminate_tree(process, job):
     errors = []
+    tree_terminated = False
     try:
         if job is not None:
             job.terminate()
+            tree_terminated = True
         else:
             os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
@@ -190,8 +192,18 @@ def terminate_tree(process, job):
     try:
         process.wait(timeout=5)
     except subprocess.TimeoutExpired:
-        errors.append("the owned fixture process did not exit after termination")
-    return errors
+        if tree_terminated:
+            # job.terminate() waited until the job had no active process, so
+            # the whole tree has ended; on a busy filtered Windows runner the
+            # direct process handle can still signal later than 5 s. Run
+            # 50250955349 shards 1 and 2 reached this after the phase deadline
+            # fired and the job drained, and exited 125 instead of the timeout
+            # verdict 124.
+            errors.append("the fixture job ended every process; the owned "
+                          "process handle had not signaled within 5 s")
+        else:
+            errors.append("the owned fixture process did not exit after termination")
+    return errors, tree_terminated
 
 
 def last_phase(path):
@@ -297,10 +309,15 @@ def main():
                             verdict = 128 - verdict
                     except subprocess.TimeoutExpired:
                         result["timed_out"] = True
-                        errors = terminate_tree(process, job)
+                        errors, tree_terminated = terminate_tree(process, job)
                         result["exit_code"] = process.returncode
+                        if result["exit_code"] is None and tree_terminated:
+                            # TerminateJobObject was called with status 1 and
+                            # the job reports no active process, so that is
+                            # the exit status the process will report.
+                            result["exit_code"] = 1
                         result["error"] = "; ".join(errors)
-                        verdict = 124 if process.returncode is not None else 125
+                        verdict = 124 if process.returncode is not None or tree_terminated else 125
             finally:
                 # On Windows this ends any descendant still in the job.
                 if job is not None:

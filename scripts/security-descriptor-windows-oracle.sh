@@ -51,8 +51,10 @@ echo "descriptor evidence verified: $hash"
 
 # ACCESS-03 (#1586): Windows' AccessCheckByType grades fs_ntfs::access_check for
 # an explicit token read from this process's token, over every case and mask.
+# One test at a time: with --nocapture the three tests' summary lines are
+# grepped whole, and parallel output interleaves them with libtest's `ok`.
 bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored access-check access-check 400 60000 -- \
-  cargo test --locked --test main -- access_check_windows_oracle:: --nocapture
+  cargo test --locked --test main -- access_check_windows_oracle:: --nocapture --test-threads=1
 grep -Eq '^test result: ok\. 3 passed; 0 failed; 0 ignored;' tmp/logs/access-check.log
 grep -Eq '^access decisions compared with Windows: 130$' tmp/logs/access-check.log || { echo "not observed: 130 compared decisions"; exit 1; }
 grep -Eq '^edit authorizations compared with Windows: 28$' tmp/logs/access-check.log || { echo "not observed: 28 compared edit authorizations"; exit 1; }

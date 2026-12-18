@@ -353,7 +353,7 @@ dependencies = [
 
 [[package]]
 name = "rust-fs-ntfs"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "libc",
  "log",
