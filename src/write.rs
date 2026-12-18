@@ -9402,21 +9402,23 @@ pub fn rename_replace_io<T: BlockIo + ?Sized>(
     stamp_changed_io(io, file)
 }
 
-/// Move the regular file at `old_path` to `new_parent_path/new_basename`,
-/// which may be in another directory (#600).
+/// Move the file or directory at `old_path` to
+/// `new_parent_path/new_basename`, which may be in another directory
+/// (#600, #1591).
 ///
 /// A move within one directory is [`rename_io`]. Into another directory the
 /// new name is added first, through the path [`link_io`] takes, and the old
 /// one dropped after, through the path [`unlink_io`] takes for one of several
-/// names. A move cut short between the two leaves the file with both names
-/// and a link count of two: a consistent volume, never one where the file
-/// has no name or a name its directory does not index. The moved name takes
-/// the namespace a rename gives it.
+/// names. A move cut short between the two leaves the entry with both
+/// names: a consistent volume, never one where an entry has no name or a
+/// name its directory does not index. The moved name takes the namespace a
+/// rename gives it, and a directory keeps its record and children.
 ///
-/// A destination that is another name of the same file changes nothing, as
+/// A destination that is another name of the same entry changes nothing, as
 /// rename(2) does; any other existing destination is refused. Refused before
-/// anything is written: a directory, a metafile, a file whose name is half
-/// of a WIN32 + DOS pair, and a new parent that is not a directory.
+/// anything is written: a directory moved into itself or below itself, a
+/// metafile, a file whose name is half of a WIN32 + DOS pair, and a new
+/// parent that is not a directory.
 pub fn move_to(
     image: &Path,
     old_path: &str,
