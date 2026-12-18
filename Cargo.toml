@@ -86,6 +86,11 @@ licenses = ["LICENSE-APACHE", "LICENSE-MIT", "NOTICE", "THIRD-PARTY-LICENSES.md"
 # completions -- is rust-fs-core's `cli` feature, turned on only here, so
 # the static library gains nothing. clap is MIT/Apache-2.0.
 cli = ["dep:clap", "plan-file", "rust-fs-core/cli"]
+# The C ABI: src/capi.rs and rust-fs-core's `ffi` module beneath it. Off by
+# default, so a Rust crate depending on this one never compiles a second
+# copy of core's `#[no_mangle]` symbols (rust-fs-core#639, #641).
+# `chore staticlib` and the test tiers ask for it by name.
+ffi = ["rust-fs-core/ffi"]
 # Saving and loading repair plans as files (#905): the SHA-256 that binds a
 # plan to its source and checks the file. The command-line tools turn it on.
 plan-file = []
@@ -130,11 +135,11 @@ libc = "0.2"
 # Strictly additive — ntfs's existing BlockIo trait is unchanged; this
 # adds a bridge module so external `fs_core::BlockDevice` implementors
 # (a `Qcow2Reader`, a `SliceReader`, etc.) can be driven by ntfs.
-# The 0.5 releases carry the three API layers (`layers` feature,
-# rust-fs-core#453), which `fs_ntfs::layers` implements. By version only;
-# building against an unreleased core is a local `[patch]` in an
-# uncommitted `.cargo/config.toml`.
-rust-fs-core = { version = "0.5", features = ["layers"] }
+# The 0.7 releases carry the three API layers (`layers` feature,
+# rust-fs-core#453), which `fs_ntfs::layers` implements. The C API
+# uses fs_core::ffi, which core 0.7 makes opt-in; this crate's own
+# `ffi` feature turns it on, never this line (#641).
+rust-fs-core = { version = "=0.7.1", features = ["layers"] }
 # The layers' evidence is serde data, so the candidate detail and geometry
 # hypothesis this crate defines derive it too. MIT/Apache-2.0, already in
 # the tree through rust-fs-core's `layers` feature.

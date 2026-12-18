@@ -214,11 +214,11 @@ tasks:
     deps: [siblings:gate]
     cmds:
       - |
-        bash ../rust-fs-core/scripts/tier.sh --refuse-skips clippy -- cargo clippy --locked --all-targets --features cli,harness -- -D warnings
+        bash ../rust-fs-core/scripts/tier.sh --refuse-skips clippy -- cargo clippy --locked --all-targets --features cli,ffi,harness -- -D warnings
       - |
         rustup target add x86_64-pc-windows-msvc
         mv tmp/logs/clippy.log tmp/logs/clippy-host.log
-        bash ../rust-fs-core/scripts/tier.sh --refuse-skips clippy -- cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets --features cli,harness -- -D warnings
+        bash ../rust-fs-core/scripts/tier.sh --refuse-skips clippy -- cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets --features cli,ffi,harness -- -D warnings
 
   test:logfile-oracle:
     desc: 'The independent $LogFile decoder: its tests, licences and formatting'
@@ -260,7 +260,7 @@ tasks:
         read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
         bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
           op-sequence-reference-model op-sequence-reference-model "$lines" "$bytes" -- \
-          cargo test --profile test-opt --locked --test main -- op_sequence_reference_model::
+          cargo test --profile test-opt --locked --features ffi --test main -- op_sequence_reference_model::
         n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/op-sequence-reference-model.log | awk '{s+=$4} END{print s+0}')
         # Eight declared contracts in #680, #731's named streams and #732's
         # EAs; zero selected is never a pass.
@@ -269,7 +269,7 @@ tasks:
         read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
         bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
           op-sequence-generator op-sequence-generator "$lines" "$bytes" -- \
-          cargo test --profile test-opt --locked --test main -- op_sequence_generator::
+          cargo test --profile test-opt --locked --features ffi --test main -- op_sequence_generator::
         n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/op-sequence-generator.log | awk '{s+=$4} END{print s+0}')
         # Eight declared fixture-free contracts in #681, #684's pin format,
         # #731's stream opcodes and #732's EA opcodes, on every host leg,
@@ -279,7 +279,7 @@ tasks:
         read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
         bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
           op-sequence-readback op-sequence-readback "$lines" "$bytes" -- \
-          cargo test --profile test-opt --locked --test main -- op_sequence_readback::
+          cargo test --profile test-opt --locked --features ffi --test main -- op_sequence_readback::
         n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/op-sequence-readback.log | awk '{s+=$4} END{print s+0}')
         # Four original seeds, four declared #682 image-harness contracts,
         # #683's corpus replay, #684's three shrink and capture contracts,
@@ -292,7 +292,7 @@ tasks:
         read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
         bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
           fuzz-coverage fuzz-coverage "$lines" "$bytes" -- \
-          cargo test --profile test-opt --locked --features cli,harness --test fuzz_decoders \
+          cargo test --profile test-opt --locked --features cli,ffi,harness --test fuzz_decoders \
             the_gate_covers_every_explorer_target -- --exact
         grep -Fxq 'test the_gate_covers_every_explorer_target ... ok' tmp/logs/fuzz-coverage.log
 
@@ -323,7 +323,7 @@ tasks:
         sha256sum tests/field_exhaustion_fn.rs > tmp/logs/readonly-test.sha256
 
         bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- \
-          nice -n 10 cargo test --profile test-opt --locked --features cli,harness \
+          nice -n 10 cargo test --profile test-opt --locked --features cli,ffi,harness \
           --test main -- field_exhaustion_fn::readonly_attribute_reflected_in_file_name --exact --nocapture
         grep -Fxq 'test readonly_attribute_reflected_in_file_name ... ok' tmp/logs/suite.log
         grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' tmp/logs/suite.log
@@ -474,7 +474,7 @@ tasks:
       # rustup answers "up to date" without touching the network when it is.
       # It runs here rather than in the consumer because the triple is ours.
       - 'rustup target add {{.TRIPLE}}'
-      - 'cargo build --release --target {{.TRIPLE}}'
+      - 'cargo build --release --target {{.TRIPLE}} --features ffi'
       - 'mkdir -p "{{.OUT}}/include"'
       # From the directory cargo actually built into: $CARGO_TARGET_DIR when
       # set, target/ otherwise. A fixed target/ path would stage a stale
@@ -822,7 +822,7 @@ tasks:
       - bash ../rust-fs-core/scripts/family-check.sh
       - task: check:ci-gate
       - task: check:sources
-      - bash ../rust-fs-core/scripts/tier.sh --refuse-skips clippy -- cargo clippy --locked --all-targets --features cli,harness,kernel -- -D warnings
+      - bash ../rust-fs-core/scripts/tier.sh --refuse-skips clippy -- cargo clippy --locked --all-targets --features cli,ffi,harness,kernel -- -D warnings
 
   check:sources:
     desc: Format references and source-policy claims use verifiable evidence
@@ -865,28 +865,28 @@ tasks:
     desc: 'Unit tests (src/), test-opt -- ci.yml "unit tests (test-opt)"'
     deps: [siblings:gate]
     cmds:
-      - bash ../rust-fs-core/scripts/tier.sh --refuse-skips unit -- cargo test --profile test-opt --locked --lib
+      - bash ../rust-fs-core/scripts/tier.sh --refuse-skips unit -- cargo test --profile test-opt --locked --features ffi --lib
 
   test:repair-journal:
     desc: Fixture-free repair journal framing and torn-tail tests
     deps: [siblings:gate]
     cmds:
       - |-
-        bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features plan-file --test main -- repair_journal::
+        bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features plan-file,ffi --test main -- repair_journal::
 
   test:repair-plan-copy:
     desc: Fixture-free copy-repair tests
     deps: [siblings:gate]
     cmds:
       - |-
-        bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features cli,harness --test main -- repair_plan_copy::
+        bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features cli,ffi,harness --test main -- repair_plan_copy::
 
   test:undo-index-compare:
     desc: Undo index observer sizing against a Windows-authored index block
     deps: [siblings:gate]
     cmds:
       - |-
-        bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --locked --test main -- undo_index_compare::
+        bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --locked --features ffi --test main -- undo_index_compare::
 
   test:unit:debug:
     desc: 'Unit tests (src/), debug, overflow checks armed -- ci.yml "unit tests (debug, ...)"'
@@ -896,14 +896,14 @@ tasks:
     env:
       EXPECT_OVERFLOW_CHECKS: '1'
     cmds:
-      - bash ../rust-fs-core/scripts/tier.sh --refuse-skips unit-debug -- cargo test --locked --lib
+      - bash ../rust-fs-core/scripts/tier.sh --refuse-skips unit-debug -- cargo test --locked --features ffi --lib
 
   test:mkfs:
     desc: 'The two fixture-free integration files -- ci.yml "fixture-free integration tests"'
     deps: [siblings:gate]
     cmds:
       - |-
-        bash ../rust-fs-core/scripts/tier.sh --refuse-skips mkfs -- cargo test --profile test-opt --locked --features cli,harness --test main -- mkfs_roundtrip:: mkfs_bin_smoke::
+        bash ../rust-fs-core/scripts/tier.sh --refuse-skips mkfs -- cargo test --profile test-opt --locked --features cli,ffi,harness --test main -- mkfs_roundtrip:: mkfs_bin_smoke::
 
   test:suite:
     desc: 'Every unit and integration test, test-opt -- ci.yml "full suite"'
@@ -912,7 +912,7 @@ tasks:
     # panic one test at a time, 4,755 lines of the same missing file.
     cmds:
       - test-disks/check-fixtures.sh
-      - bash ../rust-fs-core/scripts/tier.sh --refuse-skips suite -- cargo test --profile test-opt --locked --features cli,harness --no-fail-fast
+      - bash ../rust-fs-core/scripts/tier.sh --refuse-skips suite -- cargo test --profile test-opt --locked --features cli,ffi,harness --no-fail-fast
 
   test:op-sequence-oracle:
     desc: "Seeded and generated operation readback, graded by ntfs-3g (`chore tools` installs it)"
@@ -972,7 +972,7 @@ tasks:
     # report as a green `0 passed`. One test at a time: the mounts take turns
     # anyway, and the guest CI gives them is small.
     cmds:
-      - bash ../rust-fs-core/scripts/tier.sh --refuse-skips kernel -- ../fs-linux-test-harness/scripts/vm.sh session cargo test --profile test-opt --locked --features cli,harness,kernel --test kernel_ntfs3 -- --test-threads=1
+      - bash ../rust-fs-core/scripts/tier.sh --refuse-skips kernel -- ../fs-linux-test-harness/scripts/vm.sh session cargo test --profile test-opt --locked --features cli,ffi,harness,kernel --test kernel_ntfs3 -- --test-threads=1
       - bash ../rust-fs-core/scripts/test-floor.sh kernel 7
 
   test:
@@ -1117,7 +1117,7 @@ tasks:
     cmds:
       - |
         set -u
-        out=$(cargo test --profile test-opt --locked --features cli,harness -- --ignored 2>&1)
+        out=$(cargo test --profile test-opt --locked --features cli,ffi,harness -- --ignored 2>&1)
         printf '%s\n' "$out" | grep -E '^test .* \.\.\. (ok|FAILED)' || true
         passed=$(printf '%s\n' "$out" | grep -cE '^test .* \.\.\. ok' || true)
         if [ "${passed:-0}" -gt 0 ]; then

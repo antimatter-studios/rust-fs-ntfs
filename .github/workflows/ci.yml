@@ -188,8 +188,8 @@ jobs:
         if: steps.compiled.outputs.cache-hit != 'true'
         shell: bash
         run: |
-          cargo test --locked --features cli,harness --lib --no-run
-          cargo test --locked --profile test-opt --features cli,harness --lib --no-run
+          cargo test --locked --features cli,ffi,harness --lib --no-run
+          cargo test --locked --profile test-opt --features cli,ffi,harness --lib --no-run
           cargo clean -p rust-fs-ntfs
           cargo clean -p rust-fs-ntfs --profile test-opt
       - uses: actions/cache/save@v4
@@ -455,7 +455,7 @@ jobs:
       - name: Run the unchanged readonly test through the existing suite tier
         run: |
           bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- \
-            nice -n 10 cargo test --profile test-opt --locked --features cli,harness \
+            nice -n 10 cargo test --profile test-opt --locked --features cli,ffi,harness \
             --test main -- field_exhaustion_fn::readonly_attribute_reflected_in_file_name --exact --nocapture
           grep -Fxq 'test field_exhaustion_fn::readonly_attribute_reflected_in_file_name ... ok' tmp/logs/suite.log
           grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' tmp/logs/suite.log
@@ -614,7 +614,7 @@ jobs:
       # `u8`, so ubuntu-latest alone passed while aarch64 failed (#268).
       # Run it on both Linux architectures; Darwin is cross-built below.
       - name: cargo clippy
-        run: bash ../rust-fs-core/scripts/tier.sh --refuse-skips clippy -- cargo clippy --locked --all-targets --features cli,harness -- -D warnings
+        run: bash ../rust-fs-core/scripts/tier.sh --refuse-skips clippy -- cargo clippy --locked --all-targets --features cli,ffi,harness -- -D warnings
 
       # Unix-only mutations can leave unused mut bindings on Windows (#617).
       # Clippy cross-checks every target without needing a Windows linker.
@@ -622,7 +622,7 @@ jobs:
         run: |
           rustup target add x86_64-pc-windows-msvc
           mv tmp/logs/clippy.log tmp/logs/clippy-host.log
-          bash ../rust-fs-core/scripts/tier.sh --refuse-skips clippy -- cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets --features cli,harness -- -D warnings
+          bash ../rust-fs-core/scripts/tier.sh --refuse-skips clippy -- cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets --features cli,ffi,harness -- -D warnings
 
       # The shell tests (tests/scripts/*.sh): the scripts that turn the
       # Windows VM's output into verdicts. By glob, like `chore test:scripts`.
@@ -731,7 +731,7 @@ jobs:
         run: bash scripts/check-dependencies.sh
       - name: unit tests (test-opt) with an executed-test floor
         run: |
-          bash ../rust-fs-core/scripts/tier.sh --refuse-skips unit -- cargo test --profile test-opt --locked --lib
+          bash ../rust-fs-core/scripts/tier.sh --refuse-skips unit -- cargo test --profile test-opt --locked --features ffi --lib
           # The #1043 contract passed with 790 unit cases via local-unit.sh on 2026-10-18.
           # Previous floor 601 plus two listed-directory index contracts in #816.
           # The two contracts ran with 777 unit cases on 2026-10-18.
@@ -751,10 +751,10 @@ jobs:
       # zero catches nothing. Raise it when the files grow.
       - name: fixture-free repair journal framing and torn-tail tests
         run: |-
-          bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features plan-file --test main -- repair_journal::
+          bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features plan-file,ffi --test main -- repair_journal::
       - name: fixture-free integration tests with an executed-test floor
         run: |
-          bash ../rust-fs-core/scripts/tier.sh --refuse-skips mkfs -- cargo test --profile test-opt --locked --features cli,harness --test main -- mkfs_roundtrip:: mkfs_bin_smoke::
+          bash ../rust-fs-core/scripts/tier.sh --refuse-skips mkfs -- cargo test --profile test-opt --locked --features cli,ffi,harness --test main -- mkfs_roundtrip:: mkfs_bin_smoke::
           # Measured 16 executed (mkfs_roundtrip 9 + mkfs_bin_smoke 7) on
           # 2026-09-29, when mkfs_bin_smoke gained the --version test. Floor 15;
           # 16 since mkfs_bin_smoke gained the acl catalog test (#606).
@@ -768,7 +768,7 @@ jobs:
       # 5 executed on 2026-11-04; the floor catches the drop to zero.
       - name: fixture-free copy-repair tests with an executed-test floor
         run: |
-          bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features cli,harness --test main -- repair_plan_copy::
+          bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features cli,ffi,harness --test main -- repair_plan_copy::
           n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/suite.log | awk '{s+=$4} END{print s+0}')
           echo "tests executed: $n (floor 5)"
           if [ "$n" -lt 5 ]; then
@@ -778,7 +778,7 @@ jobs:
 
       - name: fixture-free copy-repair tests with an executed-test floor
         run: |
-          bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features cli,harness --test main -- repair_plan_copy::
+          bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features cli,ffi,harness --test main -- repair_plan_copy::
           n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/suite.log | awk '{s+=$4} END{print s+0}')
           echo "tests executed: $n (floor 5)"
           if [ "$n" -lt 5 ]; then
@@ -792,7 +792,7 @@ jobs:
           read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
           bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
             op-sequence-reference-model op-sequence-reference-model "$lines" "$bytes" -- \
-            cargo test --profile test-opt --locked --test main -- op_sequence_reference_model::
+            cargo test --profile test-opt --locked --features ffi --test main -- op_sequence_reference_model::
           n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/op-sequence-reference-model.log | awk '{s+=$4} END{print s+0}')
           # Eight declared contracts in #680, #731's named streams and #732's
           # EAs; zero selected is never a pass.
@@ -803,7 +803,7 @@ jobs:
           read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
           bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
             op-sequence-generator op-sequence-generator "$lines" "$bytes" -- \
-            cargo test --profile test-opt --locked --test main -- op_sequence_generator::
+            cargo test --profile test-opt --locked --features ffi --test main -- op_sequence_generator::
           n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/op-sequence-generator.log | awk '{s+=$4} END{print s+0}')
           # Eight declared fixture-free contracts in #681, #684's pin format,
           # #731's stream opcodes and #732's EA opcodes, on every host leg,
@@ -815,7 +815,7 @@ jobs:
           read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
           bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
             op-sequence-readback op-sequence-readback "$lines" "$bytes" -- \
-            cargo test --profile test-opt --locked --test main -- op_sequence_readback::
+            cargo test --profile test-opt --locked --features ffi --test main -- op_sequence_readback::
           n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/op-sequence-readback.log | awk '{s+=$4} END{print s+0}')
           # Four original seeds, four declared #682 image-harness contracts,
           # #683's corpus replay, #684's three shrink and capture contracts,
@@ -830,7 +830,7 @@ jobs:
           read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
           bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
             fuzz-coverage fuzz-coverage "$lines" "$bytes" -- \
-            cargo test --profile test-opt --locked --features cli,harness --test fuzz_decoders \
+            cargo test --profile test-opt --locked --features cli,ffi,harness --test fuzz_decoders \
               the_gate_covers_every_explorer_target -- --exact
           grep -Fxq 'test the_gate_covers_every_explorer_target ... ok' tmp/logs/fuzz-coverage.log
 
@@ -887,7 +887,7 @@ jobs:
       # an empty selection in either invocation fails independently.
       - name: unit tests (debug, overflow checks armed) with an executed-test floor
         run: |
-          bash ../rust-fs-core/scripts/tier.sh --refuse-skips unit-debug -- cargo test --locked --lib
+          bash ../rust-fs-core/scripts/tier.sh --refuse-skips unit-debug -- cargo test --locked --features ffi --lib
           # Previous floor 601 plus two listed-directory index contracts in #816.
           # The two contracts ran with 777 unit cases on 2026-10-18.
           # The #817, #821, #822, #1040 and #1043 contracts add five cases: floor 608.
@@ -979,13 +979,13 @@ jobs:
       - run: cargo fmt --check
 
       - name: cargo clippy
-        run: bash ../rust-fs-core/scripts/tier.sh --refuse-skips clippy -- cargo clippy --locked --all-targets --features cli,harness -- -D warnings
+        run: bash ../rust-fs-core/scripts/tier.sh --refuse-skips clippy -- cargo clippy --locked --all-targets --features cli,ffi,harness -- -D warnings
 
       # Unix-only mutations can leave unused mut bindings on Windows (#617).
       # Clippy cross-checks every target without needing a Windows linker.
       - name: unit tests (test-opt) with an executed-test floor
         run: |
-          bash ../rust-fs-core/scripts/tier.sh --refuse-skips unit -- cargo test --profile test-opt --locked --lib
+          bash ../rust-fs-core/scripts/tier.sh --refuse-skips unit -- cargo test --profile test-opt --locked --features ffi --lib
           # The #1043 contract passed with 790 unit cases via local-unit.sh on 2026-10-18.
           # Previous floor 601 plus two listed-directory index contracts in #816.
           # The two contracts ran with 777 unit cases on 2026-10-18.
@@ -1005,10 +1005,10 @@ jobs:
       # zero catches nothing. Raise it when the files grow.
       - name: fixture-free repair journal framing and torn-tail tests
         run: |-
-          bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features plan-file --test main -- repair_journal::
+          bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features plan-file,ffi --test main -- repair_journal::
       - name: fixture-free integration tests with an executed-test floor
         run: |
-          bash ../rust-fs-core/scripts/tier.sh --refuse-skips mkfs -- cargo test --profile test-opt --locked --features cli,harness --test main -- mkfs_roundtrip:: mkfs_bin_smoke::
+          bash ../rust-fs-core/scripts/tier.sh --refuse-skips mkfs -- cargo test --profile test-opt --locked --features cli,ffi,harness --test main -- mkfs_roundtrip:: mkfs_bin_smoke::
           # Measured 16 executed (mkfs_roundtrip 9 + mkfs_bin_smoke 7) on
           # 2026-09-29, when mkfs_bin_smoke gained the --version test. Floor 15;
           # 16 since mkfs_bin_smoke gained the acl catalog test (#606).
@@ -1022,7 +1022,7 @@ jobs:
       # 5 executed on 2026-11-04; the floor catches the drop to zero.
       - name: fixture-free copy-repair tests with an executed-test floor
         run: |
-          bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features cli,harness --test main -- repair_plan_copy::
+          bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features cli,ffi,harness --test main -- repair_plan_copy::
           n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/suite.log | awk '{s+=$4} END{print s+0}')
           echo "tests executed: $n (floor 5)"
           if [ "$n" -lt 5 ]; then
@@ -1032,7 +1032,7 @@ jobs:
 
       - name: fixture-free copy-repair tests with an executed-test floor
         run: |
-          bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features cli,harness --test main -- repair_plan_copy::
+          bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored suite -- cargo test --profile test-opt --locked --features cli,ffi,harness --test main -- repair_plan_copy::
           n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/suite.log | awk '{s+=$4} END{print s+0}')
           echo "tests executed: $n (floor 5)"
           if [ "$n" -lt 5 ]; then
@@ -1046,7 +1046,7 @@ jobs:
           read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
           bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
             op-sequence-reference-model op-sequence-reference-model "$lines" "$bytes" -- \
-            cargo test --profile test-opt --locked --test main -- op_sequence_reference_model::
+            cargo test --profile test-opt --locked --features ffi --test main -- op_sequence_reference_model::
           n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/op-sequence-reference-model.log | awk '{s+=$4} END{print s+0}')
           # Eight declared contracts in #680, #731's named streams and #732's
           # EAs; zero selected is never a pass.
@@ -1057,7 +1057,7 @@ jobs:
           read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
           bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
             op-sequence-generator op-sequence-generator "$lines" "$bytes" -- \
-            cargo test --profile test-opt --locked --test main -- op_sequence_generator::
+            cargo test --profile test-opt --locked --features ffi --test main -- op_sequence_generator::
           n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/op-sequence-generator.log | awk '{s+=$4} END{print s+0}')
           # Eight declared fixture-free contracts in #681, #684's pin format,
           # #731's stream opcodes and #732's EA opcodes, on every host leg,
@@ -1069,7 +1069,7 @@ jobs:
           read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
           bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
             op-sequence-readback op-sequence-readback "$lines" "$bytes" -- \
-            cargo test --profile test-opt --locked --test main -- op_sequence_readback::
+            cargo test --profile test-opt --locked --features ffi --test main -- op_sequence_readback::
           n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/op-sequence-readback.log | awk '{s+=$4} END{print s+0}')
           # Four original seeds, four declared #682 image-harness contracts,
           # #683's corpus replay, #684's three shrink and capture contracts,
@@ -1084,13 +1084,13 @@ jobs:
           read -r lines bytes < <(awk '$1 == "mkfs" { print $2, $3 }' scripts/tier-budgets.txt)
           bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored \
             fuzz-coverage fuzz-coverage "$lines" "$bytes" -- \
-            cargo test --profile test-opt --locked --features cli,harness --test fuzz_decoders \
+            cargo test --profile test-opt --locked --features cli,ffi,harness --test fuzz_decoders \
               the_gate_covers_every_explorer_target -- --exact
           grep -Fxq 'test the_gate_covers_every_explorer_target ... ok' tmp/logs/fuzz-coverage.log
 
       - name: unit tests (debug, overflow checks armed) with an executed-test floor
         run: |
-          bash ../rust-fs-core/scripts/tier.sh --refuse-skips unit-debug -- cargo test --locked --lib
+          bash ../rust-fs-core/scripts/tier.sh --refuse-skips unit-debug -- cargo test --locked --features ffi --lib
           # Previous floor 601 plus two listed-directory index contracts in #816.
           # The two contracts ran with 777 unit cases on 2026-10-18.
           # The #817, #821, #822, #1040 and #1043 contracts add five cases: floor 608.
@@ -1158,7 +1158,7 @@ jobs:
       - name: Install the Darwin target
         run: rustup target add aarch64-apple-darwin
       - name: Build the Darwin library
-        run: cargo build --locked --release --lib --target aarch64-apple-darwin
+        run: cargo build --locked --release --features ffi --lib --target aarch64-apple-darwin
       - name: Memory the job held
         if: always()
         shell: bash
@@ -1329,7 +1329,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --profile test-opt --locked --lib c_abi_layout 2>&1 | tee c-abi-layout.log
+          cargo test --profile test-opt --locked --features ffi --lib c_abi_layout 2>&1 | tee c-abi-layout.log
           grep -q 'test result: ok. 2 passed' c-abi-layout.log
       - name: Compare Windows descriptors and verify retained evidence
         shell: bash
@@ -1389,7 +1389,7 @@ jobs:
           NTFS_LIST_RECORD_CHECK_IMAGES: tmp/list-record-check
         run: |
           $failed = @()
-          cargo test --locked --test main -- check_io_attribute_list_records:: --show-output
+          cargo test --locked --features ffi --test main -- check_io_attribute_list_records:: --show-output
           if ($LASTEXITCODE -ne 0) { $failed += 'check_io extension-record cases failed' }
           # Clean + readonly records the raw result without the Damaged
           # shape's implicit /F and post-repair /scan passes. The next step
@@ -1436,7 +1436,7 @@ jobs:
         env:
           NTFS_LIST_CHECK_IMAGES: tmp/list-check
         run: |
-          cargo test --locked --test main -- check_io_attribute_list_attributes:: --show-output
+          cargo test --locked --features ffi --test main -- check_io_attribute_list_attributes:: --show-output
           if ($LASTEXITCODE -ne 0) { throw 'attribute-list checker disagreed with its cases' }
           foreach ($case in @('clean', 'type', 'name', 'vcn', 'instance', 'unlisted-attribute', 'unlisted-record', 'self-entry', 'order-type')) {
             # Clean records a single raw verdict. The grader below checks
@@ -1472,7 +1472,7 @@ jobs:
         env:
           NTFS_ATTRLIST_NAME_ORDER: tmp/attrlist-names
         run: |
-          cargo test --locked --test main -- attrlist_name_order_windows::
+          cargo test --locked --features ffi --test main -- attrlist_name_order_windows::
           if ($LASTEXITCODE -ne 0) { throw 'Windows did not list every stream name it was handed' }
           Copy-Item test-disks/ntfs-attrlist-names.img tmp/attrlist-names/clean.img
           pwsh -File scripts/fs-windows-test-harness/win-chkdsk.ps1 `
@@ -1499,7 +1499,7 @@ jobs:
           New-Item -ItemType Directory -Force tmp/rescue-scan | Out-Null
           # Let the pipeline finish writing the transcript before propagating cargo's verdict.
           $PSNativeCommandUseErrorActionPreference = $false
-          cargo test --locked --test main -- rescue_scan_windows:: 2>&1 | Tee-Object -FilePath tmp/rescue-scan/windows-scan.log
+          cargo test --locked --features ffi --test main -- rescue_scan_windows:: 2>&1 | Tee-Object -FilePath tmp/rescue-scan/windows-scan.log
           exit $LASTEXITCODE
       - name: Retain the rescue scan Windows evidence
         if: ${{ !cancelled() && steps.rescue-scan.outcome != 'skipped' }}
@@ -1516,7 +1516,7 @@ jobs:
       - name: Windows reads a rescued and exported image, and chkdsk finds it clean
         shell: pwsh
         run: |
-          cargo test --locked --test main -- rescue_export_windows::
+          cargo test --locked --features ffi --test main -- rescue_export_windows::
           if ($LASTEXITCODE -ne 0) { throw 'the rescue could not export ntfs-cli-read.img' }
           # chkdsk grades the export before Windows has mounted it for the
           # hashes; KeepImage holds it for that second op, whose cleanup
@@ -1548,7 +1548,7 @@ jobs:
       - name: Windows reads an incomplete rescued export as dirty and every undamaged file intact
         shell: pwsh
         run: |
-          cargo test --locked --test main -- rescue_export_windows::an_incomplete_windows_export_is_written_for_windows_to_grade
+          cargo test --locked --features ffi --test main -- rescue_export_windows::an_incomplete_windows_export_is_written_for_windows_to_grade
           if ($LASTEXITCODE -ne 0) { throw 'the incomplete export of ntfs-cli-read.img is not the injected sectors, dirty' }
           $image = Join-Path $PWD 'tmp/rescue-export-incomplete/ntfs-cli-read.img'
           # The dirty query attaches the export first; KeepImage holds it for
@@ -1574,7 +1574,7 @@ jobs:
           if-no-files-found: warn
       - name: Ctrl-C interrupts the inventory CLI process
         shell: pwsh
-        run: cargo test --locked --features cli,harness --test cli_inventory_ctrl_c
+        run: cargo test --locked --features cli,ffi,harness --test cli_inventory_ctrl_c
       # A file Windows gave a long name and a generated 8.3 name, renamed by
       # fs.ntfs mv to another long name and to one that fits 8.3: chkdsk, the
       # listing and the bytes grade it, and both reports of the short name
@@ -1583,7 +1583,7 @@ jobs:
       - name: Windows grades fs.ntfs mv of a file with a DOS 8.3 name
         shell: pwsh
         run: |
-          cargo build --locked --features cli,harness --bin rust-fs-ntfs
+          cargo build --locked --features cli,ffi,harness --bin rust-fs-ntfs
           if ($LASTEXITCODE -ne 0) { throw 'the CLI did not build' }
           ./tests/scripts/mv-short-name-windows-oracle.ps1 `
             -Cli target/debug/rust-fs-ntfs.exe -OutDir tmp/mv-short-name
@@ -1605,7 +1605,7 @@ jobs:
       - name: Windows grades fs.ntfs mv into another directory
         shell: pwsh
         run: |
-          cargo build --locked --features cli,harness --bin rust-fs-ntfs
+          cargo build --locked --features cli,ffi,harness --bin rust-fs-ntfs
           if ($LASTEXITCODE -ne 0) { throw 'the CLI did not build' }
           ./tests/scripts/mv-across-directories-windows-oracle.ps1 `
             -Cli target/debug/rust-fs-ntfs.exe -OutDir tmp/mv-across-directories
@@ -1633,7 +1633,7 @@ jobs:
         shell: pwsh
         run: |
           pwsh -File test-disks/capture-usn-v2-records.ps1
-          cargo test --locked --test main -- usn_windows_capture::
+          cargo test --locked --features ffi --test main -- usn_windows_capture::
       # The fixtures upload below runs only on success, so a failed grade
       # would otherwise discard the bytes it graded. This keeps the raw
       # capture, fsutil's manifest and the tested head on every outcome, and
@@ -1685,7 +1685,7 @@ jobs:
           $m = Get-Content -Raw $env:NTFS_I30_SLACK_MANIFEST | ConvertFrom-Json
           $h = (Get-FileHash $env:NTFS_I30_SLACK_IMAGE -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($h -ne $m.image_sha256) { throw "image $h is not the captured $($m.image_sha256)" }
-          cargo test --locked --lib --features windows-i30-oracle index_slack::windows_capture
+          cargo test --locked --features ffi --lib --features ffi,windows-i30-oracle index_slack::windows_capture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # The capture writes its manifest and raw-scan diagnostic before it
       # judges PRECONDITION i30-raw-deleted-candidate, so a failed capture or
@@ -1710,14 +1710,14 @@ jobs:
         shell: pwsh
         run: |
           pwsh -File test-disks/capture-usn-journal-data.ps1
-          cargo test --locked --test main -- usn_cursor_windows_capture::
+          cargo test --locked --features ffi --test main -- usn_cursor_windows_capture::
       # What FSCTL_READ_USN_JOURNAL answers for the current, a future and a
       # wrong-identity cursor on that same journal, read-only (#609). The probe
       # ran inside the capture step, while the disposable volume was attached.
       - name: Probe Windows USN journal reads and grade cursor admission
         shell: pwsh
         run: |
-          cargo test --locked --test main -- usn_cursor_read_probe_windows::
+          cargo test --locked --features ffi --test main -- usn_cursor_read_probe_windows::
       # A volume Windows enforces quotas on, with a warning level and hard
       # limit of one owner's own, read here and checked against what
       # Windows' fsutil said about it before the detach (#868).
@@ -1727,7 +1727,7 @@ jobs:
         run: |
           pwsh -File test-disks/capture-quota-limits.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked --test main -- quota_limits_windows_capture::
+          cargo test --locked --features ffi --test main -- quota_limits_windows_capture::
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # fsutil's output, as printed and as parsed, kept on every outcome.
       - name: Upload the quota limits capture
@@ -1890,7 +1890,7 @@ jobs:
       # Built before the disk exists, so no phase waits on the compiler.
       - name: Build the 4096-byte sector fixture's test
         shell: pwsh
-        run: cargo test --locked --test main --no-run
+        run: cargo test --locked --features ffi --test main --no-run
       - name: "4Kn create: make the scratch VHDX"
         timeout-minutes: 2
         shell: pwsh
@@ -2020,20 +2020,20 @@ jobs:
       - name: The 4096-byte sector fixture is the volume Windows formatted
         shell: pwsh
         run: |-
-          cargo test --locked --test main -- fixture_4kn_windows::
+          cargo test --locked --features ffi --test main -- fixture_4kn_windows::
       # Windows gave that disk 1024-byte file records with one update
       # sequence word per 512 bytes: read whole, and writable (#1384, #1396).
       - name: The 4096-byte sector fixture's 1024-byte records read back
         shell: pwsh
         run: |-
-          cargo test --locked --test main -- small_records_4kn_windows::
+          cargo test --locked --features ffi --test main -- small_records_4kn_windows::
       # WRITE4K-02 (#1396): this crate creates, writes, renames and removes
       # files and directories in a copy of that volume; Windows then judges
       # the copy with chkdsk and its own listing and hashes.
       - name: This crate changes a copy of the 4096-byte sector volume
         shell: pwsh
         run: |-
-          cargo test --locked --test main -- write_4kn_windows::
+          cargo test --locked --features ffi --test main -- write_4kn_windows::
       # The control: the same grading of the volume Windows formatted, which
       # nothing else has written.
       - name: "4Kn control create: make the scratch VHDX"
@@ -2404,7 +2404,7 @@ jobs:
 
       - name: full suite with an executed-test floor
         run: |
-          bash ../rust-fs-core/scripts/tier.sh --refuse-skips suite -- cargo test --profile test-opt --locked --features cli,harness --no-fail-fast
+          bash ../rust-fs-core/scripts/tier.sh --refuse-skips suite -- cargo test --profile test-opt --locked --features cli,ffi,harness --no-fail-fast
           n=$(grep -aoE 'test result: ok\. [0-9]+ passed' tmp/logs/suite.log | awk '{s+=$4} END{print s+0}')
           # Previous floor 1370 plus the #644 recursive-walk fault contract,
           # three declared #731 named-stream contracts and three #732 EA
@@ -2438,7 +2438,7 @@ jobs:
       - name: list every test's outcome
         if: ${{ !cancelled() }}
         run: python3 scripts/test-outcomes.py list tmp/logs/suite.log tmp/logs/suite-outcomes.tsv
-      - run: bash ../rust-fs-core/scripts/tier.sh --refuse-skips clippy -- cargo clippy --locked --all-targets --features cli,harness -- -D warnings
+      - run: bash ../rust-fs-core/scripts/tier.sh --refuse-skips clippy -- cargo clippy --locked --all-targets --features cli,ffi,harness -- -D warnings
       - name: upload test logs
         if: always()
         uses: actions/upload-artifact@v4
