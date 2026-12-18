@@ -295,11 +295,11 @@ jobs:
   # the family's one copy (#428). This repository carried its own
   # package-cli matrix, attest-and-attach job and ../rust-fs-core/scripts/package-cli.sh,
   # one of ten copies that drifted. Core's workflow builds the multi-call
-  # binary `rust-fs-ntfs` natively on darwin-arm64 and linux-x86_64, runs
-  # `../rust-fs-core/scripts/package-cli.sh` -- which lays the tarball out as an install
+  # binary `rust-fs-ntfs` natively on darwin-arm64, linux-x86_64 and linux-arm64,
+  # runs `../rust-fs-core/scripts/package-cli.sh` -- which lays the tarball out as an install
   # prefix and checks it, with the names, man sections and licences from
-  # Cargo.toml's [package.metadata.package-cli] -- and attaches both
-  # tarballs, as rust-fs-ntfs-<version>-<platform>.tar.gz, once both legs
+  # Cargo.toml's [package.metadata.package-cli] -- and attaches the
+  # tarballs, as rust-fs-ntfs-<version>-<platform>.tar.gz, once the legs
   # pass. The pull-request `cli` job runs the same package-cli.
   #
   # PINNED BY COMMIT, because the called workflow runs with the grants below.
@@ -320,7 +320,7 @@ jobs:
       contents: write
       id-token: write
       attestations: write
-    uses: antimatter-studios/rust-fs-core/.github/workflows/release-cli.yml@01be7ff08f513a783fbf57040805ceca891e26de # latest + the commits after it
+    uses: antimatter-studios/rust-fs-core/.github/workflows/release-cli.yml@194332d50feb9b2ae540457b46c7a7d0cd8065ae # v0.7.1
       # PINNED TO A COMMIT, not a tag: this job holds id-token and attestations, and a job
       # holding a token must not run whatever a tag points at today (tests/scripts/
       # release-cli-from-core.sh refuses a tag or a moving ref here). The sibling

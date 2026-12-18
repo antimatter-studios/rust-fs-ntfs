@@ -185,6 +185,13 @@ are documented there.
 Release highlights in reverse chronological order. See [CHANGELOG.md](CHANGELOG.md)
 for the complete release history.
 
+### 2026-12-18 — 0.12.0
+
+- A directory can move into another directory, keeping its record and
+  children; a move into itself or below itself is refused.
+- The release attaches linux-arm64 command-line tarballs beside
+  darwin-arm64 and linux-x86_64, and the Windows zips.
+
 ### 2026-12-16 — 0.11.0
 
 - `fsck.ntfs` can save a dry-run repair plan and apply it either in place
