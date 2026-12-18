@@ -250,6 +250,7 @@ mod write_ea;
 mod write_grow;
 mod write_link;
 mod write_mkdir;
+mod write_move_directory;
 mod write_promote;
 mod write_rename;
 mod write_rename_varlen;

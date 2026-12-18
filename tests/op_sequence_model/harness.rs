@@ -380,8 +380,8 @@ fn known_refusal(op: &Op, error: &Error) -> bool {
     ) && error.kind() == Kind::Refused
         && (error.contains("this driver does not move")
             || error.contains("is an attribute this driver moves"));
-    // `move_to` documents that a directory, and a name with a separate DOS
-    // 8.3 alias, is not yet moved into another directory (#600, #1591).
+    // `move_to` documents that a name with a separate DOS
+    // 8.3 alias is not yet moved into another directory (#600, #1591).
     let unmoved_name = matches!(op, Op::Move { .. })
         && error.kind() == Kind::Refused
         && error.contains("not yet moved into another directory");

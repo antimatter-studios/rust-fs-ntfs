@@ -112,10 +112,10 @@ name, through the library's `move_to`. The model keeps the node, its links,
 streams and EAs; into the same directory it is a rename without replacement,
 elsewhere an existing name is refused unless it is another name of the same
 node, and a directory may not move into itself or below itself. The opcode's
-high bit aims it at a directory. The model accepts a directory move that
-`move_to` documents it does not yet make, so the harness accepts that refusal
-when the model accepted the move, records it in `refusals.tsv` as advisory,
-and still requires the whole snapshot unchanged. Taking the opcode modulo 14
+high bit aims it at a directory. The model and `move_to` both move a directory
+with its children into another directory, keeping its record, and refuse a move
+into itself or below itself without changing the volume. The harness requires
+the whole snapshot unchanged after every refusal. Taking the opcode modulo 14
 moved the byte decoder: a raw libFuzzer input from before this change decodes
 to other operations, while the JSON corpus is unchanged.
 `cross-parent-move-v1.json` moves a hard-linked file with a stream and an EA

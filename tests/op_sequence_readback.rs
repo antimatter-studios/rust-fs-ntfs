@@ -430,11 +430,23 @@ fn cross_parent_move_workload_checks_fifteen_step_checkpoints_on_every_geometry(
     let seed = Path::new(CORPUS).join("cross-parent-move-v1.json");
     let (moves, _) =
         generator::decode_regression(&common::read_small_file(&seed).unwrap()).unwrap();
-    // The destination collision and the documented directory-move refusal.
+    // The destination collision at step 13 is refused. The directory move at
+    // step 15 carries /A/sub to /B/sub2, so step 19 follows its child there.
     let mut operations: Vec<_> = moves
         .into_iter()
         .enumerate()
-        .map(|(index, op)| (op, !matches!(index + 1, 13 | 15)))
+        .map(|(index, op)| {
+            let step = index + 1;
+            let op = match op {
+                Op::Move { parent, name, .. } if step == 19 => Op::Move {
+                    path: "/B/sub2/É-𝄞".into(),
+                    parent,
+                    name,
+                },
+                op => op,
+            };
+            (op, step != 13)
+        })
         .collect();
     operations.extend([
         (
@@ -448,28 +460,28 @@ fn cross_parent_move_workload_checks_fifteen_step_checkpoints_on_every_geometry(
         ),
         (
             Op::Create {
-                parent: "/A/sub".into(),
+                parent: "/B/sub2".into(),
                 name: "a".repeat(255),
             },
             true,
         ),
         (
             Op::Create {
-                parent: "/A/sub".into(),
+                parent: "/B/sub2".into(),
                 name: "a".repeat(256),
             },
             false,
         ),
         (
             Op::Create {
-                parent: "/A/sub".into(),
+                parent: "/B/sub2".into(),
                 name: "é".into(),
             },
             true,
         ),
         (
             Op::Create {
-                parent: "/A/sub".into(),
+                parent: "/B/sub2".into(),
                 name: "É".into(),
             },
             false,

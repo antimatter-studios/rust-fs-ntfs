@@ -1,16 +1,15 @@
 # fs.ntfs mv, as installed: a name renamed within its directory -- to a
 # name of the same length, a longer one and a shorter one, a case-only
 # rename, a directory, a file whose data is not resident, a Unicode name --
-# keeping the file's record and bytes; a file moved into another
-# directory, under its own name or a new one; a rename onto itself that writes
-# nothing; --text and --offset; and every refusal, each leaving the image
-# byte-identical: a directory moved to another directory (exit 3, which
-# this driver cannot do), a name already there as Windows compares names,
-# in the same directory or another, a missing source,
-# the names Windows cannot address, the root, `.`, a metafile, a trailing
-# `/` on a file, a dirty volume and the usage errors. What Windows makes of
-# a renamed volume is the cli-rename-win-verify-chkdsk scenario in
-# test-matrix.json.
+# keeping the file's record and bytes; a file or directory moved into
+# another directory, under its own name or a new one; a rename onto itself
+# that writes nothing; --text and --offset; and every refusal, each leaving
+# the image byte-identical: a directory moved to itself or below itself, a
+# name already there as Windows compares names, in the same directory or
+# another, a missing source, the names Windows cannot address, the root,
+# `.`, a metafile, a trailing `/` on a file, a dirty volume and the usage
+# errors. What Windows makes of a renamed volume is the
+# cli-rename-win-verify-chkdsk scenario in test-matrix.json.
 source "$(dirname "$0")/lib.sh"
 
 img="$SANDBOX/mv.img"
@@ -126,10 +125,12 @@ missing() {
     check "mv $* leaves the image byte-identical" cmp -s "$img" "$SANDBOX/before.img"
 }
 
-# A directory into another directory is a move this driver cannot make:
-# exit 3, by name.
-refused 3 'not implemented.*director' /docs /e/docs
-refused 3 'not implemented.*director' /docs/ /e/docs/
+# A directory into another directory moves with its children, keeping its
+# record; and back. A directory below itself is refused by the cycle, not as
+# an unimplemented directory move.
+moved /docs /e/docs -
+moved /e/docs /docs -
+refused 1 'below it' /docs /docs/new
 # A name already there, as Windows compares names: through $UpCase, so
 # case does not tell two names apart.
 refused 4 'already exists' /S.TXT /large-renamed.bin

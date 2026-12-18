@@ -473,7 +473,7 @@ fn command() -> Cmd {
         )
         .subcommand(
             Cmd::new("mv")
-                .about("Give a file or directory a new name, a file perhaps in another directory")
+                .about("Give a file or directory a new name, perhaps in another directory")
                 .arg(
                     Arg::new("source")
                         .value_name("SOURCE")
@@ -2386,7 +2386,9 @@ fn directory(dev: &mut Device, path: &str) -> Result<u64, Error> {
 /// and leaves it byte-identical: first what this verb decides itself, then
 /// the rename rehearsed in full, so the library refuses whatever it would
 /// refuse on the real volume, in the same words. A rename that would change
-/// nothing succeeds without opening the image for writing either.
+/// nothing succeeds without opening the image for writing either. A directory
+/// moves into another directory under its own or a new name, keeping its
+/// record and children, and a move below itself is refused.
 fn rename(target: &OsString, offset: u64, source: &str, path: &str) -> Result<Outcome, CliError> {
     if let Some((from, into, name)) = renamable(target, offset, source, path)? {
         edit_namespace(target, offset, source, |dev| match into {
@@ -2410,9 +2412,9 @@ type Rename<'p> = (String, Option<&'p str>, &'p str);
 /// - `.`, `..` or the root as either path;
 /// - a directory part of either path that does not resolve, or is not a
 ///   directory, `source`'s first;
-/// - a missing `source`; a directory moved to another directory, the move
-///   this driver cannot make, exit 3; a trailing `/` on either path when
-///   `source` is not a directory; a new name too long for NTFS;
+/// - a missing `source`; a directory moved to itself or below itself;
+///   a trailing `/` on either path when `source` is not a directory; a new
+///   name too long for NTFS;
 /// - whatever the library refuses: a name Windows cannot address, a name
 ///   already there as Windows compares names (through `$UpCase`), a
 ///   metafile, and a volume not fit to be written.
@@ -2440,12 +2442,6 @@ fn renamable<'p>(
     let is_dir = read::read_stat(&mut dev, record)
         .map_err(|e| state_error(source, e))?
         .is_dir;
-    if is_dir && into.is_some() {
-        return Err(CliError::not_implemented(format!(
-            "mv of a directory across directories: {source} is in {from_parent} and {path} in \
-             {to_parent}; this driver moves a directory only within its own directory"
-        )));
-    }
     if !is_dir && (from_slash || to_slash) {
         let p = if from_slash { source } else { path };
         return Err(CliError::refused_by_state(format!("{p}: not a directory")));
