@@ -454,6 +454,12 @@ case "$step" in
                 index($1, from "/") == 1 { $1 = to substr($1, length(from) + 1) }
                 { print }' "$work/files" >"$work/f"
             cp "$work/f" "$work/files"
+            # A name recorded below a directory already renamed follows the
+            # directory to its new place.
+            awk -F '\t' -v from="$1" -v to="$2" 'BEGIN { OFS = FS }
+                $1 == "name" && ($2 == from || index($2, from "/") == 1) { $2 = to substr($2, length(from) + 1) }
+                { print }' "$manifest" >"$work/m"
+            cp "$work/m" "$manifest"
             printf 'name\t%s\n' "$2" >>"$manifest"
             if [ "$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')" != "$(printf '%s' "$2" | tr '[:lower:]' '[:upper:]')" ]; then
                 printf 'absent\t%s\n' "$1" >>"$manifest"
