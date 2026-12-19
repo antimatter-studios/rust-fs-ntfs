@@ -23,7 +23,7 @@ name: Release
 # The `cli` feature's multi-call binary ships; `rust-ntfs`, the CLI the test
 # matrix drives, does not.
 #
-# `--features cli,harness` on the suite and on clippy: the multi-call target
+# `--features cli,ffi,harness` on the suite and on clippy: the multi-call target
 # requires `cli` and the matrix's `rust-ntfs` the test-only `harness`, and
 # cargo silently leaves out a target whose features are off -- its tests and
 # its lints with it.

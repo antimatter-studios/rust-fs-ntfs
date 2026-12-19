@@ -120,7 +120,7 @@ def validate(configuration):
     require("if" not in darwin, "ci.yml: the Darwin build must run on every event")
     require(any(step.get("run") == "rustup target add aarch64-apple-darwin"
                 for step in darwin["steps"]), "ci.yml: Darwin target installation is missing")
-    require(any(step.get("run") == "cargo build --locked --release --lib --target aarch64-apple-darwin"
+    require(any(step.get("run") == "cargo build --locked --release --features ffi --lib --target aarch64-apple-darwin"
                 for step in darwin["steps"]), "ci.yml: Darwin cross-build is missing")
     require("darwin-cross" in jobs["ci-ok"]["needs"], "ci.yml: Darwin build must gate ci-ok")
     changes = jobs["changes"]
@@ -171,7 +171,7 @@ for mutation in ("missing-trigger", "path-filter", "branch-filter", "job-gate", 
     elif mutation == "missing-darwin-build":
         # The build step by what it runs: the memory report, not the build, is last.
         build = next(step for step in jobs["darwin-cross"]["steps"]
-                     if step.get("run") == "cargo build --locked --release --lib --target aarch64-apple-darwin")
+                     if step.get("run") == "cargo build --locked --release --features ffi --lib --target aarch64-apple-darwin")
         build["run"] = "echo no build"
     elif mutation == "ungated-darwin":
         jobs["ci-ok"]["needs"].remove("darwin-cross")

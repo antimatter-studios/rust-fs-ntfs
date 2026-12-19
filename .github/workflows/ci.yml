@@ -297,7 +297,7 @@ jobs:
         with:
           toolchain: "1.95.0"
       - name: Build the shared library without changing the declared crate types
-        run: cargo rustc --profile test-opt --lib --crate-type cdylib
+        run: cargo rustc --profile test-opt --features ffi --lib --crate-type cdylib
       - name: Compile the independent C layout and call probe
         run: cc -std=c11 -Wall -Werror -Iinclude tests/python/abi_volume_info.c -Ltarget/test-opt -lfs_ntfs -Wl,-rpath,"$PWD/target/test-opt" -o target/abi_volume_info
       - name: Decompress the Windows-recovered fixture
@@ -368,7 +368,7 @@ jobs:
         with:
           toolchain: "1.95.0"
       - name: Build the shared library without changing the declared crate types
-        run: cargo rustc --profile test-opt --lib --crate-type cdylib
+        run: cargo rustc --profile test-opt --features ffi --lib --crate-type cdylib
       - name: Restore Windows-authored fixtures as sparse files and verify their SHA-256
         env:
           GH_TOKEN: ${{ github.token }}

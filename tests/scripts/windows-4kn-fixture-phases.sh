@@ -96,7 +96,7 @@ for _, step in grade_steps + control_steps:
     assert f'--lifecycle test-disks/{name}.lifecycle.log' in run, f'{phase} must name its last retained phase on timeout'
     assert (step.get('if') == 'always()') == (phase == 'cleanup'), f'only cleanup runs after a failed phase, not {phase}'
 writes = [index for index, step in enumerate(steps)
-          if str(step.get('run', '')).strip() == 'cargo test --locked --test main -- write_4kn_windows::']
+          if str(step.get('run', '')).strip() == 'cargo test --locked --features ffi --test main -- write_4kn_windows::']
 assert writes and writes[0] < grade_steps[0][0], 'the volume is written before Windows grades it'
 print('4Kn workflow: one bounded step per phase, in a job of its own, diagnostics retained')
 PY

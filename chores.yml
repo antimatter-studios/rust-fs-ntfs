@@ -310,7 +310,7 @@ tasks:
       - |
         rustup target add aarch64-apple-darwin
       - |
-        cargo build --locked --release --lib --target aarch64-apple-darwin
+        cargo build --locked --release --features ffi --lib --target aarch64-apple-darwin
 
   test:readonly-file-name:
     desc: 'The readonly file-name test, through the suite tier'
@@ -340,7 +340,7 @@ tasks:
       - |
         python3 -m unittest -v tests/python/test_record_binding.py
       - |
-        cargo rustc --profile test-opt --lib --crate-type cdylib
+        cargo rustc --profile test-opt --features ffi --lib --crate-type cdylib
       - |
         cc -std=c11 -Wall -Werror -Iinclude tests/python/abi_volume_info.c -Ltarget/test-opt -lfs_ntfs -Wl,-rpath,"$PWD/target/test-opt" -o target/abi_volume_info
       - |
@@ -359,7 +359,7 @@ tasks:
       CARGO_BUILD_JOBS: '2'
     cmds:
       - |
-        cargo rustc --profile test-opt --lib --crate-type cdylib
+        cargo rustc --profile test-opt --features ffi --lib --crate-type cdylib
       - |
         bash scripts/sparse-fixtures.sh test-disks
       - |
