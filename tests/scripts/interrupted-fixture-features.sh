@@ -44,7 +44,7 @@ checks = [
 ]
 for document, label in [(workflow, "CI"), (chores, "chore test:suite")]:
     checks.append((
-        "cargo test --profile test-opt --locked --features cli,harness --no-fail-fast" in document,
+        "cargo test --profile test-opt --locked --features cli,ffi,harness --no-fail-fast" in document,
         f"{label} runs every interrupted-fixture test with cli",
     ))
 failures = [description for passed, description in checks if not passed]

@@ -239,6 +239,7 @@ multi-VM test matrix (`test-matrix.json`) has Windows mount, write and
 |---|---|---|---|---|
 | C ABI: path and handle entry points, path and callback transports, fs_core devices | Supported | 0.1.0; handles and fs_core 0.1.3 | | `capi_create.rs`, `capi_write_content.rs`, `capi_handle_rw.rs`, `capi_fs_core_rw.rs`, `capi_fsck_callbacks.rs` |
 | C ABI errno: 0 after success, decided where the error is raised | Supported | 0.7.0 | | `errno_companion.rs`, `errno_as_data.rs`, `errno_kinds.rs` |
+| C ABI behind the `ffi` feature | Experimental; `capi` and rust-fs-core's `ffi` module beneath it compile only with `features = ["ffi"]`, so a Rust crate depending on this one links no second copy of core's `fs_core_*` symbols; a C consumer asks for `ffi`, and `chore staticlib` builds every function the headers declare | Unreleased (#641) | #641 | `tests/ffi_is_opt_in.rs`, `scripts/check-ffi-symbols.sh` |
 | Rust facade (`facade::Filesystem`), typed errors | Supported | 0.1.0; typed errors 0.7.0 | | `facade.rs`, `error_paths.rs` |
 | `fs.ntfs` `ls`, `read`, `get`/`info`, `write`, `mkdir`, `set label` (`--features cli`) | Supported | 0.6.0 | | `cli_verbs.rs`, `tests/cli/test-fs.sh`, `tests/cli/test-write.sh` |
 | `fs.ntfs` `rm`, `rmdir` (`--features cli`) | Supported | 0.10.0 | #550 | `tests/cli/test-rm.sh`, matrix `cli-empty-directory-win-verify-chkdsk` |

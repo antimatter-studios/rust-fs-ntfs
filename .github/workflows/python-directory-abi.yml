@@ -69,7 +69,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
-      - run: nice -n 10 cargo rustc --profile test-opt --locked --lib --crate-type cdylib
+      - run: nice -n 10 cargo rustc --profile test-opt --locked --features ffi --lib --crate-type cdylib
       - run: cc -std=c11 -Wall -Werror -Iinclude tests/python/abi_dir_listing.c -Ltarget/test-opt -lfs_ntfs -Wl,-rpath,"$PWD/target/test-opt" -o target/abi_dir_listing
       - run: gunzip -c test-disks/windows-interrupted-1.recovered.img.gz > target/python-abi.img
       - name: Record the exact checkout and reference version

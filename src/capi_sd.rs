@@ -5,8 +5,8 @@
 //! ACE and callback bytes stay exactly as stored. Parsing and bounds are
 //! [`crate::security_descriptor`]'s.
 
+use crate::capi::{ffi_guard, set_einval};
 use crate::security_descriptor::{AclState, Component, DecodeError, ErrorKind, SecurityDescriptor};
-use crate::{ffi_guard, set_einval};
 use std::ffi::{c_int, c_void};
 
 /// Where and why a descriptor is malformed. `kind` is `FS_NTFS_SD_ERR_*`,
