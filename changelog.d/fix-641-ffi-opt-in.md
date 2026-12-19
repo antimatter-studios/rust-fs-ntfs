@@ -8,3 +8,4 @@
   `ffi`; `chore staticlib` does. The crate adopts rust-fs-core 0.7.1, and
   `scripts/check-ffi-symbols.sh` checks the built archive against the
   headers.
+- **The lockfiles adopt serde 1.0.230**, replacing the yanked 1.0.229.
