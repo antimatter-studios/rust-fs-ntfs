@@ -11282,6 +11282,13 @@ mod tests {
         let plan = plan_io(&mut dev, "/", &[Edit::SetOwner(NETWORK_SERVICE.to_vec())])
             .expect("plan setting the root owner to NETWORK SERVICE");
         write_io(&mut dev, "/", &plan).expect("write the root owner");
+        let plan = plan_io(
+            &mut dev,
+            "/known.txt",
+            &[Edit::SetOwner(NETWORK_SERVICE.to_vec())],
+        )
+        .expect("plan setting the known file owner to NETWORK SERVICE");
+        write_io(&mut dev, "/known.txt", &plan).expect("write the known file owner");
         let after_owner = quota::tables_io(&mut dev).unwrap();
         let known_used = after_owner
             .records
@@ -11292,15 +11299,15 @@ mod tests {
             .bytes_used;
         assert_eq!(
             known_used, 0,
-            "changing the root owner moved its charge off Administrators"
+            "changing the file owner moved its charge off Administrators"
         );
         let moved = &after_owner
             .records
             .iter()
             .find(|(id, _)| *id == 0x101)
-            .expect("the new owner gets its $Q entry when the root owner changes")
+            .expect("the new owner gets its $Q entry when the file owner changes")
             .1;
-        assert_eq!(moved.bytes_used, record_size, "the root's charge moved");
+        assert_eq!(moved.bytes_used, record_size, "the file's charge moved");
         assert_eq!(moved.sid.as_deref(), Some(&NETWORK_SERVICE[..]));
 
         let stranger = create_file_io(&mut dev, "/", "stranger.txt").unwrap();
