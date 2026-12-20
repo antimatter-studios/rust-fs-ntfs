@@ -262,6 +262,47 @@ pub fn access_check(
     .finish(wanted, maximum))
 }
 
+#[cfg(test)]
+const OBJECT_INHERIT_ACE: u8 = 0x01;
+#[cfg(test)]
+const CONTAINER_INHERIT_ACE: u8 = 0x02;
+#[cfg(test)]
+const NO_PROPAGATE_INHERIT_ACE: u8 = 0x04;
+#[cfg(test)]
+const INHERITED_ACE: u8 = 0x10;
+#[cfg(test)]
+const DACL_PROTECTED: u16 = 0x1000;
+#[cfg(test)]
+const SACL_PROTECTED: u16 = 0x2000;
+#[cfg(test)]
+const CREATOR_OWNER: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0];
+#[allow(dead_code)]
+const CREATOR_GROUP: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 3, 1, 0, 0, 0];
+
+/// The kind of object being created: a file inherits object-inherit ACEs and a
+/// directory inherits container-inherit ACEs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewObject {
+    File,
+    Directory,
+}
+
+/// Builds the descriptor of a new object created in `parent`.
+pub fn created_descriptor(
+    _parent: &SecurityDescriptor<'_>,
+    _creator: Option<&SecurityDescriptor<'_>>,
+    _object: NewObject,
+    _owner: &[u8],
+    _group: &[u8],
+    _mapping: &GenericMapping,
+) -> Result<Vec<u8>, AccessError> {
+    Err(AccessError::Unsupported {
+        sacl: false,
+        ace_index: 0,
+        ace_type: 0,
+    })
+}
+
 /// What decides one right in [`explain`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
@@ -657,6 +698,7 @@ fn holds(token: &Token, sid: &[u8], deny: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::security_descriptor::{AceBody, OwnedAce, OwnedAcl};
 
     fn sid(sub: &[u32], authority: u8) -> Vec<u8> {
         let mut b = vec![1, sub.len() as u8, 0, 0, 0, 0, 0, authority];
@@ -1251,6 +1293,242 @@ mod tests {
             explain(&sd, &token(), 0x1, &GenericMapping::FILE),
             Err(AccessError::Unsupported { ace_index: 0, .. })
         ));
+    }
+
+    fn created(
+        parent: &[u8],
+        creator: Option<&[u8]>,
+        object: NewObject,
+        owner: &[u8],
+        group: &[u8],
+    ) -> (Vec<u8>, SecurityDescriptor<'static>) {
+        let p = SecurityDescriptor::parse(parent).expect("parent parses");
+        let c = creator.map(|b| SecurityDescriptor::parse(b).expect("creator parses"));
+        let bytes = created_descriptor(&p, c.as_ref(), object, owner, group, &GenericMapping::FILE)
+            .expect("descriptor is created");
+        let leaked: &'static [u8] = Box::leak(bytes.clone().into_boxed_slice());
+        let parsed = SecurityDescriptor::parse(leaked).expect("created descriptor parses");
+        (bytes, parsed)
+    }
+
+    fn dacl_aces(sd: &SecurityDescriptor<'_>) -> Vec<OwnedAce> {
+        sd.dacl()
+            .map(|a| OwnedAcl::from_acl(a).aces)
+            .unwrap_or_default()
+    }
+
+    fn ace_sid(ace: &OwnedAce) -> Vec<u8> {
+        match &ace.body {
+            AceBody::Fields { sid, .. } => sid.clone(),
+            AceBody::Raw(_) => panic!("expected decoded ACE fields"),
+        }
+    }
+
+    fn ace_mask(ace: &OwnedAce) -> u32 {
+        match &ace.body {
+            AceBody::Fields { mask, .. } => *mask,
+            AceBody::Raw(_) => panic!("expected decoded ACE fields"),
+        }
+    }
+
+    #[test]
+    fn a_new_file_inherits_object_inherit_aces_with_creator_and_generic_mapping() {
+        let parent = descriptor(
+            &other(),
+            Some(&[
+                ace(0, CONTAINER_INHERIT_ACE, 0x1, &world()),
+                ace(0, OBJECT_INHERIT_ACE, GENERIC_READ, &world()),
+                ace(
+                    1,
+                    OBJECT_INHERIT_ACE | NO_PROPAGATE_INHERIT_ACE,
+                    DELETE,
+                    &world(),
+                ),
+                ace(
+                    0,
+                    OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                    0x1,
+                    &CREATOR_OWNER,
+                ),
+            ]),
+            None,
+        );
+        let (_, child) = created(&parent, None, NewObject::File, &user(), &sid(&[18], 5));
+        let aces = dacl_aces(&child);
+        assert_eq!(
+            aces.len(),
+            3,
+            "the container-inherit-only ACE is not inherited"
+        );
+        assert_eq!(aces[0].flags, INHERITED_ACE);
+        assert_eq!(ace_mask(&aces[0]), GenericMapping::FILE.read);
+        assert_eq!(ace_sid(&aces[0]), world());
+        assert_eq!(aces[1].flags, INHERITED_ACE);
+        assert_eq!(ace_mask(&aces[1]), DELETE);
+        assert_eq!(aces[2].flags, INHERITED_ACE);
+        assert_eq!(ace_sid(&aces[2]), user(), "CREATOR OWNER becomes the owner");
+        // The effective inherited ACE decides for the child itself.
+        assert_eq!(
+            access_check(
+                &child,
+                &token(),
+                GenericMapping::FILE.read,
+                &GenericMapping::FILE
+            )
+            .expect("decided"),
+            Decision {
+                granted: GenericMapping::FILE.read,
+                allowed: true
+            }
+        );
+        assert_eq!(child.owner.expect("owner").as_bytes(), user());
+    }
+
+    #[test]
+    fn a_new_directory_inherits_container_flags_and_passes_them_on() {
+        let parent = descriptor(
+            &other(),
+            Some(&[
+                ace(0, CONTAINER_INHERIT_ACE, 0x2, &world()),
+                ace(0, CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE, 0x4, &world()),
+                ace(
+                    0,
+                    CONTAINER_INHERIT_ACE | NO_PROPAGATE_INHERIT_ACE,
+                    0x100,
+                    &world(),
+                ),
+                ace(0, OBJECT_INHERIT_ACE | INHERIT_ONLY_ACE, 0x1, &world()),
+                ace(
+                    0,
+                    OBJECT_INHERIT_ACE | NO_PROPAGATE_INHERIT_ACE,
+                    0x100,
+                    &world(),
+                ),
+            ]),
+            None,
+        );
+        let (_, directory) = created(&parent, None, NewObject::Directory, &user(), &sid(&[18], 5));
+        let aces = dacl_aces(&directory);
+        assert_eq!(aces.len(), 4);
+        assert_eq!(aces[0].flags, INHERITED_ACE | CONTAINER_INHERIT_ACE);
+        assert_eq!(
+            aces[1].flags,
+            INHERITED_ACE | CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE
+        );
+        assert_eq!(aces[2].flags, INHERITED_ACE);
+        assert_eq!(
+            aces[3].flags,
+            INHERITED_ACE | INHERIT_ONLY_ACE | OBJECT_INHERIT_ACE
+        );
+        // The inherit-only ACE does not decide access here, but a file in this
+        // directory inherits it as an effective ACE.
+        assert_eq!(
+            access_check(&directory, &token(), 0x1, &GenericMapping::FILE).expect("decided"),
+            Decision {
+                granted: 0,
+                allowed: false
+            }
+        );
+        let directory_bytes = directory.as_bytes().to_vec();
+        let (_, file) = created(
+            &directory_bytes,
+            None,
+            NewObject::File,
+            &user(),
+            &sid(&[18], 5),
+        );
+        let file_aces = dacl_aces(&file);
+        assert_eq!(
+            file_aces.last().expect("inherited ACE").flags,
+            INHERITED_ACE
+        );
+        assert_eq!(
+            access_check(&file, &token(), 0x1, &GenericMapping::FILE).expect("decided"),
+            Decision {
+                granted: 0x1,
+                allowed: true
+            }
+        );
+    }
+
+    #[test]
+    fn a_creators_protected_dacl_and_sacl_keep_the_parents_aces_out() {
+        const HIGH: u32 = 0x3000;
+        const MEDIUM: u32 = 0x2000;
+        let parent = descriptor(
+            &other(),
+            Some(&[ace(
+                0,
+                OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                0x1,
+                &world(),
+            )]),
+            Some(&[ace(
+                0x11,
+                OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                NO_WRITE_UP,
+                &sid(&[HIGH], 16),
+            )]),
+        );
+        let mut explicit = descriptor(&user(), Some(&[ace(0, 0, 0x2, &user())]), Some(&[]));
+        explicit[2..4].copy_from_slice(
+            &(0x8000u16 | 0x0004 | 0x0010 | DACL_PROTECTED | SACL_PROTECTED).to_le_bytes(),
+        );
+        let (_, protected) = created(
+            &parent,
+            Some(&explicit),
+            NewObject::File,
+            &other(),
+            &sid(&[18], 5),
+        );
+        assert_ne!(protected.header.control & DACL_PROTECTED, 0);
+        assert_ne!(protected.header.control & SACL_PROTECTED, 0);
+        let aces = dacl_aces(&protected);
+        assert_eq!(aces.len(), 1, "the parent ACE is kept out");
+        assert_eq!(ace_mask(&aces[0]), 0x2);
+        assert_eq!(
+            access_check(
+                &protected,
+                &token_at(MEDIUM),
+                FILE_WRITE_DATA,
+                &GenericMapping::FILE
+            )
+            .expect("decided"),
+            Decision {
+                granted: 0x2,
+                allowed: true
+            },
+            "the parent's high label was not inherited"
+        );
+        let mut unprotected = explicit.clone();
+        unprotected[2..4].copy_from_slice(&(0x8000u16 | 0x0004 | 0x0010).to_le_bytes());
+        let (_, child) = created(
+            &parent,
+            Some(&unprotected),
+            NewObject::File,
+            &other(),
+            &sid(&[18], 5),
+        );
+        assert_eq!(child.header.control & (DACL_PROTECTED | SACL_PROTECTED), 0);
+        let aces = dacl_aces(&child);
+        assert_eq!(aces.len(), 2, "the explicit ACE precedes the inherited one");
+        assert_eq!(aces[0].flags, 0);
+        assert_eq!(aces[1].flags, INHERITED_ACE);
+        assert_eq!(ace_mask(&aces[1]), 0x1);
+        assert_eq!(
+            access_check(
+                &child,
+                &token_at(MEDIUM),
+                FILE_WRITE_DATA,
+                &GenericMapping::FILE
+            )
+            .expect("decided"),
+            Decision {
+                granted: 0,
+                allowed: false
+            },
+            "the inherited high label refuses write-up"
+        );
     }
 
     #[test]
