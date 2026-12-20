@@ -1754,19 +1754,15 @@
           "keep_image": "true"
         },
         {
+          "op": "win-write-content",
+          "path": "/f",
+          "content": "kept",
+          "keep_image": "true"
+        },
+        {
           "op": "ship-to-host",
           "src": "{vm.workdir}/{scenario.image}",
           "dest": "{image_dir}/{run_id}/{scenario.image}"
-        },
-        {
-          "op": "mac-touch",
-          "parent": "/",
-          "basename": "f"
-        },
-        {
-          "op": "mac-write",
-          "path": "/f",
-          "content": "kept"
         },
         {
           "op": "mac-edit-security",
@@ -1803,7 +1799,7 @@
         }
       ],
       "image": "nfs-win-format-mac-edit-security-win-verify-chkdsk.img",
-      "_notes": "Windows formats the volume; this crate creates /f with data, then edits its security descriptor through descriptor_edit::plan_io/write_io: DACL protected, group LOCAL SYSTEM, and a deny-Everyone write-data ACE at index 0, added to $Secure and the file's security id. Windows checks the edited descriptor with GetFileSecurityW and the file data, across a remount, and chkdsk grades the volume Clean in readonly and /scan (#1586, ACCESS-04)."
+      "_notes": "Windows formats the volume and writes /f with data; this crate then edits its security descriptor through descriptor_edit::plan_io/write_io: DACL protected, group LOCAL SYSTEM, and a deny-Everyone write-data ACE at index 0, added to $Secure and the file's security id. Windows checks the edited descriptor with GetFileSecurityW and the file data, across a remount, and chkdsk grades the volume Clean in readonly and /scan (#1586, ACCESS-04)."
     },
     "mac-format-mac-add-security-win-chkdsk": {
       "status": "pending",
