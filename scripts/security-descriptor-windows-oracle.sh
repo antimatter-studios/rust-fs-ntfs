@@ -55,7 +55,7 @@ echo "descriptor evidence verified: $hash"
 # grepped whole, and parallel output interleaves them with libtest's `ok`.
 bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored access-check access-check 400 60000 -- \
   cargo test --locked --test main -- access_check_windows_oracle:: --nocapture --test-threads=1
-grep -Eq '^test result: ok\. 5 passed; 0 failed; 0 ignored;' tmp/logs/access-check.log
+grep -Eq '^test result: ok\. 6 passed; 0 failed; 0 ignored;' tmp/logs/access-check.log
 for name in an_edited_descriptors_volume_write_survives_close_reopen_and_windows_agrees \
   labelled_descriptors_match_windows_access_check \
   inherited_descriptors_match_windows_access_check; do
