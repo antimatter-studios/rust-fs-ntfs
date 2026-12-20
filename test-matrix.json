@@ -1732,6 +1732,79 @@
       "image": "nfs-mac-format-rename-win-chkdsk.img",
       "_notes": "Validates the mac-side rename write path end-to-end: rename before.txt -> after.txt (same-length path patches the $INDEX_ROOT entry + the file's own $FILE_NAME). chkdsk must report Clean \u2014 a duplicate/stale $I30 key or mismatched $FILE_NAME would flag."
     },
+    "win-format-mac-edit-security-win-verify-chkdsk": {
+      "status": "pending",
+      "volume_params": {
+        "size_mib": 256,
+        "label": "SDEDITW",
+        "alloc_unit_size": 4096
+      },
+      "recipe": [
+        {
+          "op": "init-image"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/{scenario.image}",
+          "dest": "{vm.workdir}/{scenario.image}"
+        },
+        {
+          "op": "win-format",
+          "label": "{scenario.volume_params.label}",
+          "keep_image": "true"
+        },
+        {
+          "op": "ship-to-host",
+          "src": "{vm.workdir}/{scenario.image}",
+          "dest": "{image_dir}/{run_id}/{scenario.image}"
+        },
+        {
+          "op": "mac-touch",
+          "parent": "/",
+          "basename": "f"
+        },
+        {
+          "op": "mac-write",
+          "path": "/f",
+          "content": "kept"
+        },
+        {
+          "op": "mac-edit-security",
+          "path": "/f"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/{scenario.image}",
+          "dest": "{vm.workdir}/{scenario.image}"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/{scenario.image}.manifest",
+          "dest": "{vm.workdir}/{scenario.image}.manifest"
+        },
+        {
+          "op": "win-cli-verify",
+          "keep_image": "true"
+        },
+        {
+          "op": "win-repeat-mount",
+          "cycles": "1",
+          "keep_image": "true"
+        },
+        {
+          "op": "win-cli-verify",
+          "keep_image": "true"
+        },
+        {
+          "op": "win-chkdsk",
+          "modes": "readonly,/scan",
+          "verdict_shape": "Clean",
+          "keep_image": "false"
+        }
+      ],
+      "image": "nfs-win-format-mac-edit-security-win-verify-chkdsk.img",
+      "_notes": "Windows formats the volume; this crate creates /f with data, then edits its security descriptor through descriptor_edit::plan_io/write_io: DACL protected, group LOCAL SYSTEM, and a deny-Everyone write-data ACE at index 0, added to $Secure and the file's security id. Windows checks the edited descriptor with GetFileSecurityW and the file data, across a remount, and chkdsk grades the volume Clean in readonly and /scan (#1586, ACCESS-04)."
+    },
     "mac-format-mac-add-security-win-chkdsk": {
       "status": "pending",
       "volume_params": {
