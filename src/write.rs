@@ -712,10 +712,10 @@ pub fn write_at_io<T: BlockIo + ?Sized>(
     // Refused before the record's `$DATA` is looked at: a metafile such as
     // `$Extend` has none, and would otherwise fail on that instead.
     refuse_metafile_io(io, rec, "write_at")?;
-    check_quota_recharge_io(io, rec)?;
     let end = offset
         .checked_add(data.len() as u64)
         .ok_or(Error::io("offset + len overflow"))?;
+    check_quota_recharge_io(io, rec, Some(end))?;
     // POSITIONAL WRITES START AND EXTEND FILES (#500).
     //
     // This took only a non-resident `$DATA`, and only inside its current
@@ -1173,7 +1173,7 @@ pub fn truncate_io<T: BlockIo + ?Sized>(
 ) -> Result<u64, Error> {
     let rec = resolve_path_to_record_number_io(io, file_path)?;
     refuse_metafile_io(io, rec, "truncate")?;
-    check_quota_recharge_io(io, rec)?;
+    check_quota_recharge_io(io, rec, Some(new_size))?;
     // A FILE WITH AN $ATTRIBUTE_LIST IS RESIZED THROUGH IT.
     //
     // Its unnamed `$DATA` may be in an extension record, where the base
@@ -1228,7 +1228,7 @@ fn truncate_resident_data_io<T: BlockIo + ?Sized>(
     if size == value.len() {
         return Ok(());
     }
-    check_quota_recharge_io(io, rec)?;
+    check_quota_recharge_io(io, rec, Some(new_size))?;
     value
         .try_reserve_exact(size.saturating_sub(value.len()))
         .map_err(|e| Error::no_space(format!("truncate: cannot hold {size} bytes: {e}")))?;
@@ -5847,14 +5847,112 @@ fn recharge_quota_io<T: BlockIo + ?Sized>(io: &mut T, rec: u64) -> Result<(), Er
 ///
 /// Passes whatever [`recharge_quota_io`] leaves alone: a volume not
 /// tracking quotas, and a file charged to owner 0 or charged nothing.
-fn check_quota_recharge_io<T: BlockIo + ?Sized>(io: &mut T, rec: u64) -> Result<(), Error> {
-    let (_, record) = read_mft_record_io(io, rec)?;
+fn check_quota_recharge_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    rec: u64,
+    new_unnamed_size: Option<u64>,
+) -> Result<(), Error> {
+    let (params, record) = read_mft_record_io(io, rec)?;
     let Some((owner, charged)) = quota_charge_of(&record).filter(|&(o, c)| o != 0 && c != 0) else {
         return Ok(());
     };
-    quota_move_io(io, owner, charged, 0)
+    let due = match new_unnamed_size {
+        Some(new_size) => quota_charge_due_after_unnamed_size_io(
+            io,
+            rec,
+            &record,
+            params.file_record_size,
+            params.cluster_size,
+            new_size,
+        )?,
+        None => quota_charge_due_io(io, rec, &record, params.file_record_size)?,
+    };
+    if due == charged {
+        return Ok(());
+    }
+    quota_move_io(io, owner, charged, due)
         .map(|_| ())
         .map_err(|e| e.context("write refused before any data was written"))
+}
+
+/// What [`quota_charge_due_io`] would charge the file at `rec` once its
+/// unnamed stream holds `new_size` bytes, worked out with nothing written.
+fn quota_charge_due_after_unnamed_size_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    rec: u64,
+    record: &[u8],
+    record_size: u64,
+    cluster_size: u64,
+    new_size: u64,
+) -> Result<u64, Error> {
+    if attr_io::find_attribute(record, AttrType::AttributeList, None).is_some() {
+        return quota_charge_due_io(io, rec, record, record_size);
+    }
+    let current = quota_charge_due(record, record_size);
+    let Some(loc) = attr_io::find_attribute(record, AttrType::Data, None) else {
+        return Ok(current);
+    };
+    let new_allocated = if new_size == 0 {
+        0
+    } else {
+        (new_size - 1)
+            .checked_div(cluster_size)
+            .and_then(|vcn| vcn.checked_add(1))
+            .and_then(|clusters| clusters.checked_mul(cluster_size))
+            .ok_or_else(|| Error::io("quota: new stream allocation overflows"))?
+    };
+    if loc.is_resident {
+        let old_len = record
+            .get(
+                loc.attr_offset + attr_io::attr_off::LENGTH
+                    ..loc.attr_offset + attr_io::attr_off::LENGTH + 4,
+            )
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| Error::io("quota: resident $DATA header is short"))?
+            as u64;
+        let value_offset = record
+            .get(
+                loc.attr_offset + attr_io::attr_off::RESIDENT_VALUE_OFFSET
+                    ..loc.attr_offset + attr_io::attr_off::RESIDENT_VALUE_OFFSET + 2,
+            )
+            .and_then(|b| b.try_into().ok())
+            .map(u16::from_le_bytes)
+            .ok_or_else(|| Error::io("quota: resident $DATA header is short"))?
+            as u64;
+        let bytes_used = record
+            .get(0x18..0x1C)
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| Error::io("quota: MFT record header is short"))?
+            as u64;
+        let bytes_allocated = record
+            .get(0x1C..0x20)
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| Error::io("quota: MFT record header is short"))?
+            as u64;
+        let new_attr_len = value_offset
+            .checked_add(new_size)
+            .and_then(|n| n.checked_add(7))
+            .map(|n| n & !7)
+            .ok_or_else(|| Error::io("quota: resident $DATA length overflows"))?;
+        if new_attr_len <= old_len.saturating_add(bytes_allocated.saturating_sub(bytes_used)) {
+            return Ok(current);
+        }
+        return current
+            .checked_add(new_allocated)
+            .ok_or_else(|| Error::io("quota: charge overflows"));
+    }
+    let old_allocated = record
+        .get(loc.attr_offset + NR_ALLOCATED_SIZE..loc.attr_offset + NR_ALLOCATED_SIZE + 8)
+        .and_then(|b| b.try_into().ok())
+        .map(u64::from_le_bytes)
+        .ok_or_else(|| Error::io("quota: non-resident $DATA header is short"))?;
+    current
+        .checked_sub(old_allocated)
+        .and_then(|d| d.checked_add(new_allocated))
+        .ok_or_else(|| Error::io("quota: charge overflows"))
 }
 
 /// The directory `path` names its last component in.
@@ -8156,7 +8254,7 @@ pub fn write_file_contents_io<T: BlockIo + ?Sized>(
     new_data: &[u8],
 ) -> Result<u64, Error> {
     let rec = resolve_path_to_record_number_io(io, file_path)?;
-    check_quota_recharge_io(io, rec)?;
+    check_quota_recharge_io(io, rec, Some(new_data.len() as u64))?;
     let written = write_file_contents_unrefreshed_io(io, file_path, new_data)?;
     let rec = resolve_path_to_record_number_io(io, file_path)?;
     finish_data_write_io(io, rec)?;
