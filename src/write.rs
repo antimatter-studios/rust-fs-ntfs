@@ -11171,6 +11171,59 @@ mod tests {
     }
 
     #[test]
+    fn crossing_the_warning_limit_records_and_clears_the_exceeded_time() {
+        let mut dev = fresh_vol();
+        let quota_rec = resolve_path_to_record_number_io(&mut dev, view_index::QUOTA_PATH).unwrap();
+        let control_key = QUOTA_CONTROL_OWNER.to_le_bytes();
+        let mut control =
+            view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &control_key)
+                .unwrap()
+                .unwrap();
+        control[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4]
+            .copy_from_slice(&QUOTA_FLAG_TRACKING_ENABLED.to_le_bytes());
+        view_index::put_io(
+            &mut dev,
+            quota_rec,
+            view_index::QUOTA_INDEX,
+            &control_key,
+            &control,
+        )
+        .unwrap();
+        create_file_io(&mut dev, "/", "warned.bin").unwrap();
+        let owner_key = 0x100u32.to_le_bytes();
+        let field = |data: &[u8], at: usize| -> u64 {
+            u64::from_le_bytes(data[at..at + 8].try_into().unwrap())
+        };
+        let mut q = view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key)
+            .unwrap()
+            .unwrap();
+        let used = field(&q, QUOTA_DATA_BYTES_USED);
+        q[0x18..0x20].copy_from_slice(&used.to_le_bytes());
+        q[0x28..0x30].copy_from_slice(&0u64.to_le_bytes());
+        view_index::put_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key, &q).unwrap();
+
+        let first = vec![0x11u8; 4096];
+        write_file_contents_io(&mut dev, "/warned.bin", &first).unwrap();
+        let q = view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key)
+            .unwrap()
+            .unwrap();
+        assert!(
+            field(&q, 0x28) != 0,
+            "going past the warning limit records its exceeded time"
+        );
+
+        unlink_io(&mut dev, "/warned.bin").unwrap();
+        let q = view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            field(&q, 0x28),
+            0,
+            "falling back below the warning limit clears its exceeded time"
+        );
+    }
+
+    #[test]
     fn a_created_file_is_charged_to_its_descriptors_owner_sid_and_new_owners_are_indexed() {
         use crate::descriptor_edit::{plan_io, write_io, Edit};
         use crate::quota::{self, QuotaRecord};
@@ -11212,6 +11265,26 @@ mod tests {
         let plan = plan_io(&mut dev, "/", &[Edit::SetOwner(NETWORK_SERVICE.to_vec())])
             .expect("plan setting the root owner to NETWORK SERVICE");
         write_io(&mut dev, "/", &plan).expect("write the root owner");
+        let after_owner = quota::tables_io(&mut dev).unwrap();
+        let known_used = after_owner
+            .records
+            .iter()
+            .find(|(id, _)| *id == 0x100)
+            .expect("Administrators keeps its $Q entry")
+            .1
+            .bytes_used;
+        assert_eq!(
+            known_used, 0,
+            "changing the root owner moved its charge off Administrators"
+        );
+        let moved = &after_owner
+            .records
+            .iter()
+            .find(|(id, _)| *id == 0x101)
+            .expect("the new owner gets its $Q entry when the root owner changes")
+            .1;
+        assert_eq!(moved.bytes_used, record_size, "the root's charge moved");
+        assert_eq!(moved.sid.as_deref(), Some(&NETWORK_SERVICE[..]));
 
         let stranger = create_file_io(&mut dev, "/", "stranger.txt").unwrap();
         let (_, stranger_record) = read_mft_record_io(&mut dev, stranger).unwrap();
@@ -11241,7 +11314,7 @@ mod tests {
             .find(|(id, _)| *id == 0x101)
             .expect("$Q holds the new owner id");
         assert_eq!(q.sid.as_deref(), Some(&NETWORK_SERVICE[..]));
-        assert_eq!(q.bytes_used, record_size);
+        assert_eq!(q.bytes_used, 2 * record_size);
         assert_eq!(q.flags, 1);
         let control = QuotaRecord::parse(&control).unwrap();
         assert_eq!(q.version, control.version);
