@@ -479,6 +479,42 @@ fn inherited_security_id_io<T: BlockIo + ?Sized>(
     )))
 }
 
+/// Pick the security id for a newly created child. A parent descriptor with
+/// inheritable ACEs gives its child the inherited descriptor written through
+/// `$Secure`; when there is nothing to inherit the parent's validated id (or
+/// the volume's default) is kept as before.
+fn created_security_id_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    parent_path: &str,
+    object: crate::access_check::NewObject,
+) -> Result<u32, Error> {
+    use crate::access_check::{created_descriptor, GenericMapping};
+    let parent_id = inherited_security_id_io(io, parent_path)?;
+    let parent_bytes = crate::sds::descriptor_by_id_io(io, parent_id)?;
+    let parent = crate::security_descriptor::SecurityDescriptor::parse(&parent_bytes)
+        .map_err(|e| Error::refused(format!("parent '{parent_path}' descriptor: {e}")))?;
+    let inheritable = |acl: Option<crate::security_descriptor::Acl<'_>>| {
+        acl.is_some_and(|acl| acl.aces().any(|ace| ace.flags & (0x01 | 0x02) != 0))
+    };
+    if !inheritable(parent.dacl_state().acl()) && !inheritable(parent.sacl_state().acl()) {
+        return Ok(parent_id);
+    }
+    let owner = parent
+        .owner
+        .ok_or_else(|| Error::refused(format!("parent '{parent_path}' has no owner SID")))?
+        .as_bytes()
+        .to_vec();
+    let group = parent
+        .group
+        .ok_or_else(|| Error::refused(format!("parent '{parent_path}' has no group SID")))?
+        .as_bytes()
+        .to_vec();
+    let inherited =
+        created_descriptor(&parent, None, object, &owner, &group, &GenericMapping::FILE)
+            .map_err(|e| Error::refused(format!("create in '{parent_path}': {e}")))?;
+    crate::sds::add_io(io, &inherited)
+}
+
 fn assign_new_record_security_id(record: &mut [u8], security_id: u32) -> Result<(), Error> {
     let offset = si_security_id_offset(record)?;
     record[offset..offset + 4].copy_from_slice(&security_id.to_le_bytes());
@@ -2743,7 +2779,8 @@ fn create_file_unstamped_io<T: BlockIo + ?Sized>(
     // parent_reference. Sequence is at record header offset +0x10.
     let parent_seq = crate::mft_io::record_sequence(&parent_record_bytes);
     let parent_reference = crate::record_build::encode_file_reference(parent_rec, parent_seq);
-    let security_id = inherited_security_id_io(io, parent_path)?;
+    let security_id =
+        created_security_id_io(io, parent_path, crate::access_check::NewObject::File)?;
 
     // Build the new record.
     let nt_time = crate::record_build::nt_time_now();
@@ -3894,7 +3931,8 @@ fn mkdir_unstamped_io<T: BlockIo + ?Sized>(
 
     let parent_seq = crate::mft_io::record_sequence(&parent_record_bytes);
     let parent_reference = crate::record_build::encode_file_reference(parent_rec, parent_seq);
-    let security_id = inherited_security_id_io(io, parent_path)?;
+    let security_id =
+        created_security_id_io(io, parent_path, crate::access_check::NewObject::Directory)?;
 
     let nt_time = crate::record_build::nt_time_now();
     // CONTINUE THE SLOT'S HISTORY RATHER THAN RESTARTING IT. This was

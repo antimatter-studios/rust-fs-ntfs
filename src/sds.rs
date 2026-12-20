@@ -558,6 +558,18 @@ pub fn file_descriptor_io<T: crate::block_io::BlockIo + ?Sized>(
             format!("{file_path}: no $SECURITY_DESCRIPTOR and no security id"),
         ));
     };
+    descriptor_by_id_io(io, id)
+}
+
+/// The security descriptor `$Secure` holds under `id`, read through `id`'s
+/// verified `$Secure:$SII` entry and its verified primary or mirror `$SDS`
+/// copy, as [`file_descriptor_io`] reads a file's id.
+pub fn descriptor_by_id_io<T: crate::block_io::BlockIo + ?Sized>(
+    io: &mut T,
+    id: u32,
+) -> Result<Vec<u8>, crate::error::Error> {
+    use crate::attr_io::AttrType;
+    use crate::error::{Error, Kind};
     let sds = crate::read::read_attribute_value_if_present(
         io,
         SECURE_RECORD,
