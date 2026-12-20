@@ -7,9 +7,10 @@
 //! privileges. The host's own identity (root on Linux, Administrator on
 //! Windows) conveys nothing. Mandatory labels are evaluated as [MS-DTYP]
 //! `MandatoryIntegrityCheck` describes: an object without a label (or with an
-//! inherit-only one) is medium with `NO_WRITE_UP`, and a token without an
-//! integrity SID is medium too. A descriptor holding a policy this module does
-//! not evaluate (a callback or conditional ACE, an unknown ACE type in the
+//! inherit-only one) is medium with `NO_WRITE_UP`, a token without an
+//! integrity SID is medium too, and a lower-integrity token is refused by the
+//! object's label policy and the token's `MandatoryPolicy` together. A
+//! descriptor holding a policy this module does not evaluate (a callback or conditional ACE, an unknown ACE type in the
 //! DACL, or a resource attribute or scoped policy in the SACL) is refused with
 //! [`AccessError::Unsupported`], never guessed.
 //!
@@ -521,8 +522,9 @@ pub enum Source {
     Allow { ace_index: u16 },
     /// The access-denied ACE at this position in the DACL denies the right.
     Deny { ace_index: u16 },
-    /// The mandatory label ACE at this position in the SACL refuses the right
-    /// to a token of lower integrity.
+    /// The mandatory integrity check refuses the right to a token of lower
+    /// integrity: its label ACE at this position in the SACL (or the implicit
+    /// medium default when `u16::MAX`), or the token's `MandatoryPolicy`.
     MandatoryLabel { ace_index: u16 },
     /// Nothing grants the right, so it is not granted.
     Unmatched,
@@ -699,13 +701,15 @@ fn token_integrity_rid(token: &Token) -> u32 {
         .unwrap_or(MEDIUM_INTEGRITY_RID)
 }
 
-/// The rights a lower-integrity token is refused by `label` (`NO_*_UP`).
+/// The rights a lower-integrity token is refused by `label` and its own
+/// `MandatoryPolicy` (`NO_*_UP`).
 fn mandatory_denied(token: &Token, label: &MandatoryLabel) -> u32 {
     if token_integrity_rid(token) >= label.integrity_rid {
         return 0;
     }
+    let policy = label.policy | token.mandatory_policy;
     let mut denied = 0;
-    if label.policy & SYSTEM_MANDATORY_LABEL_NO_WRITE_UP != 0 {
+    if policy & SYSTEM_MANDATORY_LABEL_NO_WRITE_UP != 0 {
         denied |= FILE_WRITE_DATA
             | FILE_APPEND_DATA
             | FILE_WRITE_EA
@@ -714,10 +718,10 @@ fn mandatory_denied(token: &Token, label: &MandatoryLabel) -> u32 {
             | WRITE_DAC
             | WRITE_OWNER;
     }
-    if label.policy & SYSTEM_MANDATORY_LABEL_NO_READ_UP != 0 {
+    if policy & SYSTEM_MANDATORY_LABEL_NO_READ_UP != 0 {
         denied |= FILE_READ_DATA | FILE_READ_EA | FILE_READ_ATTRIBUTES | READ_CONTROL;
     }
-    if label.policy & SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP != 0 {
+    if policy & SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP != 0 {
         denied |= FILE_EXECUTE;
     }
     denied
