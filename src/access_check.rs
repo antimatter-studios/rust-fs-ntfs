@@ -1225,6 +1225,7 @@ mod tests {
         }
         let refused = FILE_WRITE_DATA
             | FILE_APPEND_DATA
+            | FILE_DELETE_CHILD
             | FILE_WRITE_EA
             | FILE_WRITE_ATTRIBUTES
             | DELETE
