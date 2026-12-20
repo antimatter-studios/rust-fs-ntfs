@@ -16,7 +16,8 @@
 //! descriptor holding a policy this module does not evaluate (a callback or
 //! conditional ACE, an unknown ACE type in the DACL, or a resource attribute
 //! or scoped policy in the SACL) is refused with [`AccessError::Unsupported`],
-//! never guessed.
+//! never guessed; an unknown token `MandatoryPolicy` or object label policy
+//! bit is refused too.
 //!
 //! [`created_descriptor`] derives a new file's or directory's descriptor from
 //! its parent's, applying [MS-DTYP] `ComputeInheritedACLfromParent` rules:
@@ -170,6 +171,12 @@ pub enum AccessError {
     },
     /// An ACE whose layout does not decode.
     MalformedAce { sacl: bool, ace_index: u16 },
+    /// A token `MandatoryPolicy` that is not one of `OFF`, `NO_WRITE_UP` or
+    /// `NEW_PROCESS_MIN`.
+    UnsupportedTokenPolicy { policy: u32 },
+    /// An object label policy with a bit outside `NO_WRITE_UP`,
+    /// `NO_READ_UP` and `NO_EXECUTE_UP`.
+    UnsupportedLabelPolicy { ace_index: u16, policy: u32 },
 }
 
 impl std::fmt::Display for AccessError {
@@ -189,6 +196,14 @@ impl std::fmt::Display for AccessError {
                 f,
                 "{} ACE {ace_index} does not decode",
                 if *sacl { "SACL" } else { "DACL" }
+            ),
+            Self::UnsupportedTokenPolicy { policy } => write!(
+                f,
+                "token mandatory policy {policy:#x} is not evaluated"
+            ),
+            Self::UnsupportedLabelPolicy { ace_index, policy } => write!(
+                f,
+                "SACL ACE {ace_index} has mandatory label policy {policy:#x}, a policy that is not evaluated"
             ),
         }
     }
@@ -216,7 +231,7 @@ pub fn access_check(
         return Err(AccessError::MissingOwnerOrGroup);
     };
     let label = mandatory_label(sd)?;
-    let mandatory_denied = mandatory_denied(token, &label);
+    let mandatory_denied = mandatory_denied(token, &label)?;
     let aces: Vec<(bool, u32, &[u8])> = applicable_aces(sd)?
         .into_iter()
         .map(|a| (a.deny, a.mask, a.sid))
@@ -571,7 +586,7 @@ pub fn explain(
         return Err(AccessError::MissingOwnerOrGroup);
     };
     let label = mandatory_label(sd)?;
-    let mandatory_denied = mandatory_denied(token, &label);
+    let mandatory_denied = mandatory_denied(token, &label)?;
     let aces = applicable_aces(sd)?;
     let is_owner = holds(token, owner.as_bytes(), false);
     let owner_rights_present = aces.iter().any(|a| a.sid == OWNER_RIGHTS);
@@ -676,10 +691,22 @@ fn mandatory_label(sd: &SecurityDescriptor<'_>) -> Result<MandatoryLabel, Access
         if ace.flags & INHERIT_ONLY_ACE != 0 {
             return Ok(default);
         }
+        let policy = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        if policy
+            & !(SYSTEM_MANDATORY_LABEL_NO_WRITE_UP
+                | SYSTEM_MANDATORY_LABEL_NO_READ_UP
+                | SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP)
+            != 0
+        {
+            return Err(AccessError::UnsupportedLabelPolicy {
+                ace_index: index,
+                policy,
+            });
+        }
         return Ok(MandatoryLabel {
             ace_index: index,
             integrity_rid: rid,
-            policy: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+            policy,
         });
     }
     Ok(default)
@@ -709,14 +736,24 @@ fn token_integrity_rid(token: &Token) -> u32 {
 
 /// The rights a lower-integrity token is refused by its own `MandatoryPolicy`
 /// (`NO_WRITE_UP`) and `label` (`NO_*_UP`).
-fn mandatory_denied(token: &Token, label: &MandatoryLabel) -> u32 {
+fn mandatory_denied(token: &Token, label: &MandatoryLabel) -> Result<u32, AccessError> {
+    if !matches!(
+        token.mandatory_policy,
+        TOKEN_MANDATORY_POLICY_OFF
+            | TOKEN_MANDATORY_POLICY_NO_WRITE_UP
+            | TOKEN_MANDATORY_POLICY_NEW_PROCESS_MIN
+    ) {
+        return Err(AccessError::UnsupportedTokenPolicy {
+            policy: token.mandatory_policy,
+        });
+    }
     if token.mandatory_policy == TOKEN_MANDATORY_POLICY_OFF
         || token.mandatory_policy == TOKEN_MANDATORY_POLICY_NEW_PROCESS_MIN
     {
-        return 0;
+        return Ok(0);
     }
     if token_integrity_rid(token) >= label.integrity_rid {
-        return 0;
+        return Ok(0);
     }
     let mut denied = 0;
     if token.mandatory_policy == TOKEN_MANDATORY_POLICY_NO_WRITE_UP
@@ -737,7 +774,7 @@ fn mandatory_denied(token: &Token, label: &MandatoryLabel) -> u32 {
     if label.policy & SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP != 0 {
         denied |= FILE_EXECUTE;
     }
-    denied
+    Ok(denied)
 }
 
 /// A DACL ACE that takes part in a decision, with its position in the DACL.
