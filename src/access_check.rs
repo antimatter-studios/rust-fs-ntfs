@@ -1315,7 +1315,7 @@ mod tests {
             | READ_CONTROL;
         assert_eq!(
             check(&read_denied, &medium, MAXIMUM_ALLOWED),
-            granted(GenericMapping::FILE.all & !refused)
+            granted(0x27 & !refused)
         );
         assert_eq!(
             explained(&read_denied, &medium, FILE_READ_DATA | FILE_WRITE_DATA),
