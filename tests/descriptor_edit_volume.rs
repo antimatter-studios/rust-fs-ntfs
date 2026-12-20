@@ -1,0 +1,214 @@
+//! An edited security descriptor is written through `$Secure` and read back
+//! after the volume is closed and reopened (#1586, ACCESS-04).
+//!
+//! `descriptor_edit::plan` keeps every byte an edit does not name; this test
+//! drives the volume side: the descriptor is read as Windows reads it (through
+//! the file's security id and `$Secure:$SII`), the edit is authorized for a
+//! supplied token, previewed, and written only after a re-read matches what was
+//! previewed. The edited descriptor is added to `$Secure` and the file's
+//! security id points at it, so a fresh read-only open sees the same bytes and
+//! the same AccessCheck decision.
+
+use crate::common;
+
+use fs_ntfs::access_check::{access_check, GenericMapping, Privileges, Token, SE_GROUP_ENABLED};
+use fs_ntfs::block_io::{BlockIo, PathIo};
+use fs_ntfs::descriptor_edit::{
+    authorize, plan_io, write_io, AuthorizeError, Edit, EditError, VolumeEditError, ACCESS_DENIED,
+    DACL_PROTECTED,
+};
+use fs_ntfs::mkfs::format_filesystem;
+use fs_ntfs::security_descriptor::SecurityDescriptor;
+use fs_ntfs::{read, sds, write};
+use std::fs::File;
+use std::path::Path;
+
+const VOL_SIZE: u64 = 16 * 1024 * 1024;
+/// `S-1-1-0`, Everyone.
+const EVERYONE: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+/// `S-1-5-18`, LOCAL SYSTEM.
+const SYSTEM: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+
+fn fresh_volume(tag: &str) -> (String, PathIo) {
+    let img = common::temp_image_path(format!("descriptor_edit_{tag}"));
+    let f = File::create(&img).expect("create image");
+    f.set_len(VOL_SIZE).expect("set_len");
+    drop(f);
+    let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
+    format_filesystem(&mut io, VOL_SIZE, 4096, 1024, None, Some(1)).expect("format_filesystem");
+    write::create_file_io(&mut io, "/", "f").expect("create /f");
+    (img, io)
+}
+
+fn owner_token(owner: &[u8]) -> Token {
+    Token {
+        user: owner.to_vec(),
+        groups: Vec::new(),
+        privileges: Privileges {
+            security: false,
+            take_ownership: true,
+        },
+    }
+}
+
+fn data_contents(io: &mut PathIo, path: &str) -> Vec<u8> {
+    let record = read::resolve_path(io, path).expect("resolve path");
+    read::read_attribute_value(io, record, fs_ntfs::attr_io::AttrType::Data, None)
+        .expect("read data")
+}
+
+/// The happy path and the close/reopen recheck: authorize the edited
+/// descriptor for a supplied token, preview it, write it through `$Secure`,
+/// then reopen the image read-only and verify the descriptor bytes, the
+/// unaffected file data and the AccessCheck decision survived the reopen.
+#[test]
+fn an_edited_descriptor_is_written_through_secure_and_survives_reopen() {
+    let (img, mut io) = fresh_volume("write_reopen");
+    write::write_at_io(&mut io, "/f", 0, b"kept").expect("write /f data");
+    let original = sds::file_descriptor_io(&mut io, "/f").expect("read /f descriptor");
+    let owner = SecurityDescriptor::parse(&original)
+        .expect("original descriptor parses")
+        .owner
+        .expect("canonical descriptor has an owner")
+        .as_bytes()
+        .to_vec();
+    let edits = [
+        Edit::InsertDaclAce {
+            index: 0,
+            ace_type: ACCESS_DENIED,
+            flags: 0,
+            mask: 0x2,
+            sid: owner.clone(),
+        },
+        Edit::SetDaclProtected(true),
+        Edit::SetGroup(SYSTEM.to_vec()),
+    ];
+    let before_sd = SecurityDescriptor::parse(&original).expect("parse original");
+    let allowed = owner_token(&owner);
+    assert_eq!(authorize(&before_sd, &edits, &allowed), Ok(()));
+    let denied = Token {
+        user: EVERYONE.to_vec(),
+        groups: vec![(EVERYONE.to_vec(), SE_GROUP_ENABLED)],
+        privileges: Privileges::default(),
+    };
+    assert!(matches!(
+        authorize(&before_sd, &edits, &denied),
+        Err(AuthorizeError::Denied { .. })
+    ));
+    // The canonical DACL allows the owner write data before the edit. The new
+    // deny ACE at index 0 takes that right away.
+    let before =
+        access_check(&before_sd, &allowed, 0x2, &GenericMapping::FILE).expect("before decision");
+    assert!(before.allowed, "the owner may write data before the edit");
+    assert_ne!(before.granted & 0x2, 0);
+
+    let plan = plan_io(&mut io, "/f", &edits).expect("plan file edit");
+    assert_eq!(plan.before(), original.as_slice());
+    assert_ne!(plan.after(), original.as_slice());
+    let preview = SecurityDescriptor::parse(plan.after()).expect("preview parses");
+    assert_eq!(preview.header.control & DACL_PROTECTED, DACL_PROTECTED);
+    assert_eq!(preview.group.map(|s| s.as_bytes()), Some(&SYSTEM[..]));
+
+    // An unsupported edit is refused by name before anything is written.
+    <PathIo as BlockIo>::sync(&mut io).expect("sync before refusal");
+    let snapshot = common::snapshot_image(&img).expect("snapshot image");
+    assert!(matches!(
+        plan_io(
+            &mut io,
+            "/f",
+            &[Edit::InsertDaclAce {
+                index: 0,
+                ace_type: 2,
+                flags: 0,
+                mask: 1,
+                sid: SYSTEM.to_vec(),
+            }]
+        ),
+        Err(VolumeEditError::Edit(EditError::UnsupportedAce {
+            ace_type: 2,
+            flags: 0,
+            ..
+        }))
+    ));
+    assert!(
+        common::first_image_difference(snapshot.path(), &img)
+            .expect("compare images")
+            .is_none(),
+        "a refused edit changed the image"
+    );
+    drop(snapshot);
+
+    let id = write_io(&mut io, "/f", &plan).expect("write edited descriptor");
+    assert_ne!(id, 0x100, "the edited descriptor is a new $SDS entry");
+    assert_eq!(
+        write::read_security_id_io(&mut io, "/f").expect("read security id"),
+        Some(id)
+    );
+    assert_eq!(
+        sds::file_descriptor_io(&mut io, "/f").expect("read written descriptor"),
+        plan.after()
+    );
+    let after_sd = SecurityDescriptor::parse(plan.after()).expect("written descriptor parses");
+    let after =
+        access_check(&after_sd, &allowed, 0x2, &GenericMapping::FILE).expect("after decision");
+    assert!(!after.allowed, "the inserted deny ACE refuses write data");
+    <PathIo as BlockIo>::sync(&mut io).expect("sync written image");
+    drop(io);
+
+    // Close/reopen: a fresh read-only open sees the same descriptor and data,
+    // and the supplied token gets the same decision.
+    let mut io = PathIo::open_ro(Path::new(&img)).expect("reopen image read-only");
+    assert_eq!(
+        sds::file_descriptor_io(&mut io, "/f").expect("reopen descriptor"),
+        plan.after(),
+        "the edited descriptor is what Windows reads after a reopen"
+    );
+    assert_eq!(
+        write::read_security_id_io(&mut io, "/f").expect("reopen security id"),
+        Some(id)
+    );
+    let reopened_bytes = sds::file_descriptor_io(&mut io, "/f").expect("reopen descriptor");
+    let reopened_sd =
+        SecurityDescriptor::parse(&reopened_bytes).expect("reopened descriptor parses");
+    assert_eq!(
+        access_check(&reopened_sd, &allowed, 0x2, &GenericMapping::FILE)
+            .expect("reopened decision"),
+        after,
+        "the AccessCheck decision survives a close/reopen"
+    );
+    assert_eq!(data_contents(&mut io, "/f"), b"kept");
+}
+
+/// A preview is written only when the file's descriptor is still the one it
+/// was made from; otherwise it is refused as stale and the volume is unchanged.
+#[test]
+fn a_preview_is_refused_as_stale_after_the_descriptor_changes() {
+    let (img, mut io) = fresh_volume("stale");
+    let first = plan_io(&mut io, "/f", &[Edit::SetDaclProtected(true)]).expect("first plan");
+    let second = plan_io(&mut io, "/f", &[Edit::SetGroup(SYSTEM.to_vec())]).expect("second plan");
+    write_io(&mut io, "/f", &second).expect("write second plan");
+    <PathIo as BlockIo>::sync(&mut io).expect("sync second write");
+    let snapshot = common::snapshot_image(&img).expect("snapshot image");
+    assert_eq!(
+        write_io(&mut io, "/f", &first),
+        Err(VolumeEditError::Edit(EditError::Stale)),
+        "a plan made before the descriptor changed must not write"
+    );
+    assert!(
+        common::first_image_difference(snapshot.path(), &img)
+            .expect("compare images")
+            .is_none(),
+        "a stale write changed the image"
+    );
+    drop(snapshot);
+
+    let current = plan_io(&mut io, "/f", &[]).expect("plan no edits");
+    assert_eq!(
+        SecurityDescriptor::parse(current.before())
+            .expect("parse current")
+            .group
+            .map(|s| s.as_bytes()),
+        Some(&SYSTEM[..])
+    );
+    assert!(current.before() != first.before());
+}
