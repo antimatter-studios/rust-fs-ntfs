@@ -4,7 +4,7 @@
 
 - **Mounted file operations ask Windows for their own rights** (#1586). `access_check::required_access` and `access_check::access_check_operation` map traverse, read, write, create, delete, rename, ACL edit and owner edit to their native rights and decide them through the explicit token; host root conveys nothing.
 
-- **Mandatory integrity labels are evaluated in access checks** (#1586). `access_check` applies a descriptor's mandatory label policy and the token's `MandatoryPolicy` together to a lower-integrity token (write-up, read-up, execute-up), treats unlabelled and inherit-only objects as medium with no-write-up, and names the refusing label in `explain`; resource attributes and scoped policies are still refused as unsupported.
+- **Mandatory integrity labels are evaluated in access checks** (#1586). `access_check` applies a descriptor's mandatory label policy (write-up, read-up, execute-up) and the token's `MandatoryPolicy` to a lower-integrity token: `TOKEN_MANDATORY_POLICY_NO_WRITE_UP` refuses write-up, while `OFF` and `NEW_PROCESS_MIN` disable the mandatory check; unlabelled and inherit-only objects are medium with no-write-up, and `explain` names the refusing label; resource attributes and scoped policies are still refused as unsupported.
 
 - **A created object inherits its parent's ACEs** (#1586). `access_check::created_descriptor` builds a new file's or directory's descriptor from its parent's inheritable ACEs: object and container flags propagate by kind, effective inherited ACEs map generic rights and replace CREATOR OWNER and CREATOR GROUP, and a creator descriptor's protected DACL or SACL keeps the parent's ACEs out.
 

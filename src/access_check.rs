@@ -7,12 +7,16 @@
 //! privileges. The host's own identity (root on Linux, Administrator on
 //! Windows) conveys nothing. Mandatory labels are evaluated as [MS-DTYP]
 //! `MandatoryIntegrityCheck` describes: an object without a label (or with an
-//! inherit-only one) is medium with `NO_WRITE_UP`, a token without an
-//! integrity SID is medium too, and a lower-integrity token is refused by the
-//! object's label policy and the token's `MandatoryPolicy` together. A
-//! descriptor holding a policy this module does not evaluate (a callback or conditional ACE, an unknown ACE type in the
-//! DACL, or a resource attribute or scoped policy in the SACL) is refused with
-//! [`AccessError::Unsupported`], never guessed.
+//! inherit-only one) is medium with `NO_WRITE_UP`, and a token without an
+//! integrity SID is medium too. A lower-integrity token is refused by the
+//! object's label policy (`NO_*_UP`) and the token's `MandatoryPolicy`: with
+//! `TOKEN_MANDATORY_POLICY_NO_WRITE_UP` the token itself refuses write-up,
+//! while `TOKEN_MANDATORY_POLICY_OFF` and
+//! `TOKEN_MANDATORY_POLICY_NEW_PROCESS_MIN` disable the mandatory check. A
+//! descriptor holding a policy this module does not evaluate (a callback or
+//! conditional ACE, an unknown ACE type in the DACL, or a resource attribute
+//! or scoped policy in the SACL) is refused with [`AccessError::Unsupported`],
+//! never guessed.
 //!
 //! [`created_descriptor`] derives a new file's or directory's descriptor from
 //! its parent's, applying [MS-DTYP] `ComputeInheritedACLfromParent` rules:
@@ -143,9 +147,11 @@ pub struct Token {
     pub user: Vec<u8>,
     /// Each group SID with its `SE_GROUP_*` attributes.
     pub groups: Vec<(Vec<u8>, u32)>,
-    /// `Token.MandatoryPolicy`: the `TOKEN_MANDATORY_POLICY_*` flags applied,
-    /// together with the object's label policy, when the token's integrity
-    /// level is lower than the object's.
+    /// `Token.MandatoryPolicy`: `TOKEN_MANDATORY_POLICY_OFF`,
+    /// `TOKEN_MANDATORY_POLICY_NO_WRITE_UP` or
+    /// `TOKEN_MANDATORY_POLICY_NEW_PROCESS_MIN`. With `NO_WRITE_UP` a token
+    /// below the object's integrity level refuses write-up; `OFF` and
+    /// `NEW_PROCESS_MIN` disable the mandatory check.
     pub mandatory_policy: u32,
     pub privileges: Privileges,
 }
@@ -701,15 +707,21 @@ fn token_integrity_rid(token: &Token) -> u32 {
         .unwrap_or(MEDIUM_INTEGRITY_RID)
 }
 
-/// The rights a lower-integrity token is refused by `label` and its own
-/// `MandatoryPolicy` (`NO_*_UP`).
+/// The rights a lower-integrity token is refused by its own `MandatoryPolicy`
+/// (`NO_WRITE_UP`) and `label` (`NO_*_UP`).
 fn mandatory_denied(token: &Token, label: &MandatoryLabel) -> u32 {
+    if token.mandatory_policy == TOKEN_MANDATORY_POLICY_OFF
+        || token.mandatory_policy == TOKEN_MANDATORY_POLICY_NEW_PROCESS_MIN
+    {
+        return 0;
+    }
     if token_integrity_rid(token) >= label.integrity_rid {
         return 0;
     }
-    let policy = label.policy | token.mandatory_policy;
     let mut denied = 0;
-    if policy & SYSTEM_MANDATORY_LABEL_NO_WRITE_UP != 0 {
+    if token.mandatory_policy == TOKEN_MANDATORY_POLICY_NO_WRITE_UP
+        || label.policy & SYSTEM_MANDATORY_LABEL_NO_WRITE_UP != 0
+    {
         denied |= FILE_WRITE_DATA
             | FILE_APPEND_DATA
             | FILE_WRITE_EA
@@ -718,10 +730,10 @@ fn mandatory_denied(token: &Token, label: &MandatoryLabel) -> u32 {
             | WRITE_DAC
             | WRITE_OWNER;
     }
-    if policy & SYSTEM_MANDATORY_LABEL_NO_READ_UP != 0 {
+    if label.policy & SYSTEM_MANDATORY_LABEL_NO_READ_UP != 0 {
         denied |= FILE_READ_DATA | FILE_READ_EA | FILE_READ_ATTRIBUTES | READ_CONTROL;
     }
-    if policy & SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP != 0 {
+    if label.policy & SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP != 0 {
         denied |= FILE_EXECUTE;
     }
     denied
@@ -1162,6 +1174,7 @@ mod tests {
     fn token_at(integrity_rid: u32) -> Token {
         let mut t = token();
         t.groups.push((sid(&[integrity_rid], 16), 0x20));
+        t.mandatory_policy = TOKEN_MANDATORY_POLICY_NO_WRITE_UP;
         t
     }
 
@@ -1265,20 +1278,16 @@ mod tests {
             check(&no_read, &medium, FILE_EXECUTE),
             granted(FILE_EXECUTE)
         );
-        assert_eq!(
-            check(&no_read, &medium, FILE_WRITE_DATA),
-            granted(FILE_WRITE_DATA)
-        );
+        // The token's own NO_WRITE_UP refuses write-up even when the label
+        // only refuses read-up.
+        assert_eq!(check(&no_read, &medium, FILE_WRITE_DATA), DENIED);
         let no_execute = labelled(&other(), Some(&all), 0, NO_EXECUTE_UP, HIGH);
         assert_eq!(check(&no_execute, &medium, FILE_EXECUTE), DENIED);
         assert_eq!(
             check(&no_execute, &medium, FILE_READ_DATA),
             granted(FILE_READ_DATA)
         );
-        assert_eq!(
-            check(&no_execute, &medium, FILE_WRITE_DATA),
-            granted(FILE_WRITE_DATA)
-        );
+        assert_eq!(check(&no_execute, &medium, FILE_WRITE_DATA), DENIED);
         // An inherit-only label is not this object's label: the object
         // defaults to medium with no-write-up.
         let inherited = labelled(&other(), Some(&all), INHERIT_ONLY_ACE, NO_READ_UP, HIGH);
@@ -1328,11 +1337,16 @@ mod tests {
                 (FILE_WRITE_DATA, Source::MandatoryLabel { ace_index: 0 }),
             ]
         );
-        // Without a token policy only the object's label policy applies.
-        let permissive = token_at(MEDIUM);
+        // With the token policy off the object's label policy is not consulted.
+        let mut permissive = token_at(MEDIUM);
+        permissive.mandatory_policy = TOKEN_MANDATORY_POLICY_OFF;
         assert_eq!(
             check(&read_denied, &permissive, FILE_WRITE_DATA),
             granted(FILE_WRITE_DATA)
+        );
+        assert_eq!(
+            check(&read_denied, &permissive, FILE_READ_DATA),
+            granted(FILE_READ_DATA)
         );
         // A token at or above the object's label is not restricted.
         let mut equal = token_at(HIGH);
