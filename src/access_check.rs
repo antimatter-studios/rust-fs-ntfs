@@ -449,6 +449,66 @@ impl Decision {
     }
 }
 
+/// An operation on a mounted file or directory whose native rights are
+/// checked through [`access_check_operation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operation {
+    /// Traverse a directory (`FILE_TRAVERSE`).
+    Traverse,
+    /// Read data, attributes or extended attributes (`FILE_READ_*`).
+    Read,
+    /// Write or append data, attributes or extended attributes
+    /// (`FILE_WRITE_*`).
+    Write,
+    /// Create a file in a directory (`FILE_ADD_FILE`).
+    CreateFile,
+    /// Create a directory in a directory (`FILE_ADD_SUBDIRECTORY`).
+    CreateDirectory,
+    /// Delete a file or directory (`DELETE`).
+    Delete,
+    /// Rename a file or directory: `DELETE` on this object, and
+    /// [`Operation::CreateFile`] or [`Operation::CreateDirectory`] on the
+    /// directory it moves into.
+    Rename,
+    /// Edit the DACL (`WRITE_DAC`).
+    EditAcl,
+    /// Edit the owner or group (`WRITE_OWNER`).
+    EditOwner,
+}
+
+/// `FILE_READ_DATA`; also `FILE_LIST_DIRECTORY` on a directory.
+pub const FILE_READ_DATA: u32 = 0x0000_0001;
+/// `FILE_WRITE_DATA`; also `FILE_ADD_FILE` on a directory.
+pub const FILE_WRITE_DATA: u32 = 0x0000_0002;
+/// `FILE_APPEND_DATA`; also `FILE_ADD_SUBDIRECTORY` on a directory.
+pub const FILE_APPEND_DATA: u32 = 0x0000_0004;
+/// `FILE_READ_EA`.
+pub const FILE_READ_EA: u32 = 0x0000_0008;
+/// `FILE_WRITE_EA`.
+pub const FILE_WRITE_EA: u32 = 0x0000_0010;
+/// `FILE_EXECUTE`; also `FILE_TRAVERSE` on a directory.
+pub const FILE_EXECUTE: u32 = 0x0000_0020;
+/// `FILE_READ_ATTRIBUTES`.
+pub const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+/// `FILE_WRITE_ATTRIBUTES`.
+pub const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
+
+/// The rights Windows checks for `operation` on one object.
+pub fn required_access(operation: Operation) -> u32 {
+    let _ = operation;
+    0
+}
+
+/// Decides `operation` for `token` against `sd` through [`access_check`].
+pub fn access_check_operation(
+    sd: &SecurityDescriptor<'_>,
+    token: &Token,
+    operation: Operation,
+) -> Result<Decision, AccessError> {
+    let _ = (sd, token, operation);
+    Ok(DENIED)
+}
+
 /// Whether `token` holds `sid`: as its user, as an enabled group, or (when
 /// `deny` is set) as a deny-only group.
 fn holds(token: &Token, sid: &[u8], deny: bool) -> bool {
@@ -885,5 +945,104 @@ mod tests {
             explain(&sd, &token(), 0x1, &GenericMapping::FILE),
             Err(AccessError::Unsupported { ace_index: 0, .. })
         ));
+    }
+
+    #[test]
+    fn each_operation_requires_its_windows_rights() {
+        assert_eq!(required_access(Operation::Traverse), FILE_EXECUTE);
+        assert_eq!(
+            required_access(Operation::Read),
+            FILE_READ_DATA | FILE_READ_EA | FILE_READ_ATTRIBUTES
+        );
+        assert_eq!(
+            required_access(Operation::Write),
+            FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES
+        );
+        assert_eq!(required_access(Operation::CreateFile), FILE_WRITE_DATA);
+        assert_eq!(
+            required_access(Operation::CreateDirectory),
+            FILE_APPEND_DATA
+        );
+        assert_eq!(required_access(Operation::Delete), DELETE);
+        assert_eq!(required_access(Operation::Rename), DELETE);
+        assert_eq!(required_access(Operation::EditAcl), WRITE_DAC);
+        assert_eq!(required_access(Operation::EditOwner), WRITE_OWNER);
+    }
+
+    #[test]
+    fn each_operation_is_decided_by_its_rights_and_host_identity_conveys_nothing() {
+        let sd = descriptor(
+            &other(),
+            Some(&[ace(0, 0, GenericMapping::FILE.all, &world())]),
+            None,
+        );
+        let parsed = SecurityDescriptor::parse(&sd).expect("descriptor parses");
+        for op in [
+            Operation::Traverse,
+            Operation::Read,
+            Operation::Write,
+            Operation::CreateFile,
+            Operation::CreateDirectory,
+            Operation::Delete,
+            Operation::Rename,
+            Operation::EditAcl,
+            Operation::EditOwner,
+        ] {
+            let decision = access_check_operation(&parsed, &token(), op).expect("decided");
+            assert!(decision.allowed, "{op:?} is allowed by all file rights");
+            assert_eq!(decision.granted, required_access(op));
+        }
+        // Administrators-only rights do not apply to a bare token: the host
+        // root or Administrator identity conveys nothing by itself.
+        let admin_only = descriptor(
+            &other(),
+            Some(&[ace(0, 0, GenericMapping::FILE.all, &admins())]),
+            None,
+        );
+        let admin_sd = SecurityDescriptor::parse(&admin_only).expect("descriptor parses");
+        let bare = Token {
+            user: user(),
+            groups: vec![],
+            privileges: Privileges::default(),
+        };
+        assert!(
+            !access_check_operation(&admin_sd, &bare, Operation::Read)
+                .expect("decided")
+                .allowed
+        );
+        // WRITE_OWNER comes from the privilege when no ACE grants it, and
+        // DELETE is refused without an ACE or the owner's implicit rights.
+        let empty = descriptor(&other(), Some(&[]), None);
+        let empty_sd = SecurityDescriptor::parse(&empty).expect("descriptor parses");
+        assert!(
+            !access_check_operation(&empty_sd, &token(), Operation::EditAcl)
+                .expect("decided")
+                .allowed
+        );
+        assert!(
+            !access_check_operation(&empty_sd, &token(), Operation::Delete)
+                .expect("decided")
+                .allowed
+        );
+        let mut owner = token();
+        owner.privileges.take_ownership = true;
+        assert!(
+            access_check_operation(&empty_sd, &owner, Operation::EditOwner)
+                .expect("decided")
+                .allowed
+        );
+        // Rename needs DELETE on the object and CreateFile on its target.
+        let delete_only = descriptor(&other(), Some(&[ace(0, 0, DELETE, &world())]), None);
+        let delete_sd = SecurityDescriptor::parse(&delete_only).expect("descriptor parses");
+        assert!(
+            access_check_operation(&delete_sd, &token(), Operation::Rename)
+                .expect("decided")
+                .allowed
+        );
+        assert!(
+            !access_check_operation(&delete_sd, &token(), Operation::CreateFile)
+                .expect("decided")
+                .allowed
+        );
     }
 }
