@@ -11552,6 +11552,47 @@ mod tests {
     }
 
     #[test]
+    fn an_owner_change_refuses_an_undercharged_old_owner_without_writing() {
+        const NETWORK_SERVICE: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 20, 0, 0, 0];
+        let mut dev = fresh_vol();
+        let quota_rec = resolve_path_to_record_number_io(&mut dev, view_index::QUOTA_PATH).unwrap();
+        let control_key = QUOTA_CONTROL_OWNER.to_le_bytes();
+        let mut control =
+            view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &control_key)
+                .unwrap()
+                .unwrap();
+        control[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4]
+            .copy_from_slice(&QUOTA_FLAG_TRACKING_ENABLED.to_le_bytes());
+        view_index::put_io(
+            &mut dev,
+            quota_rec,
+            view_index::QUOTA_INDEX,
+            &control_key,
+            &control,
+        )
+        .unwrap();
+        create_file_io(&mut dev, "/", "undercharged.bin").unwrap();
+        // Leave Administrators (owner 0x100) charged less than the file.
+        let owner_key = 0x100u32.to_le_bytes();
+        let mut q = view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key)
+            .unwrap()
+            .unwrap();
+        q[QUOTA_DATA_BYTES_USED..QUOTA_DATA_BYTES_USED + 8].copy_from_slice(&0u64.to_le_bytes());
+        view_index::put_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key, &q).unwrap();
+        let before = dev.snapshot();
+        let err = match plan_quota_owner_change_io(&mut dev, "/undercharged.bin", &NETWORK_SERVICE)
+        {
+            Ok(_) => panic!("an undercharged old owner was not refused"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("less than"),
+            "an undercharged old owner is refused: {err}"
+        );
+        dev.assert_unchanged(&before, "refused owner change changed the volume");
+    }
+
+    #[test]
     fn a_leaf_split_refuses_a_split_index_bitmap_without_writing() {
         const INDEX: &str = "$I30";
         let mut dev = fresh_vol();
