@@ -5009,11 +5009,130 @@ fn quota_charge_for_create_io<T: BlockIo + ?Sized>(
 ) -> Result<Option<(QuotaRefund, u64)>, Error> {
     let parent = resolve_path_to_record_number_io(io, parent_path)?;
     let (params, record) = read_mft_record_io(io, parent)?;
-    let Some((owner, _)) = quota_charge_of(&record).filter(|&(o, _)| o != 0) else {
+    let Some((parent_owner, _)) = quota_charge_of(&record) else {
         return Ok(None);
     };
     let charge = params.file_record_size;
-    Ok(quota_move_io(io, owner, 0, charge)?.map(|entry| (entry, charge)))
+    let path = view_index::QUOTA_PATH;
+    let quota_rec = resolve_path_to_record_number_io(io, path).map_err(|e| {
+        e.context(format!(
+            "{path}, which holds the quota usage files are charged to"
+        ))
+    })?;
+    let control = view_index::data_io(
+        io,
+        quota_rec,
+        view_index::QUOTA_INDEX,
+        &QUOTA_CONTROL_OWNER.to_le_bytes(),
+    )
+    .map_err(|e| e.context(path))?
+    .ok_or_else(|| Error::io(format!("{path}: $Q has no quota control entry")))?;
+    let field = |data: &[u8], at: usize, n: usize| -> Result<u64, Error> {
+        let bytes = data
+            .get(at..at + n)
+            .ok_or_else(|| Error::io(format!("{path}: a $Q entry of {} bytes", data.len())))?;
+        let mut value = [0u8; 8];
+        value[..n].copy_from_slice(bytes);
+        Ok(u64::from_le_bytes(value))
+    };
+    let control_flags = field(&control, QUOTA_DATA_FLAGS, 4)?;
+    if control_flags & u64::from(QUOTA_FLAG_TRACKING_ENABLED) == 0 {
+        return Ok(None);
+    }
+    // Windows charges a created file to the owner SID of its descriptor,
+    // looked up in `$O` and given a new owner id and `$Q` record when the
+    // SID is new to the volume, not copied from the parent's owner id.
+    let owner_sid = crate::sds::file_descriptor_io(io, parent_path)
+        .ok()
+        .and_then(|bytes| {
+            crate::security_descriptor::SecurityDescriptor::parse(&bytes)
+                .ok()
+                .and_then(|sd| sd.owner.map(|sid| sid.as_bytes().to_vec()))
+        });
+    let Some(owner_sid) = owner_sid else {
+        return Ok(quota_move_io(io, parent_owner, 0, charge)?.map(|entry| (entry, charge)));
+    };
+    for (sid, _) in view_index::keys_io(io, quota_rec, crate::quota::OWNER_INDEX)
+        .map_err(|e| e.context(path))?
+    {
+        if sid == owner_sid {
+            let data = view_index::data_io(io, quota_rec, crate::quota::OWNER_INDEX, &sid)
+                .map_err(|e| e.context(path))?
+                .ok_or_else(|| Error::io(format!("{path}: an $O key with no entry")))?;
+            let owner = data
+                .get(..4)
+                .ok_or_else(|| Error::io(format!("{path}: an $O entry of {} bytes", data.len())))?;
+            let owner = u32::from_le_bytes(owner.try_into().expect("four bytes"));
+            return Ok(quota_move_io(io, owner, 0, charge)?.map(|entry| (entry, charge)));
+        }
+    }
+    // A new SID gets max non-control owner id + 1, as Windows assigns
+    // them in order.
+    let mut next = 0x100u32;
+    for (key, _) in
+        view_index::keys_io(io, quota_rec, view_index::QUOTA_INDEX).map_err(|e| e.context(path))?
+    {
+        let id: [u8; 4] = key
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::io(format!("{path}: a $Q key of {} bytes", key.len())))?;
+        let id = u32::from_le_bytes(id);
+        if id != QUOTA_CONTROL_OWNER && id >= next {
+            next = id
+                .checked_add(1)
+                .ok_or_else(|| Error::io(format!("{path}: no owner id past {id}")))?;
+        }
+    }
+    let owner = next;
+    let mut q = control[..0x30].to_vec();
+    q[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4].copy_from_slice(&1u32.to_le_bytes());
+    q[QUOTA_DATA_BYTES_USED..QUOTA_DATA_BYTES_USED + 8].copy_from_slice(&0u64.to_le_bytes());
+    q[0x10..0x18].copy_from_slice(&0u64.to_le_bytes());
+    q[0x28..0x30].copy_from_slice(&0u64.to_le_bytes());
+    q.extend_from_slice(&owner_sid);
+    let o_data = owner.to_le_bytes();
+    let key = owner.to_le_bytes();
+    view_index::check_put_io(
+        io,
+        quota_rec,
+        crate::quota::OWNER_INDEX,
+        &owner_sid,
+        &o_data,
+    )
+    .map_err(|e| e.context(path))?;
+    view_index::check_put_io(io, quota_rec, view_index::QUOTA_INDEX, &key, &q)
+        .map_err(|e| e.context(path))?;
+    let enforced = control_flags & u64::from(crate::quota::QUOTA_FLAG_ENFORCEMENT_ENABLED) != 0;
+    if enforced {
+        let hard_limit = field(&control, QUOTA_DATA_HARD_LIMIT, 8)?;
+        if charge > hard_limit {
+            return Err(Error::no_space(format!(
+                "{path}: owner {owner} would be charged {charge} bytes, over its hard limit of {hard_limit} bytes"
+            )));
+        }
+    }
+    view_index::put_io(
+        io,
+        quota_rec,
+        crate::quota::OWNER_INDEX,
+        &owner_sid,
+        &o_data,
+    )
+    .map_err(|e| e.context(path))?;
+    if let Err(e) = view_index::put_io(io, quota_rec, view_index::QUOTA_INDEX, &key, &q)
+        .map_err(|e| e.context(path.to_string()))
+    {
+        let _ = view_index::remove_io(io, quota_rec, crate::quota::OWNER_INDEX, &owner_sid);
+        return Err(e);
+    }
+    match quota_move_io(io, owner, 0, charge) {
+        Ok(moved) => Ok(moved.map(|entry| (entry, charge))),
+        Err(e) => {
+            let _ = view_index::remove_io(io, quota_rec, crate::quota::OWNER_INDEX, &owner_sid);
+            let _ = view_index::remove_io(io, quota_rec, view_index::QUOTA_INDEX, &key);
+            Err(e)
+        }
+    }
 }
 
 /// Charge the record `rec` just created what
