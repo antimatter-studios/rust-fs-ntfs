@@ -145,7 +145,7 @@ owner = "#1398"
 writes = true
 evidence = ["Reparse points and object ids entered in `$Extend\\$Reparse:$R` and `$Extend\\$ObjId:$O`"]
 crash = "none yet"
-note = "#571 closed in 0.10.2 for removal; insertion into spilled indexes is the row's remaining part (#577)."
+note = "#571 closed in 0.10.2 for removal; insertion into spilled indexes, root promotion and leaf splitting are implemented and graded by view_index_spilled.rs and the Windows matrix (#577). The row stays Partial only because it has no crash/recovery proof."
 
 [[row]]
 capability = "Sparse storage encoding and Windows allocation units"
