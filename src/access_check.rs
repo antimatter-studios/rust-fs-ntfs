@@ -64,15 +64,15 @@ const SYSTEM_MANDATORY_LABEL_ACE_TYPE: u8 = 0x11;
 const SYSTEM_MANDATORY_LABEL_NO_WRITE_UP: u32 = 0x1;
 const SYSTEM_MANDATORY_LABEL_NO_READ_UP: u32 = 0x2;
 const SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP: u32 = 0x4;
+/// `TOKEN_MANDATORY_POLICY_OFF`: no mandatory integrity policy is enforced
+/// for the token.
+pub const TOKEN_MANDATORY_POLICY_OFF: u32 = 0x0;
 /// `TOKEN_MANDATORY_POLICY_NO_WRITE_UP`: the token refuses write-up while it
 /// is below the object's integrity level.
 pub const TOKEN_MANDATORY_POLICY_NO_WRITE_UP: u32 = 0x1;
-/// `TOKEN_MANDATORY_POLICY_NO_READ_UP`: the token refuses read-up while it
-/// is below the object's integrity level.
-pub const TOKEN_MANDATORY_POLICY_NO_READ_UP: u32 = 0x2;
-/// `TOKEN_MANDATORY_POLICY_NO_EXECUTE_UP`: the token refuses execute-up
-/// while it is below the object's integrity level.
-pub const TOKEN_MANDATORY_POLICY_NO_EXECUTE_UP: u32 = 0x4;
+/// `TOKEN_MANDATORY_POLICY_NEW_PROCESS_MIN`: the token's child-process
+/// integrity policy; no mandatory integrity check is enforced for the token.
+pub const TOKEN_MANDATORY_POLICY_NEW_PROCESS_MIN: u32 = 0x2;
 const MEDIUM_INTEGRITY_RID: u32 = 0x2000;
 const SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE: u8 = 0x12;
 const SYSTEM_SCOPED_POLICY_ID_ACE_TYPE: u8 = 0x13;
@@ -1351,6 +1351,44 @@ mod tests {
             check(&unlabelled, &low, FILE_READ_DATA),
             granted(FILE_READ_DATA)
         );
+    }
+
+    #[test]
+    fn token_mandatory_policy_off_and_new_process_min_disable_the_mandatory_check() {
+        const MEDIUM: u32 = 0x2000;
+        const HIGH: u32 = 0x3000;
+        let all = [ace(0, 0, 0x27, &world())];
+        let high = labelled(
+            &other(),
+            Some(&all),
+            0,
+            NO_WRITE_UP | NO_READ_UP | NO_EXECUTE_UP,
+            HIGH,
+        );
+        // [MS-DTYP] 2.5.3.3: Token.MandatoryPolicy OFF or NEW_PROCESS_MIN
+        // allows GENERIC_ALL and returns without consulting the object label.
+        for policy in [
+            TOKEN_MANDATORY_POLICY_OFF,
+            TOKEN_MANDATORY_POLICY_NEW_PROCESS_MIN,
+        ] {
+            let mut token = token_at(MEDIUM);
+            token.mandatory_policy = policy;
+            assert_eq!(
+                check(&high, &token, FILE_WRITE_DATA),
+                granted(FILE_WRITE_DATA),
+                "policy {policy:#x}"
+            );
+            assert_eq!(
+                check(&high, &token, FILE_READ_DATA),
+                granted(FILE_READ_DATA),
+                "policy {policy:#x}"
+            );
+            assert_eq!(
+                check(&high, &token, FILE_EXECUTE),
+                granted(FILE_EXECUTE),
+                "policy {policy:#x}"
+            );
+        }
     }
 
     #[test]
