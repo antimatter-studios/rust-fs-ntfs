@@ -10816,6 +10816,85 @@ mod tests {
     }
 
     #[test]
+    fn a_created_file_is_charged_to_its_descriptors_owner_sid_and_new_owners_are_indexed() {
+        use crate::descriptor_edit::{plan_io, write_io, Edit};
+        use crate::quota::{self, QuotaRecord};
+
+        const NETWORK_SERVICE: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 20, 0, 0, 0];
+        const ADMINISTRATORS: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 0x02, 0, 0];
+        let mut dev = fresh_vol();
+        let root = u64::from(crate::mkfs::rec::ROOT);
+        let quota_rec = resolve_path_to_record_number_io(&mut dev, view_index::QUOTA_PATH).unwrap();
+        let mut control = view_index::data_io(
+            &mut dev,
+            quota_rec,
+            view_index::QUOTA_INDEX,
+            &QUOTA_CONTROL_OWNER.to_le_bytes(),
+        )
+        .unwrap()
+        .unwrap();
+        control[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4]
+            .copy_from_slice(&QUOTA_FLAG_TRACKING_ENABLED.to_le_bytes());
+        view_index::put_io(
+            &mut dev,
+            quota_rec,
+            view_index::QUOTA_INDEX,
+            &QUOTA_CONTROL_OWNER.to_le_bytes(),
+            &control,
+        )
+        .unwrap();
+        let (params, _) = read_mft_record_io(&mut dev, root).unwrap();
+        let record_size = params.file_record_size;
+
+        let known = create_file_io(&mut dev, "/", "known.txt").unwrap();
+        let (_, known_record) = read_mft_record_io(&mut dev, known).unwrap();
+        assert_eq!(
+            quota_charge_of(&known_record),
+            Some((0x100, record_size)),
+            "the known owner SID is charged its mapped owner id"
+        );
+
+        let plan = plan_io(&mut dev, "/", &[Edit::SetOwner(NETWORK_SERVICE.to_vec())])
+            .expect("plan setting the root owner to NETWORK SERVICE");
+        write_io(&mut dev, "/", &plan).expect("write the root owner");
+
+        let stranger = create_file_io(&mut dev, "/", "stranger.txt").unwrap();
+        let (_, stranger_record) = read_mft_record_io(&mut dev, stranger).unwrap();
+        assert_eq!(
+            quota_charge_of(&stranger_record),
+            Some((0x101, record_size)),
+            "the new owner SID gets the next owner id and its record charge"
+        );
+
+        let tables = quota::tables_io(&mut dev).unwrap();
+        let mapped = tables
+            .owners
+            .iter()
+            .find(|o| o.sid == NETWORK_SERVICE)
+            .expect("$O maps the new owner SID");
+        assert_eq!(mapped.owner_id, 0x101, "the new owner id");
+        assert!(
+            tables
+                .owners
+                .iter()
+                .any(|o| o.sid == ADMINISTRATORS && o.owner_id == 0x100),
+            "the known owner SID stays mapped"
+        );
+        let (_, q) = tables
+            .records
+            .iter()
+            .find(|(id, _)| *id == 0x101)
+            .expect("$Q holds the new owner id");
+        assert_eq!(q.sid.as_deref(), Some(&NETWORK_SERVICE[..]));
+        assert_eq!(q.bytes_used, record_size);
+        assert_eq!(q.flags, 1);
+        let control = QuotaRecord::parse(&control).unwrap();
+        assert_eq!(q.version, control.version);
+        assert_eq!(q.warning_limit, control.warning_limit);
+        assert_eq!(q.hard_limit, control.hard_limit);
+    }
+
+    #[test]
     fn a_leaf_split_refuses_a_split_index_bitmap_without_writing() {
         const INDEX: &str = "$I30";
         let mut dev = fresh_vol();
