@@ -495,8 +495,18 @@ pub const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
 
 /// The rights Windows checks for `operation` on one object.
 pub fn required_access(operation: Operation) -> u32 {
-    let _ = operation;
-    0
+    match operation {
+        Operation::Traverse => FILE_EXECUTE,
+        Operation::Read => FILE_READ_DATA | FILE_READ_EA | FILE_READ_ATTRIBUTES,
+        Operation::Write => {
+            FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES
+        }
+        Operation::CreateFile => FILE_WRITE_DATA,
+        Operation::CreateDirectory => FILE_APPEND_DATA,
+        Operation::Delete | Operation::Rename => DELETE,
+        Operation::EditAcl => WRITE_DAC,
+        Operation::EditOwner => WRITE_OWNER,
+    }
 }
 
 /// Decides `operation` for `token` against `sd` through [`access_check`].
@@ -505,8 +515,7 @@ pub fn access_check_operation(
     token: &Token,
     operation: Operation,
 ) -> Result<Decision, AccessError> {
-    let _ = (sd, token, operation);
-    Ok(DENIED)
+    access_check(sd, token, required_access(operation), &GenericMapping::FILE)
 }
 
 /// Whether `token` holds `sid`: as its user, as an enabled group, or (when
