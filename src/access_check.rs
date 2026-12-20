@@ -724,6 +724,7 @@ fn mandatory_denied(token: &Token, label: &MandatoryLabel) -> u32 {
     {
         denied |= FILE_WRITE_DATA
             | FILE_APPEND_DATA
+            | FILE_DELETE_CHILD
             | FILE_WRITE_EA
             | FILE_WRITE_ATTRIBUTES
             | DELETE
@@ -866,6 +867,8 @@ pub const FILE_READ_DATA: u32 = 0x0000_0001;
 pub const FILE_WRITE_DATA: u32 = 0x0000_0002;
 /// `FILE_APPEND_DATA`; also `FILE_ADD_SUBDIRECTORY` on a directory.
 pub const FILE_APPEND_DATA: u32 = 0x0000_0004;
+/// `FILE_DELETE_CHILD`.
+pub const FILE_DELETE_CHILD: u32 = 0x0000_0040;
 /// `FILE_READ_EA`.
 pub const FILE_READ_EA: u32 = 0x0000_0008;
 /// `FILE_WRITE_EA`.
