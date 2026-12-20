@@ -2409,7 +2409,7 @@ use crate::mft_bitmap::FIRST_USER_RECORD;
 const ROOT_RECORD: u64 = 5;
 const EXTEND_RECORD: u64 = 11;
 
-fn refuse_metafile_io<T: BlockIo + ?Sized>(
+pub(crate) fn refuse_metafile_io<T: BlockIo + ?Sized>(
     io: &mut T,
     record_number: u64,
     what: &str,

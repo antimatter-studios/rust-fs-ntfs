@@ -207,16 +207,36 @@ pub fn plan_io<T: BlockIo + ?Sized>(
 pub fn write_io<T: BlockIo + ?Sized>(
     io: &mut T,
     file_path: &str,
-    _planned: &EditPlan,
+    planned: &EditPlan,
 ) -> Result<u32, VolumeEditError> {
-    // Red: the descriptor is read but the edit is not written through $Secure.
-    crate::write::read_security_id_io(io, file_path)
+    let current = crate::sds::file_descriptor_io(io, file_path).map_err(VolumeEditError::Io)?;
+    let after = planned.apply(&current).map_err(VolumeEditError::Edit)?;
+    // Refuse what cannot take the new id before adding anything to $Secure.
+    let record = crate::read::resolve_path(io, file_path).map_err(VolumeEditError::Io)?;
+    crate::write::refuse_metafile_io(io, record, &format!("edit_security_descriptor {file_path}"))
+        .map_err(VolumeEditError::Io)?;
+    if crate::read::read_attribute_value_if_present(
+        io,
+        record,
+        crate::attr_io::AttrType::SecurityDescriptor,
+        None,
+    )
+    .map_err(VolumeEditError::Io)?
+    .is_some()
+    {
+        return Err(VolumeEditError::OwnDescriptor);
+    }
+    if crate::write::read_security_id_io(io, file_path)
         .map_err(VolumeEditError::Io)?
-        .ok_or_else(|| {
-            VolumeEditError::Io(crate::error::Error::io(format!(
-                "{file_path}: no security id"
-            )))
-        })
+        .is_none()
+    {
+        return Err(VolumeEditError::Io(crate::error::Error::io(format!(
+            "{file_path}: $STANDARD_INFORMATION too small for security_id"
+        ))));
+    }
+    let id = crate::sds::add_io(io, after).map_err(VolumeEditError::Io)?;
+    crate::write::set_security_id_io(io, file_path, id).map_err(VolumeEditError::Io)?;
+    Ok(id)
 }
 
 fn valid_sid(bytes: &[u8]) -> bool {
