@@ -3,6 +3,7 @@
 - **Quota enforcement refuses creation past a hard limit and resolves owner SIDs** (#1586). On a volume tracking and enforcing quotas, `write::create_file_io` and `write::mkdir_io` use the created file's descriptor owner SID, mapping it through `$O` and adding a new `$O`/`$Q` entry for an unknown SID, and refuse with `NoSpace` before writing when the new record's charge would exceed the owner's `$Q` hard limit; tracking without enforcement still charges past it.
 
 - **Writes and truncation preflight the quota hard limit** (#1586). With quota enforcement on, `write::write_at_io`, `write::truncate_io` and `write::write_file_contents_io` work out the charge the new unnamed stream size would incur before touching data, and refuse with `NoSpace` leaving the file and `$Q` unchanged when it would take the owner past the hard limit.
+  A file whose unnamed stream is held through an `$ATTRIBUTE_LIST` is projected from that stream's first extent, wherever its extension record keeps it, so growth past the hard limit is refused unchanged there too.
 
 - **An edited security descriptor is written through `$Secure` and kept across a close/reopen** (#1586, #1661). `descriptor_edit::plan_io` reads a file's stored descriptor as Windows reads it, and `write_io` refuses a stale preview, adds the edited descriptor with `sds::add_io`, and points the file's security id at it. `rust-ntfs security-edit` plans and writes an edit from the command line. A refused, unsupported or stale edit leaves the volume unchanged; Windows grades the edited volume Clean with `chkdsk`.
 
