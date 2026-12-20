@@ -10731,6 +10731,78 @@ mod tests {
     }
 
     #[test]
+    fn creation_over_an_enforced_hard_limit_is_refused_without_writing() {
+        let mut dev = fresh_vol();
+        let root = u64::from(crate::mkfs::rec::ROOT);
+        update_mft_record_io(&mut dev, root, |record| {
+            let loc = attr_io::find_attribute(record, AttrType::StandardInformation, None)
+                .expect("root $STANDARD_INFORMATION");
+            let start = attr_io::resident_value_start(&loc).expect("resident");
+            record[start + SI_OWNER_ID..start + SI_OWNER_ID + 4]
+                .copy_from_slice(&0x100u32.to_le_bytes());
+            Ok(())
+        })
+        .unwrap();
+        let quota_rec = resolve_path_to_record_number_io(&mut dev, view_index::QUOTA_PATH).unwrap();
+        let set_control_flags = |dev: &mut ScratchVolume, flags: u32| {
+            let key = QUOTA_CONTROL_OWNER.to_le_bytes();
+            let mut data = view_index::data_io(dev, quota_rec, view_index::QUOTA_INDEX, &key)
+                .unwrap()
+                .unwrap();
+            data[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4].copy_from_slice(&flags.to_le_bytes());
+            view_index::put_io(dev, quota_rec, view_index::QUOTA_INDEX, &key, &data).unwrap();
+        };
+        let set_hard_limit = |dev: &mut ScratchVolume, limit: u64| {
+            let key = 0x100u32.to_le_bytes();
+            let mut data = view_index::data_io(dev, quota_rec, view_index::QUOTA_INDEX, &key)
+                .unwrap()
+                .unwrap();
+            data[0x20..0x28].copy_from_slice(&limit.to_le_bytes());
+            view_index::put_io(dev, quota_rec, view_index::QUOTA_INDEX, &key, &data).unwrap();
+        };
+        let owner_usage = |dev: &mut ScratchVolume| {
+            let key = 0x100u32.to_le_bytes();
+            let data = view_index::data_io(dev, quota_rec, view_index::QUOTA_INDEX, &key)
+                .unwrap()
+                .unwrap();
+            u64::from_le_bytes(
+                data[QUOTA_DATA_BYTES_USED..QUOTA_DATA_BYTES_USED + 8]
+                    .try_into()
+                    .unwrap(),
+            )
+        };
+        let (params, _) = read_mft_record_io(&mut dev, root).unwrap();
+        let record_size = params.file_record_size;
+
+        set_control_flags(&mut dev, QUOTA_FLAG_TRACKING_ENABLED | 0x20);
+        set_hard_limit(&mut dev, record_size - 1);
+        let before = dev.snapshot();
+        let err = create_file_io(&mut dev, "/", "over.txt").expect_err("over the hard limit");
+        assert_eq!(err.kind(), crate::error::Kind::NoSpace, "{err}");
+        assert!(err.contains("hard limit"), "{err}");
+        dev.assert_unchanged(&before, "refused create changed the volume");
+        let err = mkdir_io(&mut dev, "/", "over-dir").expect_err("over the hard limit");
+        assert_eq!(err.kind(), crate::error::Kind::NoSpace, "{err}");
+        dev.assert_unchanged(&before, "refused mkdir changed the volume");
+
+        set_hard_limit(&mut dev, 2 * record_size);
+        create_file_io(&mut dev, "/", "at-one").unwrap();
+        mkdir_io(&mut dev, "/", "at-two").unwrap();
+        assert_eq!(owner_usage(&mut dev), 2 * record_size);
+        let before = dev.snapshot();
+        let err = create_file_io(&mut dev, "/", "at-three").expect_err("over the hard limit");
+        assert_eq!(err.kind(), crate::error::Kind::NoSpace, "{err}");
+        assert!(err.contains("hard limit"), "{err}");
+        dev.assert_unchanged(&before, "refused create changed the volume");
+
+        // Tracking without enforcement keeps charging past the limit.
+        set_control_flags(&mut dev, QUOTA_FLAG_TRACKING_ENABLED);
+        set_hard_limit(&mut dev, 0);
+        create_file_io(&mut dev, "/", "tracked-only").unwrap();
+        assert_eq!(owner_usage(&mut dev), 3 * record_size);
+    }
+
+    #[test]
     fn a_leaf_split_refuses_a_split_index_bitmap_without_writing() {
         const INDEX: &str = "$I30";
         let mut dev = fresh_vol();
