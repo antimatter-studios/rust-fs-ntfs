@@ -10935,6 +10935,56 @@ mod tests {
     }
 
     #[test]
+    fn a_write_that_grows_past_an_enforced_hard_limit_is_refused_without_writing() {
+        let mut dev = fresh_vol();
+        let root = u64::from(crate::mkfs::rec::ROOT);
+        let quota_rec = resolve_path_to_record_number_io(&mut dev, view_index::QUOTA_PATH).unwrap();
+        let control_key = QUOTA_CONTROL_OWNER.to_le_bytes();
+        let mut control =
+            view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &control_key)
+                .unwrap()
+                .unwrap();
+        control[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4]
+            .copy_from_slice(&(QUOTA_FLAG_TRACKING_ENABLED | 0x20).to_le_bytes());
+        view_index::put_io(
+            &mut dev,
+            quota_rec,
+            view_index::QUOTA_INDEX,
+            &control_key,
+            &control,
+        )
+        .unwrap();
+        create_file_io(&mut dev, "/", "limited.bin").unwrap();
+        let first = vec![0x11u8; 4096];
+        write_file_contents_io(&mut dev, "/limited.bin", &first).unwrap();
+        let (params, _) = read_mft_record_io(&mut dev, root).unwrap();
+        let record_size = params.file_record_size;
+        let owner_key = 0x100u32.to_le_bytes();
+        let mut q = view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key)
+            .unwrap()
+            .unwrap();
+        let used = u64::from_le_bytes(
+            q[QUOTA_DATA_BYTES_USED..QUOTA_DATA_BYTES_USED + 8]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(
+            used,
+            record_size + 4096,
+            "first write is charged its allocation"
+        );
+        q[QUOTA_DATA_HARD_LIMIT..QUOTA_DATA_HARD_LIMIT + 8].copy_from_slice(&used.to_le_bytes());
+        view_index::put_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key, &q).unwrap();
+        let before = dev.snapshot();
+        let second = vec![0x22u8; 8192];
+        let err = write_file_contents_io(&mut dev, "/limited.bin", &second)
+            .expect_err("growing past the hard limit");
+        assert_eq!(err.kind(), crate::error::Kind::NoSpace, "{err}");
+        assert!(err.contains("hard limit"), "{err}");
+        dev.assert_unchanged(&before, "refused growth changed the volume");
+    }
+
+    #[test]
     fn a_created_file_is_charged_to_its_descriptors_owner_sid_and_new_owners_are_indexed() {
         use crate::descriptor_edit::{plan_io, write_io, Edit};
         use crate::quota::{self, QuotaRecord};
