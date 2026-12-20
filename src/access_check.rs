@@ -3,11 +3,15 @@
 //! <https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dtyp/4b1c8d94-4ac4-4a8a-9d5c-ba7ab7b20dc0>.
 //!
 //! Only what the token states is used: its user, its groups with their
-//! attributes, and its enabled privileges. The host's own identity (root on
-//! Linux, Administrator on Windows) conveys nothing. A descriptor holding a
-//! policy this module does not evaluate (a callback or conditional ACE, an
-//! unknown ACE type in the DACL, a mandatory label or a resource attribute in
-//! the SACL) is refused with [`AccessError::Unsupported`], never guessed.
+//! attributes, its integrity level SID (`S-1-16-*`), and its enabled
+//! privileges. The host's own identity (root on Linux, Administrator on
+//! Windows) conveys nothing. Mandatory labels are evaluated as [MS-DTYP]
+//! `MandatoryIntegrityCheck` describes: an object without a label (or with an
+//! inherit-only one) is medium with `NO_WRITE_UP`, and a token without an
+//! integrity SID is medium too. A descriptor holding a policy this module does
+//! not evaluate (a callback or conditional ACE, an unknown ACE type in the
+//! DACL, or a resource attribute or scoped policy in the SACL) is refused with
+//! [`AccessError::Unsupported`], never guessed.
 
 use crate::security_descriptor::{AclState, SecurityDescriptor};
 
@@ -47,6 +51,10 @@ const ACCESS_DENIED_ACE_TYPE: u8 = 0x01;
 const ACCESS_ALLOWED_OBJECT_ACE_TYPE: u8 = 0x05;
 const ACCESS_DENIED_OBJECT_ACE_TYPE: u8 = 0x06;
 const SYSTEM_MANDATORY_LABEL_ACE_TYPE: u8 = 0x11;
+const SYSTEM_MANDATORY_LABEL_NO_WRITE_UP: u32 = 0x1;
+const SYSTEM_MANDATORY_LABEL_NO_READ_UP: u32 = 0x2;
+const SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP: u32 = 0x4;
+const MEDIUM_INTEGRITY_RID: u32 = 0x2000;
 const SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE: u8 = 0x12;
 const SYSTEM_SCOPED_POLICY_ID_ACE_TYPE: u8 = 0x13;
 const INHERIT_ONLY_ACE: u8 = 0x08;
@@ -167,6 +175,8 @@ pub fn access_check(
     let (Some(owner), Some(_)) = (sd.owner, sd.group) else {
         return Err(AccessError::MissingOwnerOrGroup);
     };
+    let label = mandatory_label(sd)?;
+    let mandatory_denied = mandatory_denied(token, &label);
     let aces: Vec<(bool, u32, &[u8])> = applicable_aces(sd)?
         .into_iter()
         .map(|a| (a.deny, a.mask, a.sid))
@@ -209,7 +219,7 @@ pub fn access_check(
             wanted
         };
         return Ok(Decision {
-            granted: granted | all,
+            granted: (granted | all) & !mandatory_denied,
             allowed: true,
         }
         .finish(wanted, maximum));
@@ -246,7 +256,7 @@ pub fn access_check(
         }
     }
     Ok(Decision {
-        granted,
+        granted: granted & !mandatory_denied,
         allowed: true,
     }
     .finish(wanted, maximum))
@@ -309,6 +319,8 @@ pub fn explain(
     let (Some(owner), Some(_)) = (sd.owner, sd.group) else {
         return Err(AccessError::MissingOwnerOrGroup);
     };
+    let label = mandatory_label(sd)?;
+    let mandatory_denied = mandatory_denied(token, &label);
     let aces = applicable_aces(sd)?;
     let is_owner = holds(token, owner.as_bytes(), false);
     let owner_rights_present = aces.iter().any(|a| a.sid == OWNER_RIGHTS);
@@ -320,7 +332,11 @@ pub fn explain(
     }
     let mut out = Vec::new();
     for bit in (0..32).map(|b| 1u32 << b).filter(|b| wanted & b != 0) {
-        let source = if bit == ACCESS_SYSTEM_SECURITY {
+        let source = if bit & mandatory_denied != 0 {
+            Source::MandatoryLabel {
+                ace_index: label.ace_index,
+            }
+        } else if bit == ACCESS_SYSTEM_SECURITY {
             // Only the privilege grants it, and only when it was asked for:
             // AccessCheck does not include a privilege right in MAXIMUM_ALLOWED.
             if token.privileges.security && explicit & bit != 0 {
@@ -359,6 +375,111 @@ pub fn explain(
     Ok(out)
 }
 
+/// The object's mandatory label: its integrity level, policy mask and the
+/// SACL index of the ACE that named it (`u16::MAX` for the implicit medium
+/// default when no non-inherit-only label exists).
+#[derive(Debug, Clone, Copy)]
+struct MandatoryLabel {
+    ace_index: u16,
+    integrity_rid: u32,
+    policy: u32,
+}
+
+/// The first `SYSTEM_MANDATORY_LABEL_ACE` in the SACL, decoded. Decoding
+/// happens before any right is granted, so a malformed label is refused rather
+/// than replaced by the default.
+fn mandatory_label(sd: &SecurityDescriptor<'_>) -> Result<MandatoryLabel, AccessError> {
+    let default = MandatoryLabel {
+        ace_index: u16::MAX,
+        integrity_rid: MEDIUM_INTEGRITY_RID,
+        policy: SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
+    };
+    let Some(sacl) = sd.sacl_state().acl() else {
+        return Ok(default);
+    };
+    for (i, ace) in sacl.aces().enumerate() {
+        if ace.ace_type != SYSTEM_MANDATORY_LABEL_ACE_TYPE {
+            continue;
+        }
+        let index = i as u16;
+        let bytes = ace.as_bytes();
+        let malformed = Err(AccessError::MalformedAce {
+            sacl: true,
+            ace_index: index,
+        });
+        if bytes.len() < 16 {
+            return malformed;
+        }
+        let count = usize::from(bytes[9]);
+        let sid_len = count.checked_mul(4).and_then(|n| n.checked_add(8));
+        let Some(sid_len) = sid_len else {
+            return malformed;
+        };
+        if bytes.len() < 8 + sid_len {
+            return malformed;
+        }
+        let sid = &bytes[8..8 + sid_len];
+        let Some(rid) = integrity_rid(sid) else {
+            return malformed;
+        };
+        if ace.flags & INHERIT_ONLY_ACE != 0 {
+            return Ok(default);
+        }
+        return Ok(MandatoryLabel {
+            ace_index: index,
+            integrity_rid: rid,
+            policy: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        });
+    }
+    Ok(default)
+}
+
+/// The RID of an integrity-level SID (`S-1-16-<rid>`).
+fn integrity_rid(sid: &[u8]) -> Option<u32> {
+    if sid.len() != 12 || sid[0] != 1 || sid[1] != 1 {
+        return None;
+    }
+    if sid[2..8] != [0, 0, 0, 0, 0, 16] {
+        return None;
+    }
+    Some(u32::from_le_bytes([sid[8], sid[9], sid[10], sid[11]]))
+}
+
+/// The token's integrity level: the highest `S-1-16-*` SID among its groups,
+/// or medium when the token names none.
+fn token_integrity_rid(token: &Token) -> u32 {
+    token
+        .groups
+        .iter()
+        .filter_map(|(sid, _)| integrity_rid(sid))
+        .max()
+        .unwrap_or(MEDIUM_INTEGRITY_RID)
+}
+
+/// The rights a lower-integrity token is refused by `label` (`NO_*_UP`).
+fn mandatory_denied(token: &Token, label: &MandatoryLabel) -> u32 {
+    if token_integrity_rid(token) >= label.integrity_rid {
+        return 0;
+    }
+    let mut denied = 0;
+    if label.policy & SYSTEM_MANDATORY_LABEL_NO_WRITE_UP != 0 {
+        denied |= FILE_WRITE_DATA
+            | FILE_APPEND_DATA
+            | FILE_WRITE_EA
+            | FILE_WRITE_ATTRIBUTES
+            | DELETE
+            | WRITE_DAC
+            | WRITE_OWNER;
+    }
+    if label.policy & SYSTEM_MANDATORY_LABEL_NO_READ_UP != 0 {
+        denied |= FILE_READ_DATA | FILE_READ_EA | FILE_READ_ATTRIBUTES | READ_CONTROL;
+    }
+    if label.policy & SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP != 0 {
+        denied |= FILE_EXECUTE;
+    }
+    denied
+}
+
 /// A DACL ACE that takes part in a decision, with its position in the DACL.
 struct Applicable<'a> {
     index: u16,
@@ -378,9 +499,7 @@ fn applicable_aces<'a>(sd: &SecurityDescriptor<'a>) -> Result<Vec<Applicable<'a>
         for (i, ace) in sacl.aces().enumerate() {
             if matches!(
                 ace.ace_type,
-                SYSTEM_MANDATORY_LABEL_ACE_TYPE
-                    | SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE
-                    | SYSTEM_SCOPED_POLICY_ID_ACE_TYPE
+                SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE | SYSTEM_SCOPED_POLICY_ID_ACE_TYPE
             ) {
                 return Err(AccessError::Unsupported {
                     sacl: true,
