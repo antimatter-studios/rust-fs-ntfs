@@ -68,6 +68,7 @@ extern "system" {
         acl: *mut c_void,
         defaulted: i32,
     ) -> i32;
+    fn IsValidSecurityDescriptor(sd: *const c_void) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -397,6 +398,113 @@ fn edits_are_authorized_exactly_when_windows_grants_their_rights() {
         println!("edit authorizations compared with Windows: {compared}");
         CloseHandle(token);
     }
+}
+
+/// An edited descriptor written to a volume through `$Secure` and read back
+/// after the volume is closed and reopened is valid to Windows, and Windows'
+/// AccessCheck on the reopened bytes decides as this crate does (#1586,
+/// ACCESS-04). The inserted deny ACE refuses write data to the supplied token.
+#[test]
+fn an_edited_descriptors_volume_write_survives_close_reopen_and_windows_agrees() {
+    use fs_ntfs::block_io::{BlockIo, PathIo};
+    use fs_ntfs::descriptor_edit::{authorize, plan_io, write_io, Edit, ACCESS_DENIED};
+    use fs_ntfs::mkfs::format_filesystem;
+    use fs_ntfs::{read, sds, write};
+    use std::fs::File;
+    use std::path::Path;
+
+    const VOLUME_SIZE: u64 = 16 * 1024 * 1024;
+    let img =
+        std::env::temp_dir().join(format!("fs_ntfs_edited_volume_{}.img", std::process::id()));
+    let _ = std::fs::remove_file(&img);
+    let file = File::create(&img).expect("create image");
+    file.set_len(VOLUME_SIZE).expect("size image");
+    drop(file);
+    let mut io = PathIo::open_rw(Path::new(&img)).expect("open volume");
+    format_filesystem(&mut io, VOLUME_SIZE, 4096, 1024, None, Some(1)).expect("format volume");
+    write::create_file_io(&mut io, "/", "f").expect("create /f");
+    write::write_at_io(&mut io, "/f", 0, b"kept").expect("write /f");
+    let original = sds::file_descriptor_io(&mut io, "/f").expect("read /f descriptor");
+    let before = SecurityDescriptor::parse(&original).expect("parse original");
+    let owner = before
+        .owner
+        .expect("canonical descriptor has an owner")
+        .as_bytes()
+        .to_vec();
+    let everyone = vec![1u8, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+    let system = vec![1u8, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+    let edits = [
+        Edit::InsertDaclAce {
+            index: 0,
+            ace_type: ACCESS_DENIED,
+            flags: 0,
+            mask: 0x2,
+            sid: everyone,
+        },
+        Edit::SetDaclProtected(true),
+        Edit::SetGroup(system),
+    ];
+    let supplied = Token {
+        user: owner,
+        groups: Vec::new(),
+        privileges: Privileges {
+            security: false,
+            take_ownership: true,
+        },
+    };
+    assert_eq!(authorize(&before, &edits, &supplied), Ok(()));
+    let plan = plan_io(&mut io, "/f", &edits).expect("plan edit");
+    let id = write_io(&mut io, "/f", &plan).expect("write edited descriptor");
+    <PathIo as BlockIo>::sync(&mut io).expect("sync volume");
+    drop(io);
+
+    let mut io = PathIo::open_ro(Path::new(&img)).expect("reopen volume");
+    let reopened = sds::file_descriptor_io(&mut io, "/f").expect("read reopened descriptor");
+    assert_eq!(reopened, plan.after(), "the reopened bytes are the preview");
+    assert_eq!(
+        write::read_security_id_io(&mut io, "/f").expect("read reopened security id"),
+        Some(id)
+    );
+    let record = read::resolve_path(&mut io, "/f").expect("resolve /f");
+    assert_eq!(
+        read::read_attribute_value(&mut io, record, fs_ntfs::attr_io::AttrType::Data, None)
+            .expect("read /f data"),
+        b"kept"
+    );
+
+    unsafe {
+        let bytes = reopened.as_ptr().cast::<c_void>();
+        assert_ne!(
+            IsValidSecurityDescriptor(bytes),
+            0,
+            "Windows refuses the reopened descriptor"
+        );
+        let mut process = ptr::null_mut();
+        assert_ne!(
+            OpenProcessToken(GetCurrentProcess(), 0x0002 | 0x0008, &mut process),
+            0
+        );
+        let mut token = ptr::null_mut();
+        assert_ne!(DuplicateToken(process, 2, &mut token), 0);
+        CloseHandle(process);
+        let (ours, _) = explicit_token(token);
+        let parsed = SecurityDescriptor::parse(&reopened).expect("parse reopened descriptor");
+        for asked in [0x2u32, 0x1, 0x3] {
+            let windows = windows_access(bytes, token, asked);
+            let decided = access_check(&parsed, &ours, asked, &GenericMapping::FILE)
+                .expect("reopened AccessCheck");
+            assert_eq!(
+                decided, windows,
+                "reopened descriptor decides {asked:#x} differently from Windows"
+            );
+            if asked == 0x2 {
+                assert!(!windows.allowed, "the inserted deny ACE refuses write data");
+            }
+        }
+        CloseHandle(token);
+    }
+    drop(io);
+    std::fs::remove_file(&img).expect("remove image");
 }
 
 /// What Windows grants with `MAXIMUM_ALLOWED` against `sd`'s owner and group
