@@ -94,6 +94,7 @@ const TOKEN_USER: u32 = 1;
 const TOKEN_GROUPS: u32 = 2;
 const TOKEN_PRIVILEGES: u32 = 3;
 const TOKEN_INTEGRITY_LEVEL: u32 = 25;
+const TOKEN_MANDATORY_POLICY: u32 = 18;
 const SE_PRIVILEGE_ENABLED: u32 = 0x2;
 const SE_GROUP_INTEGRITY: u32 = 0x0000_0020;
 
@@ -156,6 +157,8 @@ unsafe fn explicit_token(token: *mut c_void) -> (Token, String) {
     let integrity_buf = token_info(token, TOKEN_INTEGRITY_LEVEL);
     let integrity_sid = *(integrity_buf.as_ptr() as *const *const c_void);
     groups.push((sid_bytes(integrity_sid), SE_GROUP_INTEGRITY));
+    let policy_buf = token_info(token, TOKEN_MANDATORY_POLICY);
+    let mandatory_policy = *(policy_buf.as_ptr() as *const u32);
     // TOKEN_PRIVILEGES: DWORD count, then LUID_AND_ATTRIBUTES[count] (12 bytes, packed at 4).
     let privileges_buf = token_info(token, TOKEN_PRIVILEGES);
     let base = privileges_buf.as_ptr() as *const u8;
@@ -178,6 +181,7 @@ unsafe fn explicit_token(token: *mut c_void) -> (Token, String) {
         Token {
             user: sid_bytes(user_sid),
             groups,
+            mandatory_policy,
             privileges,
         },
         sid_string(user_sid),
@@ -455,6 +459,7 @@ fn an_edited_descriptors_volume_write_survives_close_reopen_and_windows_agrees()
     let supplied = Token {
         user: owner,
         groups: Vec::new(),
+        mandatory_policy: 0,
         privileges: Privileges {
             security: false,
             take_ownership: true,

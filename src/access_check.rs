@@ -63,6 +63,15 @@ const SYSTEM_MANDATORY_LABEL_ACE_TYPE: u8 = 0x11;
 const SYSTEM_MANDATORY_LABEL_NO_WRITE_UP: u32 = 0x1;
 const SYSTEM_MANDATORY_LABEL_NO_READ_UP: u32 = 0x2;
 const SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP: u32 = 0x4;
+/// `TOKEN_MANDATORY_POLICY_NO_WRITE_UP`: the token refuses write-up while it
+/// is below the object's integrity level.
+pub const TOKEN_MANDATORY_POLICY_NO_WRITE_UP: u32 = 0x1;
+/// `TOKEN_MANDATORY_POLICY_NO_READ_UP`: the token refuses read-up while it
+/// is below the object's integrity level.
+pub const TOKEN_MANDATORY_POLICY_NO_READ_UP: u32 = 0x2;
+/// `TOKEN_MANDATORY_POLICY_NO_EXECUTE_UP`: the token refuses execute-up
+/// while it is below the object's integrity level.
+pub const TOKEN_MANDATORY_POLICY_NO_EXECUTE_UP: u32 = 0x4;
 const MEDIUM_INTEGRITY_RID: u32 = 0x2000;
 const SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE: u8 = 0x12;
 const SYSTEM_SCOPED_POLICY_ID_ACE_TYPE: u8 = 0x13;
@@ -133,6 +142,10 @@ pub struct Token {
     pub user: Vec<u8>,
     /// Each group SID with its `SE_GROUP_*` attributes.
     pub groups: Vec<(Vec<u8>, u32)>,
+    /// `Token.MandatoryPolicy`: the `TOKEN_MANDATORY_POLICY_*` flags applied,
+    /// together with the object's label policy, when the token's integrity
+    /// level is lower than the object's.
+    pub mandatory_policy: u32,
     pub privileges: Privileges,
 }
 
@@ -964,6 +977,7 @@ mod tests {
                 (world(), SE_GROUP_ENABLED | 0x3),
                 (admins(), SE_GROUP_USE_FOR_DENY_ONLY),
             ],
+            mandatory_policy: 0,
             privileges: Privileges::default(),
         }
     }
@@ -1276,6 +1290,66 @@ mod tests {
     }
 
     #[test]
+    fn token_mandatory_policy_refuses_write_up_to_a_higher_label() {
+        const LOW: u32 = 0x1000;
+        const MEDIUM: u32 = 0x2000;
+        const HIGH: u32 = 0x3000;
+        let all = [ace(0, 0, 0x27, &world())];
+        // The label itself only refuses read-up, but the token policy refuses
+        // write-up too while the token is below the object's integrity level.
+        let read_denied = labelled(&other(), Some(&all), 0, NO_READ_UP, HIGH);
+        let mut medium = token_at(MEDIUM);
+        medium.mandatory_policy = TOKEN_MANDATORY_POLICY_NO_WRITE_UP;
+        assert_eq!(check(&read_denied, &medium, FILE_WRITE_DATA), DENIED);
+        assert_eq!(check(&read_denied, &medium, FILE_READ_DATA), DENIED);
+        let refused = FILE_WRITE_DATA
+            | FILE_APPEND_DATA
+            | FILE_WRITE_EA
+            | FILE_WRITE_ATTRIBUTES
+            | DELETE
+            | WRITE_DAC
+            | WRITE_OWNER
+            | FILE_READ_DATA
+            | FILE_READ_EA
+            | FILE_READ_ATTRIBUTES
+            | READ_CONTROL;
+        assert_eq!(
+            check(&read_denied, &medium, MAXIMUM_ALLOWED),
+            granted(GenericMapping::FILE.all & !refused)
+        );
+        assert_eq!(
+            explained(&read_denied, &medium, FILE_READ_DATA | FILE_WRITE_DATA),
+            vec![
+                (FILE_READ_DATA, Source::MandatoryLabel { ace_index: 0 }),
+                (FILE_WRITE_DATA, Source::MandatoryLabel { ace_index: 0 }),
+            ]
+        );
+        // Without a token policy only the object's label policy applies.
+        let permissive = token_at(MEDIUM);
+        assert_eq!(
+            check(&read_denied, &permissive, FILE_WRITE_DATA),
+            granted(FILE_WRITE_DATA)
+        );
+        // A token at or above the object's label is not restricted.
+        let mut equal = token_at(HIGH);
+        equal.mandatory_policy = TOKEN_MANDATORY_POLICY_NO_WRITE_UP;
+        assert_eq!(
+            check(&read_denied, &equal, FILE_WRITE_DATA),
+            granted(FILE_WRITE_DATA)
+        );
+        // The token policy also refuses write-up to an unlabelled object,
+        // whose implicit medium label is above a low token.
+        let unlabelled = descriptor(&other(), Some(&all), None);
+        let mut low = token_at(LOW);
+        low.mandatory_policy = TOKEN_MANDATORY_POLICY_NO_WRITE_UP;
+        assert_eq!(check(&unlabelled, &low, FILE_WRITE_DATA), DENIED);
+        assert_eq!(
+            check(&unlabelled, &low, FILE_READ_DATA),
+            granted(FILE_READ_DATA)
+        );
+    }
+
+    #[test]
     fn mandatory_integrity_refuses_a_null_dacl_and_an_owner_right_by_policy() {
         const MEDIUM: u32 = 0x2000;
         const HIGH: u32 = 0x3000;
@@ -1316,6 +1390,7 @@ mod tests {
         let bare = Token {
             user: user(),
             groups: vec![],
+            mandatory_policy: 0,
             privileges: Privileges::default(),
         };
         let sd = descriptor(
@@ -1775,6 +1850,7 @@ mod tests {
         let bare = Token {
             user: user(),
             groups: vec![],
+            mandatory_policy: 0,
             privileges: Privileges::default(),
         };
         assert!(
