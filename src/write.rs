@@ -2709,8 +2709,19 @@ pub fn create_file_io<T: BlockIo + ?Sized>(
     parent_path: &str,
     basename: &str,
 ) -> Result<u64, Error> {
+    let prepared = prepare_create_io(io, parent_path, basename, false, "create")?;
     let charge = quota_charge_for_create_io(io, parent_path)?;
-    let rec = create_file_unstamped_io(io, parent_path, basename)?;
+    let rec = match create_file_unstamped_io(io, parent_path, basename, prepared) {
+        Ok(rec) => rec,
+        Err(e) => {
+            return Err(match abandon_created_quota_io(io, charge) {
+                Ok(()) => e,
+                Err(cleanup) => e.map_message(|m| {
+                    format!("{m} (removing the new quota owner entry failed: {cleanup})")
+                }),
+            });
+        }
+    };
     charge_created_io(io, rec, charge)?;
     let parent = resolve_path_to_record_number_io(io, parent_path)?;
     stamp_written_io(io, parent)?;
@@ -2719,11 +2730,24 @@ pub fn create_file_io<T: BlockIo + ?Sized>(
 
 /// [`create_file_io`] without advancing the times of what it changed; see
 /// [`stamp_written_io`].
-fn create_file_unstamped_io<T: BlockIo + ?Sized>(
+/// What a new file or directory needs from its parent, validated before
+/// any quota owner mapping is written.
+struct PreparedCreate {
+    parent_rec: u64,
+    params: crate::mft_io::BootParams,
+    parent_record_bytes: Vec<u8>,
+    parent_has_overflow: bool,
+}
+
+/// Validate a create in `parent_path` before anything is written: the
+/// basename, parent directory, absent name and room for the index entry.
+fn prepare_create_io<T: BlockIo + ?Sized>(
     io: &mut T,
     parent_path: &str,
     basename: &str,
-) -> Result<u64, Error> {
+    is_dir: bool,
+    operation: &str,
+) -> Result<PreparedCreate, Error> {
     // The directory index is ordered by COLLATION_FILE_NAME, so a
     // lookup in it has to fold case the same way the insert did;
     // see `index_io::find_index_entry`.
@@ -2731,7 +2755,7 @@ fn create_file_unstamped_io<T: BlockIo + ?Sized>(
     validate_basename(basename)?;
 
     let parent_rec = resolve_path_to_record_number_io(io, parent_path)?;
-    refuse_metafile_io(io, parent_rec, &format!("create in {parent_path}"))?;
+    refuse_metafile_io(io, parent_rec, &format!("{operation} in {parent_path}"))?;
 
     // Read parent; check it's a directory and remember whether its index
     // has an $INDEX_ALLOCATION child tree.
@@ -2767,10 +2791,30 @@ fn create_file_unstamped_io<T: BlockIo + ?Sized>(
             parent_rec,
             &parent_record_bytes,
             basename,
-            false,
+            is_dir,
             &upcase,
         )?;
     }
+    Ok(PreparedCreate {
+        parent_rec,
+        params,
+        parent_record_bytes,
+        parent_has_overflow,
+    })
+}
+
+fn create_file_unstamped_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    parent_path: &str,
+    basename: &str,
+    prepared: PreparedCreate,
+) -> Result<u64, Error> {
+    let PreparedCreate {
+        parent_rec,
+        params,
+        parent_record_bytes,
+        parent_has_overflow,
+    } = prepared;
 
     // Allocate a free MFT record.
     let (mbm, new_rec) = crate::mft_bitmap::find_or_grow_free_record_io(io, 24)?;
@@ -3868,8 +3912,19 @@ pub fn mkdir_io<T: BlockIo + ?Sized>(
     parent_path: &str,
     basename: &str,
 ) -> Result<u64, Error> {
+    let prepared = prepare_create_io(io, parent_path, basename, true, "mkdir")?;
     let charge = quota_charge_for_create_io(io, parent_path)?;
-    let rec = mkdir_unstamped_io(io, parent_path, basename)?;
+    let rec = match mkdir_unstamped_io(io, parent_path, basename, prepared) {
+        Ok(rec) => rec,
+        Err(e) => {
+            return Err(match abandon_created_quota_io(io, charge) {
+                Ok(()) => e,
+                Err(cleanup) => e.map_message(|m| {
+                    format!("{m} (removing the new quota owner entry failed: {cleanup})")
+                }),
+            });
+        }
+    };
     charge_created_io(io, rec, charge)?;
     let parent = resolve_path_to_record_number_io(io, parent_path)?;
     stamp_written_io(io, parent)?;
@@ -3882,50 +3937,14 @@ fn mkdir_unstamped_io<T: BlockIo + ?Sized>(
     io: &mut T,
     parent_path: &str,
     basename: &str,
+    prepared: PreparedCreate,
 ) -> Result<u64, Error> {
-    // The directory index is ordered by COLLATION_FILE_NAME, so a
-    // lookup in it has to fold case the same way the insert did;
-    // see `index_io::find_index_entry`.
-    let upcase = crate::upcase::UpcaseTable::load_io(io)?;
-    validate_basename(basename)?;
-
-    let parent_rec = resolve_path_to_record_number_io(io, parent_path)?;
-    refuse_metafile_io(io, parent_rec, &format!("mkdir in {parent_path}"))?;
-
-    let (params, parent_record_bytes) = read_mft_record_io(io, parent_rec)?;
-    let parent_flags = crate::mft_io::record_flags(&parent_record_bytes);
-    if parent_flags & crate::mft_io::MFT_FLAG_DIRECTORY == 0 {
-        return Err(Error::not_directory(format!(
-            "parent '{parent_path}' is not a directory"
-        )));
-    }
-    let ir_flags = index_io::index_root_flags(&parent_record_bytes)
-        .ok_or_else(|| missing_index_root(&parent_record_bytes, "add a name to a directory"))?;
-    let parent_has_overflow = ir_flags & index_io::IH_FLAG_HAS_SUBNODES != 0;
-    if index_io::find_index_entry(&parent_record_bytes, basename, Some(&upcase))?.is_some() {
-        return Err(Error::exists(format!(
-            "'{basename}' already exists in '{parent_path}'"
-        )));
-    }
-    if parent_has_overflow {
-        let ia = idx_block::load_for_directory_io(io, parent_rec)?;
-        for vcn in ia.tree_block_vcns(io)? {
-            let blk = idx_block::read_indx_block_io(io, &ia, vcn)?;
-            if index_io::find_entry_in_indx_block(&blk, basename, Some(&upcase))?.is_some() {
-                return Err(Error::exists(format!(
-                    "'{basename}' already exists in '{parent_path}'"
-                )));
-            }
-        }
-        preflight_parent_insert_io(
-            io,
-            parent_rec,
-            &parent_record_bytes,
-            basename,
-            true,
-            &upcase,
-        )?;
-    }
+    let PreparedCreate {
+        parent_rec,
+        params,
+        parent_record_bytes,
+        parent_has_overflow,
+    } = prepared;
 
     let (mbm, new_rec) = crate::mft_bitmap::find_or_grow_free_record_io(io, 24)?;
 
@@ -4893,6 +4912,8 @@ struct QuotaRefund {
     quota_rec: u64,
     owner: u32,
     data: Vec<u8>,
+    /// The new owner SID when this charge added its `$O` and `$Q` entries.
+    new_sid: Option<Vec<u8>>,
 }
 
 /// What the file whose record is `record` gives back to its owner's quota
@@ -5006,6 +5027,7 @@ fn quota_move_io<T: BlockIo + ?Sized>(
         quota_rec,
         owner,
         data,
+        new_sid: None,
     }))
 }
 
@@ -5143,13 +5165,42 @@ fn quota_charge_for_create_io<T: BlockIo + ?Sized>(
         return Err(e);
     }
     match quota_move_io(io, owner, 0, charge) {
-        Ok(moved) => Ok(moved.map(|entry| (entry, charge))),
+        Ok(moved) => Ok(moved.map(|mut entry| {
+            entry.new_sid = Some(owner_sid.clone());
+            (entry, charge)
+        })),
         Err(e) => {
             let _ = view_index::remove_io(io, quota_rec, crate::quota::OWNER_INDEX, &owner_sid);
             let _ = view_index::remove_io(io, quota_rec, view_index::QUOTA_INDEX, &key);
             Err(e)
         }
     }
+}
+
+/// Remove the new owner mapping [`quota_charge_for_create_io`] wrote when
+/// the create it was planned for is refused before anything else changed.
+fn abandon_created_quota_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    charge: Option<(QuotaRefund, u64)>,
+) -> Result<(), Error> {
+    let Some((
+        QuotaRefund {
+            quota_rec,
+            owner,
+            new_sid: Some(sid),
+            ..
+        },
+        _,
+    )) = charge
+    else {
+        return Ok(());
+    };
+    let path = view_index::QUOTA_PATH;
+    view_index::remove_io(io, quota_rec, view_index::QUOTA_INDEX, &owner.to_le_bytes())
+        .map_err(|e| e.context(path))?;
+    view_index::remove_io(io, quota_rec, crate::quota::OWNER_INDEX, &sid)
+        .map_err(|e| e.context(path))?;
+    Ok(())
 }
 
 /// A planned move of an existing file's quota charge to the owner SID of
@@ -5415,6 +5466,7 @@ fn give_back_quota_io<T: BlockIo + ?Sized>(
         quota_rec,
         owner,
         data,
+        ..
     }) = refund
     else {
         return Ok(());
