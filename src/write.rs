@@ -5152,6 +5152,211 @@ fn quota_charge_for_create_io<T: BlockIo + ?Sized>(
     }
 }
 
+/// A planned move of an existing file's quota charge to the owner SID of
+/// its edited descriptor: what [`plan_quota_owner_change_io`] worked out
+/// with nothing written.
+pub(crate) struct QuotaOwnerChange {
+    rec: u64,
+    quota_rec: u64,
+    old_owner: u32,
+    new_owner: u32,
+    charged: u64,
+    /// The new `$O` and `$Q` entries when the new owner is new to the
+    /// volume.
+    new_entries: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+/// Work out what moving the file at `file_path` to the owner SID
+/// `new_owner_sid` costs its old and new owners, before anything is
+/// written (#1586, ACCESS-06). A file charged under tracking quotas
+/// moves its charge from its old owner's `$Q` entry to its new owner's,
+/// creating the new owner's `$O` mapping and `$Q` entry when the SID is
+/// new to the volume. An enforced hard limit the new owner would pass
+/// refuses with `NoSpace` before the edit writes anything. `None` when
+/// the volume does not track quotas, the file is charged to nobody, or
+/// the new owner is already the owner.
+pub(crate) fn plan_quota_owner_change_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    file_path: &str,
+    new_owner_sid: &[u8],
+) -> Result<Option<QuotaOwnerChange>, Error> {
+    let rec = resolve_path_to_record_number_io(io, file_path)?;
+    let (_, record) = read_mft_record_io(io, rec)?;
+    let Some((old_owner, charged)) = quota_charge_of(&record).filter(|&(o, c)| o != 0 && c != 0)
+    else {
+        return Ok(None);
+    };
+    let path = view_index::QUOTA_PATH;
+    let quota_rec = resolve_path_to_record_number_io(io, path).map_err(|e| {
+        e.context(format!(
+            "{path}, which holds the quota usage files are charged to"
+        ))
+    })?;
+    let field = |data: &[u8], at: usize, n: usize| -> Result<u64, Error> {
+        let bytes = data
+            .get(at..at + n)
+            .ok_or_else(|| Error::io(format!("{path}: a $Q entry of {} bytes", data.len())))?;
+        let mut value = [0u8; 8];
+        value[..n].copy_from_slice(bytes);
+        Ok(u64::from_le_bytes(value))
+    };
+    let control = view_index::data_io(
+        io,
+        quota_rec,
+        view_index::QUOTA_INDEX,
+        &QUOTA_CONTROL_OWNER.to_le_bytes(),
+    )
+    .map_err(|e| e.context(path))?
+    .ok_or_else(|| Error::io(format!("{path}: $Q has no quota control entry")))?;
+    let control_flags = field(&control, QUOTA_DATA_FLAGS, 4)?;
+    if control_flags & u64::from(QUOTA_FLAG_TRACKING_ENABLED) == 0 {
+        return Ok(None);
+    }
+    let enforced = control_flags & u64::from(crate::quota::QUOTA_FLAG_ENFORCEMENT_ENABLED) != 0;
+    let mut new_entries = None;
+    let mut new_owner = None;
+    for (sid, _) in view_index::keys_io(io, quota_rec, crate::quota::OWNER_INDEX)
+        .map_err(|e| e.context(path))?
+    {
+        if sid == new_owner_sid {
+            let data = view_index::data_io(io, quota_rec, crate::quota::OWNER_INDEX, &sid)
+                .map_err(|e| e.context(path))?
+                .ok_or_else(|| Error::io(format!("{path}: an $O key with no entry")))?;
+            let id = data
+                .get(..4)
+                .ok_or_else(|| Error::io(format!("{path}: an $O entry of {} bytes", data.len())))?;
+            new_owner = Some(u32::from_le_bytes(id.try_into().expect("four bytes")));
+            break;
+        }
+    }
+    let new_owner = if let Some(owner) = new_owner {
+        if owner == old_owner {
+            return Ok(None);
+        }
+        let data =
+            view_index::data_io(io, quota_rec, view_index::QUOTA_INDEX, &owner.to_le_bytes())
+                .map_err(|e| e.context(path))?
+                .ok_or_else(|| Error::io(format!("{path}: owner {owner} has no $Q entry")))?;
+        if enforced {
+            let used = field(&data, QUOTA_DATA_BYTES_USED, 8)?;
+            let hard = field(&data, QUOTA_DATA_HARD_LIMIT, 8)?;
+            let left = used
+                .checked_add(charged)
+                .ok_or_else(|| Error::io(format!("{path}: owner {owner}'s usage overflows")))?;
+            if left > hard {
+                return Err(Error::no_space(format!(
+                    "{path}: owner {owner} would be charged {left} bytes, over its hard limit of {hard} bytes"
+                )));
+            }
+        }
+        owner
+    } else {
+        let mut next = 0x100u32;
+        for (key, _) in view_index::keys_io(io, quota_rec, view_index::QUOTA_INDEX)
+            .map_err(|e| e.context(path))?
+        {
+            let id: [u8; 4] = key
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::io(format!("{path}: a $Q key of {} bytes", key.len())))?;
+            let id = u32::from_le_bytes(id);
+            if id != QUOTA_CONTROL_OWNER && id >= next {
+                next = id
+                    .checked_add(1)
+                    .ok_or_else(|| Error::io(format!("{path}: no owner id past {id}")))?;
+            }
+        }
+        let owner = next;
+        let mut q = control[..0x30].to_vec();
+        q[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4].copy_from_slice(&1u32.to_le_bytes());
+        q[QUOTA_DATA_BYTES_USED..QUOTA_DATA_BYTES_USED + 8].copy_from_slice(&0u64.to_le_bytes());
+        q[0x10..0x18].copy_from_slice(&0u64.to_le_bytes());
+        q[0x28..0x30].copy_from_slice(&0u64.to_le_bytes());
+        q.extend_from_slice(new_owner_sid);
+        let o_data = owner.to_le_bytes();
+        let key = owner.to_le_bytes();
+        view_index::check_put_io(
+            io,
+            quota_rec,
+            crate::quota::OWNER_INDEX,
+            new_owner_sid,
+            &o_data,
+        )
+        .map_err(|e| e.context(path))?;
+        view_index::check_put_io(io, quota_rec, view_index::QUOTA_INDEX, &key, &q)
+            .map_err(|e| e.context(path))?;
+        if enforced {
+            let hard = field(&control, QUOTA_DATA_HARD_LIMIT, 8)?;
+            if charged > hard {
+                return Err(Error::no_space(format!(
+                    "{path}: owner {owner} would be charged {charged} bytes, over its hard limit of {hard} bytes"
+                )));
+            }
+        }
+        new_entries = Some((o_data.to_vec(), q));
+        owner
+    };
+    Ok(Some(QuotaOwnerChange {
+        rec,
+        quota_rec,
+        old_owner,
+        new_owner,
+        charged,
+        new_entries,
+    }))
+}
+
+/// Apply the owner change [`plan_quota_owner_change_io`] worked out: add a
+/// new owner's `$O` and `$Q` entries, move the file's charge in `$Q` from
+/// its old owner to its new owner, and write the new owner id into the
+/// file's `$STANDARD_INFORMATION`.
+pub(crate) fn apply_quota_owner_change_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    change: QuotaOwnerChange,
+    new_owner_sid: &[u8],
+) -> Result<(), Error> {
+    let path = view_index::QUOTA_PATH;
+    let QuotaOwnerChange {
+        rec,
+        quota_rec,
+        old_owner,
+        new_owner,
+        charged,
+        new_entries,
+    } = change;
+    if let Some((o_data, q)) = new_entries {
+        let key = new_owner.to_le_bytes();
+        view_index::put_io(
+            io,
+            quota_rec,
+            crate::quota::OWNER_INDEX,
+            new_owner_sid,
+            &o_data,
+        )
+        .map_err(|e| e.context(path))?;
+        if let Err(e) = view_index::put_io(io, quota_rec, view_index::QUOTA_INDEX, &key, &q)
+            .map_err(|e| e.context(path.to_string()))
+        {
+            let _ = view_index::remove_io(io, quota_rec, crate::quota::OWNER_INDEX, new_owner_sid);
+            return Err(e);
+        }
+    }
+    let moved = quota_move_io(io, new_owner, 0, charged)?;
+    give_back_quota_io(io, moved)?;
+    let moved = quota_move_io(io, old_owner, charged, 0)?;
+    give_back_quota_io(io, moved)?;
+    update_mft_record_io(io, rec, |record| {
+        let loc = attr_io::find_attribute(record, AttrType::StandardInformation, None)
+            .ok_or_else(|| Error::io("no $STANDARD_INFORMATION to charge"))?;
+        let start = attr_io::resident_value_start(&loc)
+            .filter(|_| loc.resident_value_length.unwrap_or(0) as usize >= SI_QUOTA + 8)
+            .ok_or_else(|| Error::io("a $STANDARD_INFORMATION with no quota fields"))?;
+        record[start + SI_OWNER_ID..start + SI_OWNER_ID + 4]
+            .copy_from_slice(&new_owner.to_le_bytes());
+        Ok(())
+    })
+}
+
 /// Charge the record `rec` just created what
 /// [`quota_charge_for_create_io`] worked out, and write its owner's `$Q`
 /// entry.
