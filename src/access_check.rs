@@ -12,8 +12,17 @@
 //! not evaluate (a callback or conditional ACE, an unknown ACE type in the
 //! DACL, or a resource attribute or scoped policy in the SACL) is refused with
 //! [`AccessError::Unsupported`], never guessed.
+//!
+//! [`created_descriptor`] derives a new file's or directory's descriptor from
+//! its parent's, applying [MS-DTYP] `ComputeInheritedACLfromParent` rules:
+//! inheritable ACEs are copied with the propagation flags for the child kind,
+//! effective inherited ACEs map generic rights and replace CREATOR OWNER and
+//! CREATOR GROUP, and a creator descriptor's protected DACL or SACL keeps
+//! the parent's ACEs out.
 
-use crate::security_descriptor::{AclState, SecurityDescriptor};
+use crate::security_descriptor::{
+    AceBody, Acl, AclState, DescriptorParts, OwnedAce, OwnedAcl, SecurityDescriptor,
+};
 
 /// `DELETE`.
 pub const DELETE: u32 = 0x0001_0000;
@@ -57,7 +66,18 @@ const SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP: u32 = 0x4;
 const MEDIUM_INTEGRITY_RID: u32 = 0x2000;
 const SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE: u8 = 0x12;
 const SYSTEM_SCOPED_POLICY_ID_ACE_TYPE: u8 = 0x13;
+const OBJECT_INHERIT_ACE: u8 = 0x01;
+const CONTAINER_INHERIT_ACE: u8 = 0x02;
+const NO_PROPAGATE_INHERIT_ACE: u8 = 0x04;
 const INHERIT_ONLY_ACE: u8 = 0x08;
+const INHERITED_ACE: u8 = 0x10;
+const DACL_PROTECTED: u16 = 0x1000;
+const SACL_PROTECTED: u16 = 0x2000;
+
+/// `S-1-3-0`, CREATOR OWNER.
+const CREATOR_OWNER: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0];
+/// `S-1-3-1`, CREATOR GROUP.
+const CREATOR_GROUP: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 3, 1, 0, 0, 0];
 
 /// How the four generic rights map to specific ones for an object type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -262,23 +282,6 @@ pub fn access_check(
     .finish(wanted, maximum))
 }
 
-#[cfg(test)]
-const OBJECT_INHERIT_ACE: u8 = 0x01;
-#[cfg(test)]
-const CONTAINER_INHERIT_ACE: u8 = 0x02;
-#[cfg(test)]
-const NO_PROPAGATE_INHERIT_ACE: u8 = 0x04;
-#[cfg(test)]
-const INHERITED_ACE: u8 = 0x10;
-#[cfg(test)]
-const DACL_PROTECTED: u16 = 0x1000;
-#[cfg(test)]
-const SACL_PROTECTED: u16 = 0x2000;
-#[cfg(test)]
-const CREATOR_OWNER: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0];
-#[allow(dead_code)]
-const CREATOR_GROUP: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 3, 1, 0, 0, 0];
-
 /// The kind of object being created: a file inherits object-inherit ACEs and a
 /// directory inherits container-inherit ACEs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -287,20 +290,206 @@ pub enum NewObject {
     Directory,
 }
 
-/// Builds the descriptor of a new object created in `parent`.
+/// Builds the descriptor of a new object created in `parent`, with its owner
+/// and group taken from `creator` when that supplies them and otherwise from
+/// `owner` and `group`. Inheritable ACEs from `parent` are copied as
+/// [MS-DTYP] `ComputeInheritedACLfromParent` describes, effective inherited
+/// ACEs are mapped with `mapping` and substitute CREATOR OWNER and CREATOR
+/// GROUP, and a `creator` descriptor's protected DACL or SACL keeps the
+/// parent's ACEs out of that ACL. Unsupported SACL policies are refused.
 pub fn created_descriptor(
-    _parent: &SecurityDescriptor<'_>,
-    _creator: Option<&SecurityDescriptor<'_>>,
-    _object: NewObject,
-    _owner: &[u8],
-    _group: &[u8],
-    _mapping: &GenericMapping,
+    parent: &SecurityDescriptor<'_>,
+    creator: Option<&SecurityDescriptor<'_>>,
+    object: NewObject,
+    owner: &[u8],
+    group: &[u8],
+    mapping: &GenericMapping,
 ) -> Result<Vec<u8>, AccessError> {
-    Err(AccessError::Unsupported {
-        sacl: false,
-        ace_index: 0,
-        ace_type: 0,
-    })
+    let mut parts = DescriptorParts::from_descriptor(parent);
+    parts.owner = Some(
+        creator
+            .and_then(|c| c.owner)
+            .map_or(owner, |s| s.as_bytes())
+            .to_vec(),
+    );
+    parts.group = Some(
+        creator
+            .and_then(|c| c.group)
+            .map_or(group, |s| s.as_bytes())
+            .to_vec(),
+    );
+    let dacl_protected = creator.is_some_and(|c| c.header.control & DACL_PROTECTED != 0);
+    let sacl_protected = creator.is_some_and(|c| c.header.control & SACL_PROTECTED != 0);
+    parts.dacl = created_acl(
+        parent.dacl_state().acl(),
+        creator.and_then(|c| c.dacl()),
+        dacl_protected,
+        object,
+        owner,
+        group,
+        mapping,
+        false,
+    )?;
+    parts.sacl = created_acl(
+        parent.sacl_state().acl(),
+        creator.and_then(|c| c.sacl()),
+        sacl_protected,
+        object,
+        owner,
+        group,
+        mapping,
+        true,
+    )?;
+    let mut control = creator.map_or(parent.header.control, |c| c.header.control);
+    control &= !(DACL_PROTECTED | SACL_PROTECTED);
+    if dacl_protected {
+        control |= DACL_PROTECTED;
+    }
+    if sacl_protected {
+        control |= SACL_PROTECTED;
+    }
+    if creator.is_some() {
+        // The creator's present bits describe its absent or null ACLs; a
+        // non-null result keeps the bit set via the source control.
+    }
+    if parts.dacl.is_some() {
+        control |= 0x0004;
+    }
+    if parts.sacl.is_some() {
+        control |= 0x0010;
+    }
+    parts.control = control;
+    parts.layout.clear();
+    parts.tail.clear();
+    Ok(parts.encode())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn created_acl(
+    parent: Option<Acl<'_>>,
+    creator: Option<Acl<'_>>,
+    protected: bool,
+    object: NewObject,
+    owner: &[u8],
+    group: &[u8],
+    mapping: &GenericMapping,
+    sacl: bool,
+) -> Result<Option<OwnedAcl>, AccessError> {
+    let inherited = match parent {
+        Some(acl) => inherited_aces(acl, object, owner, group, mapping, sacl)?,
+        None => Vec::new(),
+    };
+    let mut aces = Vec::new();
+    let (mut revision, mut sbz1, mut sbz2, mut padding) = (2, 0, 0, Vec::new());
+    if let Some(acl) = creator {
+        if sacl {
+            check_supported_sacl(acl)?;
+        }
+        let mut owned = OwnedAcl::from_acl(acl);
+        revision = owned.revision;
+        sbz1 = owned.sbz1;
+        sbz2 = owned.sbz2;
+        padding = owned.padding;
+        for mut ace in owned.aces.drain(..) {
+            if protected {
+                ace.flags &= !INHERITED_ACE;
+            }
+            aces.push(ace);
+        }
+    }
+    if !protected {
+        aces.extend(inherited);
+    }
+    if creator.is_none() && parent.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(OwnedAcl {
+        revision,
+        sbz1,
+        sbz2,
+        aces,
+        padding,
+    }))
+}
+
+fn check_supported_sacl(acl: Acl<'_>) -> Result<(), AccessError> {
+    for (i, ace) in acl.aces().enumerate() {
+        if matches!(
+            ace.ace_type,
+            SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE | SYSTEM_SCOPED_POLICY_ID_ACE_TYPE
+        ) {
+            return Err(AccessError::Unsupported {
+                sacl: true,
+                ace_index: i as u16,
+                ace_type: ace.ace_type,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn inherited_aces(
+    acl: Acl<'_>,
+    object: NewObject,
+    owner: &[u8],
+    group: &[u8],
+    mapping: &GenericMapping,
+    sacl: bool,
+) -> Result<Vec<OwnedAce>, AccessError> {
+    if sacl {
+        check_supported_sacl(acl)?;
+    }
+    let mut out = Vec::new();
+    for ace in acl.aces() {
+        let flags =
+            ace.flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE | NO_PROPAGATE_INHERIT_ACE);
+        let (inherited, effective, new_flags) = match object {
+            NewObject::File => {
+                if flags & OBJECT_INHERIT_ACE != 0 {
+                    (true, true, INHERITED_ACE)
+                } else {
+                    (false, false, 0)
+                }
+            }
+            NewObject::Directory => {
+                if flags & CONTAINER_INHERIT_ACE != 0 {
+                    let mut f = INHERITED_ACE;
+                    if flags & NO_PROPAGATE_INHERIT_ACE == 0 {
+                        f |= CONTAINER_INHERIT_ACE;
+                        if flags & OBJECT_INHERIT_ACE != 0 {
+                            f |= OBJECT_INHERIT_ACE;
+                        }
+                    }
+                    (true, true, f)
+                } else if flags & OBJECT_INHERIT_ACE != 0 && flags & NO_PROPAGATE_INHERIT_ACE == 0 {
+                    (
+                        true,
+                        false,
+                        INHERITED_ACE | INHERIT_ONLY_ACE | OBJECT_INHERIT_ACE,
+                    )
+                } else {
+                    (false, false, 0)
+                }
+            }
+        };
+        if !inherited {
+            continue;
+        }
+        let mut owned = OwnedAce::from_ace(ace);
+        owned.flags = new_flags;
+        if effective {
+            if let AceBody::Fields { mask, sid, .. } = &mut owned.body {
+                *mask = mapping.map(*mask);
+                if sid.as_slice() == CREATOR_OWNER {
+                    *sid = owner.to_vec();
+                } else if sid.as_slice() == CREATOR_GROUP {
+                    *sid = group.to_vec();
+                }
+            }
+        }
+        out.push(owned);
+    }
+    Ok(out)
 }
 
 /// What decides one right in [`explain`].
@@ -698,7 +887,6 @@ fn holds(token: &Token, sid: &[u8], deny: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::security_descriptor::{AceBody, OwnedAce, OwnedAcl};
 
     fn sid(sub: &[u32], authority: u8) -> Vec<u8> {
         let mut b = vec![1, sub.len() as u8, 0, 0, 0, 0, 0, authority];
