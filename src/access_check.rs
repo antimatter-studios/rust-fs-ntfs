@@ -1406,6 +1406,14 @@ mod tests {
     }
 
     #[test]
+    fn mandatory_integrity_refuses_delete_child_write_up_on_a_null_dacl() {
+        const MEDIUM: u32 = 0x2000;
+        const HIGH: u32 = 0x3000;
+        let null_dacl = labelled(&user(), None, 0, NO_WRITE_UP, HIGH);
+        assert_eq!(check(&null_dacl, &token_at(MEDIUM), 0x40), DENIED);
+    }
+
+    #[test]
     fn mandatory_integrity_refuses_a_null_dacl_and_an_owner_right_by_policy() {
         const MEDIUM: u32 = 0x2000;
         const HIGH: u32 = 0x3000;
