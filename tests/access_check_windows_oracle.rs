@@ -822,6 +822,7 @@ fn labelled_descriptors_match_windows_access_check() {
             "allowed {allowed}, denied {denied}"
         );
         assert_eq!(compared, descriptors.len() * desired.len());
+        println!();
         println!("labelled access decisions compared with Windows: {compared}");
         CloseHandle(token);
     }
@@ -934,6 +935,7 @@ fn inherited_descriptors_match_windows_access_check() {
             "allowed {allowed}, denied {denied}"
         );
         assert_eq!(compared, descriptors.len() * desired.len());
+        println!();
         println!("inherited access decisions compared with Windows: {compared}");
         CloseHandle(token);
     }
