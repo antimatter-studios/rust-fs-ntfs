@@ -90,6 +90,7 @@ fn every_verb_documents_itself_on_stdout() {
         "ea",
         "times",
         "security-id",
+        "security-edit",
     ] {
         let out = run(&[verb, "--help"]);
         assert_eq!(code(&out), 0, "`{verb} --help` exit status");
@@ -236,6 +237,133 @@ fn security_id_adds_a_descriptor_or_reuses_one() {
         code(&run(&["security-id", &img, "/f.txt", "sd:0100"])),
         1,
         "a descriptor that does not parse is refused"
+    );
+}
+
+/// `security-edit <image> <path>` plans and writes an edit through
+/// `descriptor_edit::plan_io`/`write_io`: it protects the DACL, sets the
+/// group to LOCAL SYSTEM, inserts a deny-Everyone write-data ACE at index
+/// 0, adds the edited descriptor to `$Secure`, and points the file's
+/// security id at it: what the Windows matrix's `mac-edit-security` op
+/// drives (#1586, ACCESS-04).
+#[test]
+fn security_edit_plans_and_writes_an_edited_descriptor_through_secure() {
+    use fs_ntfs::block_io::PathIo;
+    use fs_ntfs::descriptor_edit::{ACCESS_DENIED, DACL_PROTECTED};
+    use fs_ntfs::security_descriptor::SecurityDescriptor;
+    use fs_ntfs::{sds, write};
+    let img = volume("security_edit");
+    assert_eq!(
+        code(&run(&["write", &img, "/f.txt", "--content", "kept"])),
+        0
+    );
+    let out = run(&[
+        "security-edit",
+        &img,
+        "/f.txt",
+        "--dacl-protected",
+        "true",
+        "--group",
+        "S-1-5-18",
+        "--insert-ace",
+        "0:deny:0:2:S-1-1-0",
+    ]);
+    assert_eq!(code(&out), 0, "security-edit: {}", stderr(&out));
+    let text = stdout(&out);
+    let field = |name: &str| -> String {
+        text.lines()
+            .find_map(|line| line.strip_prefix(name))
+            .unwrap_or_else(|| panic!("no `{name}` line in {text:?}"))
+            .trim()
+            .to_string()
+    };
+    let parse_hex = |hex: &str| -> Vec<u8> {
+        assert!(hex.len().is_multiple_of(2) && hex.is_ascii());
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex byte"))
+            .collect()
+    };
+    let before = parse_hex(&field("before "));
+    let after_bytes = parse_hex(&field("after "));
+    assert_ne!(before, after_bytes, "the edit changed the descriptor");
+    let after = SecurityDescriptor::parse(&after_bytes).expect("edited descriptor parses");
+    assert_eq!(after.header.control & DACL_PROTECTED, DACL_PROTECTED);
+    assert_eq!(
+        after.group.map(|s| s.as_bytes()),
+        Some(&[1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0][..])
+    );
+    let first = after
+        .dacl()
+        .expect("edited descriptor has a DACL")
+        .aces()
+        .next()
+        .expect("edited DACL has an ACE");
+    assert_eq!(first.ace_type, ACCESS_DENIED);
+    let fields = first
+        .fields()
+        .expect("deny ACE fields decode")
+        .expect("deny ACE has fields");
+    assert_eq!(fields.mask, 0x2);
+    assert_eq!(fields.sid.as_bytes(), &[1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
+    let id = u32::from_str_radix(
+        field("gave /f.txt security id ").trim_start_matches("0x"),
+        16,
+    )
+    .expect("security id in the report");
+    assert_ne!(id, 0x100, "the edited descriptor is a new $SDS entry");
+
+    // Reopen read-only: the volume holds the planned bytes at the new id,
+    // and the file's data is unchanged.
+    let mut io = PathIo::open_ro(Path::new(&img)).expect("reopen image");
+    assert_eq!(
+        sds::file_descriptor_io(&mut io, "/f.txt").expect("reopened descriptor"),
+        after_bytes
+    );
+    assert_eq!(
+        write::read_security_id_io(&mut io, "/f.txt").expect("reopened security id"),
+        Some(id)
+    );
+    let record = fs_ntfs::read::resolve_path(&mut io, "/f.txt").expect("resolve /f.txt");
+    assert_eq!(
+        fs_ntfs::read::read_attribute_value(
+            &mut io,
+            record,
+            fs_ntfs::attr_io::AttrType::Data,
+            None
+        )
+        .expect("read /f.txt data"),
+        b"kept"
+    );
+
+    // A malformed edit is a usage error, and a descriptor that does not
+    // parse is refused, both before the file's descriptor changes.
+    assert_eq!(
+        code(&run(&[
+            "security-edit",
+            &img,
+            "/f.txt",
+            "--insert-ace",
+            "0:maybe:0:2:S-1-1-0"
+        ])),
+        2,
+        "an unknown ACE kind is a usage error"
+    );
+    assert_eq!(
+        code(&run(&[
+            "security-edit",
+            &img,
+            "/f.txt",
+            "--group",
+            "not-a-sid"
+        ])),
+        2,
+        "an invalid SID is a usage error"
+    );
+    assert_eq!(
+        code(&run(&["security-edit", &img, "/f.txt"])),
+        2,
+        "no edit is a usage error"
     );
 }
 
