@@ -1961,4 +1961,27 @@ mod tests {
                 .allowed
         );
     }
+
+    #[test]
+    fn an_unknown_mandatory_policy_is_refused() {
+        const MEDIUM: u32 = 0x2000;
+        let sd = descriptor(&other(), Some(&[ace(0, 0, 0x2, &world())]), None);
+        let mut unknown_token = token();
+        unknown_token.mandatory_policy = 0x4;
+        assert!(
+            check(&sd, &unknown_token, FILE_WRITE_DATA).is_err(),
+            "an unknown token mandatory policy is refused"
+        );
+        let unknown_label = labelled(
+            &other(),
+            Some(&[ace(0, 0, 0x2, &world())]),
+            0,
+            NO_WRITE_UP | NO_READ_UP | NO_EXECUTE_UP | 0x8,
+            MEDIUM,
+        );
+        assert!(
+            check(&unknown_label, &token_at(MEDIUM), FILE_WRITE_DATA).is_err(),
+            "an unknown object label policy is refused"
+        );
+    }
 }
