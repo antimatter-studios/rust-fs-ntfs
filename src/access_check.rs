@@ -268,6 +268,9 @@ pub enum Source {
     Allow { ace_index: u16 },
     /// The access-denied ACE at this position in the DACL denies the right.
     Deny { ace_index: u16 },
+    /// The mandatory label ACE at this position in the SACL refuses the right
+    /// to a token of lower integrity.
+    MandatoryLabel { ace_index: u16 },
     /// Nothing grants the right, so it is not granted.
     Unmatched,
 }
@@ -275,7 +278,10 @@ pub enum Source {
 impl Source {
     /// Whether this source grants the right.
     pub fn grants(self) -> bool {
-        !matches!(self, Self::Deny { .. } | Self::Unmatched)
+        !matches!(
+            self,
+            Self::Deny { .. } | Self::MandatoryLabel { .. } | Self::Unmatched
+        )
     }
 }
 
@@ -761,17 +767,17 @@ mod tests {
                 ace_type: 9
             })
         );
-        let label = descriptor(
+        let resource = descriptor(
             &other(),
             Some(&[ace(0, 0, 0x1, &world())]),
-            Some(&[ace(0x11, 0, 0x1, &sid(&[0x3000], 16))]),
+            Some(&[ace(0x12, 0, 0x1, &sid(&[0x3000], 16))]),
         );
         assert_eq!(
-            check(&label, &token(), 0x1),
+            check(&resource, &token(), 0x1),
             Err(AccessError::Unsupported {
                 sacl: true,
                 ace_index: 0,
-                ace_type: 0x11
+                ace_type: 0x12
             })
         );
         let mut no_owner = descriptor(&other(), Some(&[]), None);
@@ -779,6 +785,178 @@ mod tests {
         assert_eq!(
             check(&no_owner, &token(), 0x1),
             Err(AccessError::MissingOwnerOrGroup)
+        );
+    }
+
+    const NO_WRITE_UP: u32 = 0x1;
+    const NO_READ_UP: u32 = 0x2;
+    const NO_EXECUTE_UP: u32 = 0x4;
+
+    fn token_at(integrity_rid: u32) -> Token {
+        let mut t = token();
+        t.groups.push((sid(&[integrity_rid], 16), 0x20));
+        t
+    }
+
+    fn labelled(
+        owner: &[u8],
+        dacl: Option<&[Vec<u8>]>,
+        label_flags: u8,
+        policy: u32,
+        integrity_rid: u32,
+    ) -> Vec<u8> {
+        let label = ace(0x11, label_flags, policy, &sid(&[integrity_rid], 16));
+        descriptor(owner, dacl, Some(&[label]))
+    }
+
+    #[test]
+    fn mandatory_integrity_refuses_write_up_and_allows_read_down() {
+        const LOW: u32 = 0x1000;
+        const MEDIUM: u32 = 0x2000;
+        const HIGH: u32 = 0x3000;
+        let all = [ace(0, 0, GenericMapping::FILE.all, &world())];
+        let high = labelled(&other(), Some(&all), 0, NO_WRITE_UP, HIGH);
+        let medium = token_at(MEDIUM);
+        // A higher-integrity object refuses every write-class right to a
+        // lower-integrity token, while read, execute and synchronize pass.
+        for write in [
+            FILE_WRITE_DATA,
+            FILE_APPEND_DATA,
+            FILE_WRITE_EA,
+            FILE_WRITE_ATTRIBUTES,
+            DELETE,
+            WRITE_DAC,
+            WRITE_OWNER,
+        ] {
+            assert_eq!(check(&high, &medium, write), DENIED, "write {write:#x}");
+        }
+        for read in [
+            FILE_READ_DATA,
+            FILE_READ_EA,
+            FILE_READ_ATTRIBUTES,
+            FILE_EXECUTE,
+            READ_CONTROL,
+            0x0010_0000,
+        ] {
+            assert_eq!(check(&high, &medium, read), granted(read), "read {read:#x}");
+        }
+        let refused = FILE_WRITE_DATA
+            | FILE_APPEND_DATA
+            | FILE_WRITE_EA
+            | FILE_WRITE_ATTRIBUTES
+            | DELETE
+            | WRITE_DAC
+            | WRITE_OWNER;
+        assert_eq!(
+            check(&high, &medium, MAXIMUM_ALLOWED),
+            granted(GenericMapping::FILE.all & !refused)
+        );
+        // Equal or higher integrity writes, and a lower object accepts a
+        // higher token.
+        assert_eq!(
+            check(&high, &token_at(HIGH), FILE_WRITE_DATA),
+            granted(FILE_WRITE_DATA)
+        );
+        let low = labelled(&other(), Some(&all), 0, NO_WRITE_UP, LOW);
+        assert_eq!(
+            check(&low, &medium, FILE_WRITE_DATA),
+            granted(FILE_WRITE_DATA)
+        );
+    }
+
+    #[test]
+    fn unlabelled_objects_are_medium_integrity() {
+        const LOW: u32 = 0x1000;
+        const MEDIUM: u32 = 0x2000;
+        let unlabelled = descriptor(&other(), Some(&[ace(0, 0, 0x3, &world())]), None);
+        assert_eq!(check(&unlabelled, &token_at(LOW), FILE_WRITE_DATA), DENIED);
+        assert_eq!(
+            check(&unlabelled, &token_at(LOW), FILE_READ_DATA),
+            granted(FILE_READ_DATA)
+        );
+        assert_eq!(
+            check(&unlabelled, &token_at(MEDIUM), FILE_WRITE_DATA),
+            granted(FILE_WRITE_DATA)
+        );
+        // A token with no integrity SID is medium too.
+        assert_eq!(
+            check(&unlabelled, &token(), FILE_WRITE_DATA),
+            granted(FILE_WRITE_DATA)
+        );
+    }
+
+    #[test]
+    fn mandatory_integrity_honours_its_read_execute_and_inherit_only_policies() {
+        const LOW: u32 = 0x1000;
+        const MEDIUM: u32 = 0x2000;
+        const HIGH: u32 = 0x3000;
+        let all = [ace(0, 0, 0x27, &world())];
+        let medium = token_at(MEDIUM);
+        let no_read = labelled(&other(), Some(&all), 0, NO_READ_UP, HIGH);
+        assert_eq!(check(&no_read, &medium, FILE_READ_DATA), DENIED);
+        assert_eq!(
+            check(&no_read, &medium, FILE_EXECUTE),
+            granted(FILE_EXECUTE)
+        );
+        assert_eq!(
+            check(&no_read, &medium, FILE_WRITE_DATA),
+            granted(FILE_WRITE_DATA)
+        );
+        let no_execute = labelled(&other(), Some(&all), 0, NO_EXECUTE_UP, HIGH);
+        assert_eq!(check(&no_execute, &medium, FILE_EXECUTE), DENIED);
+        assert_eq!(
+            check(&no_execute, &medium, FILE_READ_DATA),
+            granted(FILE_READ_DATA)
+        );
+        assert_eq!(
+            check(&no_execute, &medium, FILE_WRITE_DATA),
+            granted(FILE_WRITE_DATA)
+        );
+        // An inherit-only label is not this object's label: the object
+        // defaults to medium with no-write-up.
+        let inherited = labelled(&other(), Some(&all), INHERIT_ONLY_ACE, NO_READ_UP, HIGH);
+        assert_eq!(
+            check(&inherited, &token_at(LOW), FILE_READ_DATA),
+            granted(FILE_READ_DATA)
+        );
+        assert_eq!(check(&inherited, &token_at(LOW), FILE_WRITE_DATA), DENIED);
+        assert_eq!(
+            check(&inherited, &medium, FILE_WRITE_DATA),
+            granted(FILE_WRITE_DATA)
+        );
+    }
+
+    #[test]
+    fn mandatory_integrity_refuses_a_null_dacl_and_an_owner_right_by_policy() {
+        const MEDIUM: u32 = 0x2000;
+        const HIGH: u32 = 0x3000;
+        let null_dacl = labelled(&user(), None, 0, NO_WRITE_UP, HIGH);
+        let medium = token_at(MEDIUM);
+        assert_eq!(
+            check(&null_dacl, &medium, FILE_READ_DATA),
+            granted(FILE_READ_DATA)
+        );
+        assert_eq!(check(&null_dacl, &medium, FILE_WRITE_DATA), DENIED);
+        assert_eq!(check(&null_dacl, &medium, WRITE_DAC), DENIED);
+    }
+
+    #[test]
+    fn explain_names_the_mandatory_label_that_denies_write_up() {
+        const MEDIUM: u32 = 0x2000;
+        const HIGH: u32 = 0x3000;
+        let sd = labelled(
+            &other(),
+            Some(&[ace(0, 0, 0x3, &world())]),
+            0,
+            NO_WRITE_UP,
+            HIGH,
+        );
+        assert_eq!(
+            explained(&sd, &token_at(MEDIUM), 0x3),
+            vec![
+                (0x1, Source::Allow { ace_index: 0 }),
+                (0x2, Source::MandatoryLabel { ace_index: 0 }),
+            ]
         );
     }
 

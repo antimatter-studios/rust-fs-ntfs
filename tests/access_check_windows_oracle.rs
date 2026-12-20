@@ -602,6 +602,13 @@ unsafe fn windows_confirms(
                 return Err(format!("{r:#x}: a deny refuses it, yet none was named"));
             }
         }
+        Source::MandatoryLabel { .. } => {
+            if !has(granted_with_prefix(sd, token, 0, false)) {
+                return Err(format!(
+                    "{r:#x}: a mandatory label refuses it, yet the DACL grants it"
+                ));
+            }
+        }
         Source::Owner | Source::TakeOwnershipPrivilege | Source::SecurityPrivilege => {
             if !has(granted_with_prefix(sd, token, 0, false)) {
                 return Err(format!(
@@ -720,6 +727,7 @@ fn explained_rights_name_the_entry_windows_decides_them_by() {
 fn source_index(source: Source) -> u16 {
     match source {
         Source::Allow { ace_index } | Source::Deny { ace_index } => ace_index,
+        Source::MandatoryLabel { ace_index } => ace_index,
         _ => 0,
     }
 }
