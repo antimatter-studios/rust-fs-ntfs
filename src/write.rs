@@ -10616,6 +10616,65 @@ mod tests {
     // --- create_file_io -------------------------------------------------------
 
     #[test]
+    fn new_children_inherit_their_parents_inheritable_aces_through_secure() {
+        use crate::descriptor_edit::{plan_io, write_io, Edit, ACCESS_ALLOWED};
+        use crate::security_descriptor::{OwnedAcl, SecurityDescriptor};
+
+        const EVERYONE: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        let mut dev = fresh_vol();
+        mkdir_io(&mut dev, "/", "d").unwrap();
+        let plan = plan_io(
+            &mut dev,
+            "/d",
+            &[Edit::InsertDaclAce {
+                index: 0,
+                ace_type: ACCESS_ALLOWED,
+                flags: 0x3,
+                mask: 0x2,
+                sid: EVERYONE.to_vec(),
+            }],
+        )
+        .expect("plan inheritable ACE");
+        write_io(&mut dev, "/d", &plan).expect("write inheritable ACE");
+        let parent_id = read_security_id_io(&mut dev, "/d").unwrap().unwrap();
+        let parent_bytes = crate::sds::file_descriptor_io(&mut dev, "/d").unwrap();
+
+        create_file_io(&mut dev, "/d", "f").expect("create /d/f");
+        mkdir_io(&mut dev, "/d", "sub").expect("mkdir /d/sub");
+        for (path, expected_flags) in [("/d/f", 0x10u8), ("/d/sub", 0x13u8)] {
+            let child_id = read_security_id_io(&mut dev, path).unwrap().unwrap();
+            assert_ne!(
+                child_id, parent_id,
+                "{path} gets its own inherited descriptor"
+            );
+            let bytes = crate::sds::file_descriptor_io(&mut dev, path).unwrap();
+            assert_ne!(
+                bytes, parent_bytes,
+                "{path} does not reuse the parent descriptor"
+            );
+            let sd = SecurityDescriptor::parse(&bytes).expect("child descriptor parses");
+            let aces = OwnedAcl::from_acl(sd.dacl().expect("child DACL")).aces;
+            assert_eq!(
+                aces.len(),
+                1,
+                "{path} inherits only the parent's inheritable ACE"
+            );
+            assert_eq!(
+                aces[0].flags, expected_flags,
+                "{path} propagated inheritance flags"
+            );
+            assert_eq!(
+                match aces[0].body {
+                    crate::security_descriptor::AceBody::Fields { mask, .. } => mask,
+                    crate::security_descriptor::AceBody::Raw(_) => panic!("decoded ACE"),
+                },
+                0x2,
+                "{path} keeps the inherited right"
+            );
+        }
+    }
+
+    #[test]
     fn creation_refuses_an_undefined_parent_security_id_without_writing() {
         let mut dev = fresh_vol();
         update_mft_record_io(&mut dev, 5, |record| {
