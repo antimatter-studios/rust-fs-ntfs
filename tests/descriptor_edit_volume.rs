@@ -44,6 +44,7 @@ fn owner_token(owner: &[u8]) -> Token {
     Token {
         user: owner.to_vec(),
         groups: Vec::new(),
+        mandatory_policy: 0,
         privileges: Privileges {
             security: false,
             take_ownership: true,
@@ -89,6 +90,7 @@ fn an_edited_descriptor_is_written_through_secure_and_survives_reopen() {
     let denied = Token {
         user: EVERYONE.to_vec(),
         groups: vec![(EVERYONE.to_vec(), SE_GROUP_ENABLED)],
+        mandatory_policy: 0,
         privileges: Privileges::default(),
     };
     assert!(matches!(

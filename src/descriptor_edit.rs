@@ -621,6 +621,7 @@ mod tests {
         access_check::Token {
             user: user.to_vec(),
             groups: groups.iter().map(|(g, a)| (g.to_vec(), *a)).collect(),
+            mandatory_policy: 0,
             privileges: access_check::Privileges::default(),
         }
     }
