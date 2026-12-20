@@ -4863,6 +4863,8 @@ pub(crate) const QUOTA_FLAG_TRACKING_ENABLED: u32 = 0x10;
 /// In a `$Q` entry's data: its flags, and the bytes its owner is charged.
 pub(crate) const QUOTA_DATA_FLAGS: usize = 0x04;
 pub(crate) const QUOTA_DATA_BYTES_USED: usize = 0x08;
+/// In a `$Q` entry's data: its owner's hard limit, in bytes.
+pub(crate) const QUOTA_DATA_HARD_LIMIT: usize = 0x20;
 
 /// The owner a record is charged to and what it is charged, from its
 /// `$STANDARD_INFORMATION`; `None` for the 48-byte form, which has no quota
@@ -4950,9 +4952,11 @@ fn quota_move_io<T: BlockIo + ?Sized>(
     };
     let control = entry(io, QUOTA_CONTROL_OWNER)?
         .ok_or_else(|| Error::io(format!("{path}: $Q has no quota control entry")))?;
-    if field(&control, QUOTA_DATA_FLAGS, 4)? & u64::from(QUOTA_FLAG_TRACKING_ENABLED) == 0 {
+    let control_flags = field(&control, QUOTA_DATA_FLAGS, 4)?;
+    if control_flags & u64::from(QUOTA_FLAG_TRACKING_ENABLED) == 0 {
         return Ok(None);
     }
+    let enforced = control_flags & u64::from(crate::quota::QUOTA_FLAG_ENFORCEMENT_ENABLED) != 0;
     let mut data = entry(io, owner)?.ok_or_else(|| {
         Error::io(format!(
             "{path}: the file is charged {charge} bytes to owner {owner}, who has no $Q \
@@ -4971,6 +4975,15 @@ fn quota_move_io<T: BlockIo + ?Sized>(
             "{path}: owner {owner} is charged {used} bytes in $Q, too many to add {to} to"
         ))
     })?;
+    if enforced && left > used {
+        let hard_limit = field(&data, QUOTA_DATA_HARD_LIMIT, 8)?;
+        if left > hard_limit {
+            return Err(Error::no_space(format!(
+                "{path}: owner {owner} would be charged {left} bytes, over its hard limit of \
+                 {hard_limit} bytes"
+            )));
+        }
+    }
     data[QUOTA_DATA_BYTES_USED..QUOTA_DATA_BYTES_USED + 8].copy_from_slice(&left.to_le_bytes());
     Ok(Some(QuotaRefund {
         quota_rec,
