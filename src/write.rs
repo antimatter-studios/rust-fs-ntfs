@@ -11575,6 +11575,84 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_create_does_not_add_a_quota_owner_mapping() {
+        use crate::descriptor_edit::{plan, Edit};
+        use crate::quota;
+
+        const NETWORK_SERVICE: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 20, 0, 0, 0];
+        let mut dev = fresh_vol();
+        let quota_rec = resolve_path_to_record_number_io(&mut dev, view_index::QUOTA_PATH).unwrap();
+        let control_key = QUOTA_CONTROL_OWNER.to_le_bytes();
+        let mut control =
+            view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &control_key)
+                .unwrap()
+                .unwrap();
+        control[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4]
+            .copy_from_slice(&QUOTA_FLAG_TRACKING_ENABLED.to_le_bytes());
+        view_index::put_io(
+            &mut dev,
+            quota_rec,
+            view_index::QUOTA_INDEX,
+            &control_key,
+            &control,
+        )
+        .unwrap();
+        create_file_io(&mut dev, "/", "taken").unwrap();
+
+        // Give the root a new owner SID without moving its quota charge, so
+        // NETWORK SERVICE is not mapped in $O yet.
+        let bytes = crate::sds::file_descriptor_io(&mut dev, "/").unwrap();
+        let edited =
+            plan(&bytes, &[Edit::SetOwner(NETWORK_SERVICE.to_vec())]).expect("plan the root owner");
+        let id = crate::sds::add_io(&mut dev, edited.after()).unwrap();
+        set_security_id_io(&mut dev, "/", id).unwrap();
+        let before_tables = quota::tables_io(&mut dev).unwrap();
+        assert!(
+            before_tables
+                .owners
+                .iter()
+                .all(|o| o.sid != NETWORK_SERVICE),
+            "NETWORK SERVICE is not mapped before the refused create"
+        );
+        let before = dev.snapshot();
+        let err = create_file_io(&mut dev, "/", "taken").expect_err("taken exists");
+        assert!(err.contains("already exists"), "{err}");
+        dev.assert_unchanged(&before, "refused create changed the volume");
+        let err = mkdir_io(&mut dev, "/", "taken").expect_err("taken exists");
+        assert!(err.contains("already exists"), "{err}");
+        dev.assert_unchanged(&before, "refused mkdir changed the volume");
+
+        let tables = quota::tables_io(&mut dev).unwrap();
+        assert!(
+            tables.owners.iter().all(|o| o.sid != NETWORK_SERVICE),
+            "a refused create mapped NETWORK SERVICE in $O"
+        );
+        assert_eq!(
+            tables.records.len(),
+            2,
+            "a refused create added a $Q record: {:?}",
+            tables.records.iter().map(|(id, _)| *id).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            tables
+                .records
+                .iter()
+                .find(|(id, _)| *id == 0x100)
+                .expect("Administrators keeps its $Q entry")
+                .1
+                .bytes_used,
+            before_tables
+                .records
+                .iter()
+                .find(|(id, _)| *id == 0x100)
+                .expect("Administrators had a $Q entry")
+                .1
+                .bytes_used,
+            "the known owner's usage changed"
+        );
+    }
+
+    #[test]
     fn an_owner_change_refuses_an_undercharged_old_owner_without_writing() {
         const NETWORK_SERVICE: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 20, 0, 0, 0];
         let mut dev = fresh_vol();
