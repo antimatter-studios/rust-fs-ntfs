@@ -564,7 +564,7 @@ expect_exit = 0
 # points a file at a directory's descriptor and a directory at a file's,
 # fs.ntfs acl show reading each pair alike after and not before; then a
 # clean fsck.ntfs. Writes <image>.manifest: Windows' listing plus each
-# pair, for win-cli-verify to compare through Get-Acl (#1065).
+# pair, for win-cli-verify to compare through GetFileSecurityW (#1065).
 host = "host"
 command = "bash scripts/cli-oracle.sh security-id {image_dir}/{run_id}/{scenario.image} {step.snapshot}"
 expect_exit = 0
