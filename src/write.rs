@@ -5172,7 +5172,10 @@ pub(crate) struct QuotaOwnerChange {
 /// moves its charge from its old owner's `$Q` entry to its new owner's,
 /// creating the new owner's `$O` mapping and `$Q` entry when the SID is
 /// new to the volume. An enforced hard limit the new owner would pass
-/// refuses with `NoSpace` before the edit writes anything. `None` when
+/// refuses with `NoSpace` before the edit writes anything. An old owner
+/// with no `$Q` entry, or charged less than the file is, refuses with
+/// the accounting error before anything is planned to move, so a refused
+/// change leaves the volume unchanged. `None` when
 /// the volume does not track quotas, the file is charged to nobody, or
 /// the new owner is already the owner.
 pub(crate) fn plan_quota_owner_change_io<T: BlockIo + ?Sized>(
@@ -5211,6 +5214,26 @@ pub(crate) fn plan_quota_owner_change_io<T: BlockIo + ?Sized>(
     let control_flags = field(&control, QUOTA_DATA_FLAGS, 4)?;
     if control_flags & u64::from(QUOTA_FLAG_TRACKING_ENABLED) == 0 {
         return Ok(None);
+    }
+    let old_data = view_index::data_io(
+        io,
+        quota_rec,
+        view_index::QUOTA_INDEX,
+        &old_owner.to_le_bytes(),
+    )
+    .map_err(|e| e.context(path))?
+    .ok_or_else(|| {
+        Error::io(format!(
+            "{path}: the file is charged {charged} bytes to owner {old_owner}, who has no \
+                     $Q entry; chkdsk rebuilds the quota accounting"
+        ))
+    })?;
+    let used = field(&old_data, QUOTA_DATA_BYTES_USED, 8)?;
+    if used < charged {
+        return Err(Error::io(format!(
+            "{path}: owner {old_owner} is charged {used} bytes in $Q, less than the {charged} \
+             bytes the file is charged; chkdsk rebuilds the quota accounting"
+        )));
     }
     let enforced = control_flags & u64::from(crate::quota::QUOTA_FLAG_ENFORCEMENT_ENABLED) != 0;
     let mut new_entries = None;
