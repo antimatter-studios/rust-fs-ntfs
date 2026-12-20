@@ -5885,13 +5885,6 @@ fn quota_charge_due_after_unnamed_size_io<T: BlockIo + ?Sized>(
     cluster_size: u64,
     new_size: u64,
 ) -> Result<u64, Error> {
-    if attr_io::find_attribute(record, AttrType::AttributeList, None).is_some() {
-        return quota_charge_due_io(io, rec, record, record_size);
-    }
-    let current = quota_charge_due(record, record_size);
-    let Some(loc) = attr_io::find_attribute(record, AttrType::Data, None) else {
-        return Ok(current);
-    };
     let new_allocated = if new_size == 0 {
         0
     } else {
@@ -5900,6 +5893,49 @@ fn quota_charge_due_after_unnamed_size_io<T: BlockIo + ?Sized>(
             .and_then(|vcn| vcn.checked_add(1))
             .and_then(|clusters| clusters.checked_mul(cluster_size))
             .ok_or_else(|| Error::io("quota: new stream allocation overflows"))?
+    };
+    if attr_io::find_attribute(record, AttrType::AttributeList, None).is_some() {
+        // The stream may live in an extension record; follow the list to its
+        // first extent, which is where its resident flag and allocation are.
+        let current = quota_charge_due_io(io, rec, record, record_size)?;
+        let file = crate::attr_list::ListedFile::open(io, rec)?;
+        let extents = file.extents(AttrType::Data, "")?;
+        let Some(found) = extents.first() else {
+            return Ok(current);
+        };
+        let attr = file.attribute_bytes(found);
+        if found.loc.is_resident {
+            // A listed resident stream stays resident while its whole
+            // attribute fits one record, moving to another if it must; only
+            // past that capacity does it promote into clusters.
+            let attr_len = 0x18usize
+                .checked_add(
+                    usize::try_from(new_size)
+                        .map_err(|_| Error::io("quota: resident $DATA length overflows"))?,
+                )
+                .and_then(|n| n.checked_add(7))
+                .map(|n| n & !7)
+                .ok_or_else(|| Error::io("quota: resident $DATA length overflows"))?;
+            if attr_len <= file.max_attribute_len() {
+                return Ok(current);
+            }
+            return current
+                .checked_add(new_allocated)
+                .ok_or_else(|| Error::io("quota: charge overflows"));
+        }
+        let old_allocated = attr
+            .get(NR_ALLOCATED_SIZE..NR_ALLOCATED_SIZE + 8)
+            .and_then(|b| b.try_into().ok())
+            .map(u64::from_le_bytes)
+            .ok_or_else(|| Error::io("quota: non-resident $DATA header is short"))?;
+        return current
+            .checked_sub(old_allocated)
+            .and_then(|d| d.checked_add(new_allocated))
+            .ok_or_else(|| Error::io("quota: charge overflows"));
+    }
+    let current = quota_charge_due(record, record_size);
+    let Some(loc) = attr_io::find_attribute(record, AttrType::Data, None) else {
+        return Ok(current);
     };
     if loc.is_resident {
         let old_len = record
