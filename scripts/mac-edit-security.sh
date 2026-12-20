@@ -15,7 +15,8 @@ image=$2
 path=$3
 
 # Git Bash must not turn an NTFS path like /f into C:/Program Files/Git/f.
-MSYS_NO_PATHCONV=1 out="$("$binary" security-edit "$image" "$path" \
+export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
+out="$("$binary" security-edit "$image" "$path" \
     --dacl-protected true \
     --group S-1-5-18 \
     --insert-ace 0:deny:0:2:S-1-1-0)"
