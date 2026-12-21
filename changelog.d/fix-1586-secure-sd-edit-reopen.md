@@ -1,3 +1,21 @@
+### Breaking
+
+The next release is **0.13.0**, not 0.12.1: `access_check` has new public API that
+breaks code written against 0.12.0, and `chore check:semver` refuses the change
+otherwise.
+
+- **`access_check::Token` has a new public field, `mandatory_policy`** (#1586).
+  An exhaustive struct literal no longer compiles. It carries the token's
+  `TOKEN_MANDATORY_POLICY_*`, which `access_check` evaluates with the object's
+  integrity label.
+- **`access_check::Source` has a new variant, `MandatoryLabel`** (#1586), and
+  `Unmatched` now has discriminant 7 instead of 6. Exhaustive matches and
+  numeric casts of the enum no longer compile as before.
+- **`access_check::AccessError` has two new variants,
+  `UnsupportedTokenPolicy` and `UnsupportedLabelPolicy`** (#1586). Exhaustive
+  matches no longer compile. An unknown token mandatory policy or object label
+  policy bit is now refused rather than guessed.
+
 ### Added
 
 - **Changing a file's owner moves its quota charge** (#1586). `descriptor_edit::write_io` moves an existing file's charge in `$Extend\$Quota:$Q` from its old owner to the new owner SID, adding the new owner's `$O` mapping and `$Q` entry when the SID is new to the volume, refusing an old owner whose `$Q` entry is missing or charged less than the file without writing, and refusing an enforced hard-limit overshoot before writing the descriptor or `$Secure`.
