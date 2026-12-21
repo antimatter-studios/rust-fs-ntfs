@@ -1669,14 +1669,11 @@ mod tests {
         object: NewObject,
         owner: &[u8],
         group: &[u8],
-    ) -> (Vec<u8>, SecurityDescriptor<'static>) {
+    ) -> Vec<u8> {
         let p = SecurityDescriptor::parse(parent).expect("parent parses");
         let c = creator.map(|b| SecurityDescriptor::parse(b).expect("creator parses"));
-        let bytes = created_descriptor(&p, c.as_ref(), object, owner, group, &GenericMapping::FILE)
-            .expect("descriptor is created");
-        let leaked: &'static [u8] = Box::leak(bytes.clone().into_boxed_slice());
-        let parsed = SecurityDescriptor::parse(leaked).expect("created descriptor parses");
-        (bytes, parsed)
+        created_descriptor(&p, c.as_ref(), object, owner, group, &GenericMapping::FILE)
+            .expect("descriptor is created")
     }
 
     fn dacl_aces(sd: &SecurityDescriptor<'_>) -> Vec<OwnedAce> {
@@ -1721,7 +1718,8 @@ mod tests {
             ]),
             None,
         );
-        let (_, child) = created(&parent, None, NewObject::File, &user(), &sid(&[18], 5));
+        let child_bytes = created(&parent, None, NewObject::File, &user(), &sid(&[18], 5));
+        let child = SecurityDescriptor::parse(&child_bytes).expect("created descriptor parses");
         let aces = dacl_aces(&child);
         assert_eq!(
             aces.len(),
@@ -1775,7 +1773,9 @@ mod tests {
             ]),
             None,
         );
-        let (_, directory) = created(&parent, None, NewObject::Directory, &user(), &sid(&[18], 5));
+        let created_bytes = created(&parent, None, NewObject::Directory, &user(), &sid(&[18], 5));
+        let directory =
+            SecurityDescriptor::parse(&created_bytes).expect("created descriptor parses");
         let aces = dacl_aces(&directory);
         assert_eq!(aces.len(), 4);
         assert_eq!(aces[0].flags, INHERITED_ACE | CONTAINER_INHERIT_ACE);
@@ -1798,13 +1798,14 @@ mod tests {
             }
         );
         let directory_bytes = directory.as_bytes().to_vec();
-        let (_, file) = created(
+        let file_bytes = created(
             &directory_bytes,
             None,
             NewObject::File,
             &user(),
             &sid(&[18], 5),
         );
+        let file = SecurityDescriptor::parse(&file_bytes).expect("created descriptor parses");
         let file_aces = dacl_aces(&file);
         assert_eq!(
             file_aces.last().expect("inherited ACE").flags,
@@ -1842,13 +1843,15 @@ mod tests {
         explicit[2..4].copy_from_slice(
             &(0x8000u16 | 0x0004 | 0x0010 | DACL_PROTECTED | SACL_PROTECTED).to_le_bytes(),
         );
-        let (_, protected) = created(
+        let protected_bytes = created(
             &parent,
             Some(&explicit),
             NewObject::File,
             &other(),
             &sid(&[18], 5),
         );
+        let protected =
+            SecurityDescriptor::parse(&protected_bytes).expect("created descriptor parses");
         assert_ne!(protected.header.control & DACL_PROTECTED, 0);
         assert_ne!(protected.header.control & SACL_PROTECTED, 0);
         let aces = dacl_aces(&protected);
@@ -1870,13 +1873,14 @@ mod tests {
         );
         let mut unprotected = explicit.clone();
         unprotected[2..4].copy_from_slice(&(0x8000u16 | 0x0004 | 0x0010).to_le_bytes());
-        let (_, child) = created(
+        let child_bytes = created(
             &parent,
             Some(&unprotected),
             NewObject::File,
             &other(),
             &sid(&[18], 5),
         );
+        let child = SecurityDescriptor::parse(&child_bytes).expect("created descriptor parses");
         assert_eq!(child.header.control & (DACL_PROTECTED | SACL_PROTECTED), 0);
         let aces = dacl_aces(&child);
         assert_eq!(aces.len(), 2, "the explicit ACE precedes the inherited one");
