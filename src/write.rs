@@ -4882,6 +4882,8 @@ fn drop_view_index_entries_io<T: BlockIo + ?Sized>(
 /// `$Q`'s quota control entry, under owner id 1, whose flags say whether
 /// the volume tracks quotas (Linux-NTFS documentation, `$Quota`).
 pub(crate) const QUOTA_CONTROL_OWNER: u32 = 1;
+/// The only `$Q` record version this crate charges and refunds under.
+pub(crate) const QUOTA_RECORD_VERSION: u32 = 2;
 pub(crate) const QUOTA_FLAG_TRACKING_ENABLED: u32 = 0x10;
 /// In a `$Q` entry's data: its flags, and the bytes its owner is charged.
 pub(crate) const QUOTA_DATA_FLAGS: usize = 0x04;
@@ -4981,6 +4983,12 @@ fn quota_move_io<T: BlockIo + ?Sized>(
     };
     let control = entry(io, QUOTA_CONTROL_OWNER)?
         .ok_or_else(|| Error::io(format!("{path}: $Q has no quota control entry")))?;
+    let version = field(&control, 0, 4)?;
+    if version != u64::from(QUOTA_RECORD_VERSION) {
+        return Err(Error::io(format!(
+            "{path}: unsupported $Q record version {version}"
+        )));
+    }
     let control_flags = field(&control, QUOTA_DATA_FLAGS, 4)?;
     if control_flags & u64::from(QUOTA_FLAG_TRACKING_ENABLED) == 0 {
         return Ok(None);
@@ -5078,6 +5086,12 @@ fn quota_charge_for_create_io<T: BlockIo + ?Sized>(
         value[..n].copy_from_slice(bytes);
         Ok(u64::from_le_bytes(value))
     };
+    let version = field(&control, 0, 4)?;
+    if version != u64::from(QUOTA_RECORD_VERSION) {
+        return Err(Error::io(format!(
+            "{path}: unsupported $Q record version {version}"
+        )));
+    }
     let control_flags = field(&control, QUOTA_DATA_FLAGS, 4)?;
     if control_flags & u64::from(QUOTA_FLAG_TRACKING_ENABLED) == 0 {
         return Ok(None);
@@ -5266,6 +5280,12 @@ pub(crate) fn plan_quota_owner_change_io<T: BlockIo + ?Sized>(
     )
     .map_err(|e| e.context(path))?
     .ok_or_else(|| Error::io(format!("{path}: $Q has no quota control entry")))?;
+    let version = field(&control, 0, 4)?;
+    if version != u64::from(QUOTA_RECORD_VERSION) {
+        return Err(Error::io(format!(
+            "{path}: unsupported $Q record version {version}"
+        )));
+    }
     let control_flags = field(&control, QUOTA_DATA_FLAGS, 4)?;
     if control_flags & u64::from(QUOTA_FLAG_TRACKING_ENABLED) == 0 {
         return Ok(None);
