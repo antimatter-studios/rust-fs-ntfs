@@ -5000,6 +5000,12 @@ fn quota_move_io<T: BlockIo + ?Sized>(
              entry; chkdsk rebuilds the quota accounting"
         ))
     })?;
+    let version = field(&data, 0, 4)?;
+    if version != u64::from(QUOTA_RECORD_VERSION) {
+        return Err(Error::io(format!(
+            "{path}: unsupported $Q record version {version}"
+        )));
+    }
     let used = field(&data, QUOTA_DATA_BYTES_USED, 8)?;
     let left = used.checked_sub(charge).ok_or_else(|| {
         Error::io(format!(
@@ -5303,6 +5309,12 @@ pub(crate) fn plan_quota_owner_change_io<T: BlockIo + ?Sized>(
                      $Q entry; chkdsk rebuilds the quota accounting"
         ))
     })?;
+    let version = field(&old_data, 0, 4)?;
+    if version != u64::from(QUOTA_RECORD_VERSION) {
+        return Err(Error::io(format!(
+            "{path}: unsupported $Q record version {version}"
+        )));
+    }
     let used = field(&old_data, QUOTA_DATA_BYTES_USED, 8)?;
     if used < charged {
         return Err(Error::io(format!(
@@ -5335,6 +5347,12 @@ pub(crate) fn plan_quota_owner_change_io<T: BlockIo + ?Sized>(
             view_index::data_io(io, quota_rec, view_index::QUOTA_INDEX, &owner.to_le_bytes())
                 .map_err(|e| e.context(path))?
                 .ok_or_else(|| Error::io(format!("{path}: owner {owner} has no $Q entry")))?;
+        let version = field(&data, 0, 4)?;
+        if version != u64::from(QUOTA_RECORD_VERSION) {
+            return Err(Error::io(format!(
+                "{path}: unsupported $Q record version {version}"
+            )));
+        }
         if enforced {
             let used = field(&data, QUOTA_DATA_BYTES_USED, 8)?;
             let hard = field(&data, QUOTA_DATA_HARD_LIMIT, 8)?;
