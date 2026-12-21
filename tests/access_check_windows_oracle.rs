@@ -426,9 +426,7 @@ fn an_edited_descriptors_volume_write_survives_close_reopen_and_windows_agrees()
     use std::path::Path;
 
     const VOLUME_SIZE: u64 = 16 * 1024 * 1024;
-    let img =
-        std::env::temp_dir().join(format!("fs_ntfs_edited_volume_{}.img", std::process::id()));
-    let _ = std::fs::remove_file(&img);
+    let img = crate::common::temp_image_path("edited_volume");
     let file = File::create(&img).expect("create image");
     file.set_len(VOLUME_SIZE).expect("size image");
     drop(file);
