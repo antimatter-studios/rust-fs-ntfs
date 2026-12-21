@@ -6188,12 +6188,191 @@ fn check_quota_recharge_io<T: BlockIo + ?Sized>(
         )?,
         None => quota_charge_due_io(io, rec, &record, params.file_record_size)?,
     };
+    check_quota_recharge_due(io, owner, charged, due)
+}
+
+/// Refuse moving `owner` from `charged` to `due` bytes when `$Q` will not
+/// take it; see [`quota_move_io`].
+fn check_quota_recharge_due<T: BlockIo + ?Sized>(
+    io: &mut T,
+    owner: u32,
+    charged: u64,
+    due: u64,
+) -> Result<(), Error> {
     if due == charged {
         return Ok(());
     }
     quota_move_io(io, owner, charged, due)
         .map(|_| ())
         .map_err(|e| e.context("write refused before any data was written"))
+}
+
+/// What a named `$DATA` stream costs its file's charge: its record-sized
+/// amount, plus its allocation when non-resident.
+struct NamedStreamCharge {
+    exists: bool,
+    nonresident: bool,
+    allocated: u64,
+}
+
+/// The charge state of the stream `stream_name` on the file whose base
+/// record is `rec`, read wherever the record or its `$ATTRIBUTE_LIST`
+/// keeps it, with nothing written.
+fn named_stream_charge_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    rec: u64,
+    record: &[u8],
+    stream_name: &str,
+) -> Result<NamedStreamCharge, Error> {
+    if attr_io::find_attribute(record, AttrType::AttributeList, None).is_some() {
+        let file = crate::attr_list::ListedFile::open(io, rec)?;
+        let extents = file.extents(AttrType::Data, stream_name)?;
+        let Some(found) = extents.first() else {
+            return Ok(NamedStreamCharge {
+                exists: false,
+                nonresident: false,
+                allocated: 0,
+            });
+        };
+        if found.loc.is_resident {
+            return Ok(NamedStreamCharge {
+                exists: true,
+                nonresident: false,
+                allocated: 0,
+            });
+        }
+        let attr = file.attribute_bytes(found);
+        let allocated = attr
+            .get(NR_ALLOCATED_SIZE..NR_ALLOCATED_SIZE + 8)
+            .and_then(|b| b.try_into().ok())
+            .map(u64::from_le_bytes)
+            .ok_or_else(|| Error::io("quota: non-resident named $DATA header is short"))?;
+        return Ok(NamedStreamCharge {
+            exists: true,
+            nonresident: true,
+            allocated,
+        });
+    }
+    let Some(loc) = attr_io::find_attribute(record, AttrType::Data, Some(stream_name)) else {
+        return Ok(NamedStreamCharge {
+            exists: false,
+            nonresident: false,
+            allocated: 0,
+        });
+    };
+    if loc.is_resident {
+        return Ok(NamedStreamCharge {
+            exists: true,
+            nonresident: false,
+            allocated: 0,
+        });
+    }
+    let at = loc.attr_offset + NR_ALLOCATED_SIZE;
+    let allocated = record
+        .get(at..at + 8)
+        .and_then(|b| b.try_into().ok())
+        .map(u64::from_le_bytes)
+        .ok_or_else(|| Error::io("quota: non-resident named $DATA header is short"))?;
+    Ok(NamedStreamCharge {
+        exists: true,
+        nonresident: true,
+        allocated,
+    })
+}
+
+/// What [`quota_charge_due_io`] would charge the file at `rec` once its
+/// named stream `stream_name` holds `new_size` bytes, worked out with
+/// nothing written.
+fn quota_charge_due_after_named_stream_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    rec: u64,
+    record: &[u8],
+    record_size: u64,
+    cluster_size: u64,
+    stream_name: &str,
+    new_size: u64,
+) -> Result<u64, Error> {
+    let current = quota_charge_due_io(io, rec, record, record_size)?;
+    let state = named_stream_charge_io(io, rec, record, stream_name)?;
+    let old = if state.exists {
+        record_size
+            .checked_add(state.allocated)
+            .ok_or_else(|| Error::io("quota: charge overflows"))?
+    } else {
+        0
+    };
+    let new_size_usize =
+        usize::try_from(new_size).map_err(|_| Error::io("quota: named stream size overflows"))?;
+    let name_bytes = 2usize
+        .checked_mul(stream_name.encode_utf16().count())
+        .ok_or_else(|| Error::io("quota: named stream name overflows"))?;
+    let header = 0x18usize
+        .checked_add(name_bytes)
+        .ok_or_else(|| Error::io("quota: named stream name overflows"))?;
+    let resident_len = crate::record_build::align8(
+        crate::record_build::align8(header)
+            .checked_add(new_size_usize)
+            .ok_or_else(|| Error::io("quota: resident $DATA length overflows"))?,
+    );
+    let file = crate::attr_list::ListedFile::open(io, rec)?;
+    let nonresident = if state.nonresident {
+        true
+    } else if named_stream_takes_list_io(io, rec, stream_name, new_size_usize)? {
+        resident_len > file.max_attribute_len()
+    } else {
+        let used = u32::from_le_bytes(record[0x18..0x1C].try_into().expect("4 bytes")) as usize;
+        let allocated =
+            u32::from_le_bytes(record[0x1C..0x20].try_into().expect("4 bytes")) as usize;
+        let existing = attr_io::find_attribute(record, AttrType::Data, Some(stream_name));
+        let room = allocated.saturating_sub(used) + existing.as_ref().map_or(0, |l| l.attr_length);
+        resident_len > room
+    };
+    let allocated = if nonresident {
+        if new_size == 0 {
+            0
+        } else {
+            new_size
+                .checked_sub(1)
+                .and_then(|v| v.checked_div(cluster_size))
+                .and_then(|v| v.checked_add(1))
+                .and_then(|clusters| clusters.checked_mul(cluster_size))
+                .ok_or_else(|| Error::io("quota: new named stream allocation overflows"))?
+        }
+    } else {
+        0
+    };
+    let new = record_size
+        .checked_add(allocated)
+        .ok_or_else(|| Error::io("quota: charge overflows"))?;
+    current
+        .checked_sub(old)
+        .and_then(|d| d.checked_add(new))
+        .ok_or_else(|| Error::io("quota: charge overflows"))
+}
+
+/// Refuse writing `new_size` bytes to the named stream `stream_name` when
+/// the charge it would incur cannot be moved in `$Q`, before any data
+/// lands, as [`check_quota_recharge_io`] does for the unnamed stream.
+fn check_named_stream_quota_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    rec: u64,
+    stream_name: &str,
+    new_size: u64,
+) -> Result<(), Error> {
+    let (params, record) = read_mft_record_io(io, rec)?;
+    let Some((owner, charged)) = quota_charge_of(&record).filter(|&(o, c)| o != 0 && c != 0) else {
+        return Ok(());
+    };
+    let due = quota_charge_due_after_named_stream_io(
+        io,
+        rec,
+        &record,
+        params.file_record_size,
+        params.cluster_size,
+        stream_name,
+        new_size,
+    )?;
+    check_quota_recharge_due(io, owner, charged, due)
 }
 
 /// What [`quota_charge_due_io`] would charge the file at `rec` once its
@@ -7578,10 +7757,18 @@ fn write_named_stream_unstamped_io<T: BlockIo + ?Sized>(
     // file that has a list already is written through it too, so its
     // streams in extension records are found and the list stays true.
     let rec = resolve_path_to_record_number_io(io, file_path)?;
-    if !stream_name.is_empty() && named_stream_takes_list_io(io, rec, stream_name, data)? {
+    let takes_list =
+        !stream_name.is_empty() && named_stream_takes_list_io(io, rec, stream_name, data.len())?;
+    if takes_list {
         validate_stream_name(stream_name)?;
         refuse_metafile_io(io, rec, &format!("write_named_stream {file_path}"))?;
+        check_named_stream_quota_io(io, rec, stream_name, data.len() as u64)?;
         return write_listed_named_stream_io(io, rec, stream_name, data);
+    }
+    if !stream_name.is_empty() {
+        validate_stream_name(stream_name)?;
+        refuse_metafile_io(io, rec, &format!("write_named_stream {file_path}"))?;
+        check_named_stream_quota_io(io, rec, stream_name, data.len() as u64)?;
     }
     match write_named_stream_resident_attempt_io(io, file_path, stream_name, data) {
         Ok(()) => Ok(()),
@@ -7629,7 +7816,7 @@ fn named_stream_takes_list_io<T: BlockIo + ?Sized>(
     io: &mut T,
     rec: u64,
     stream_name: &str,
-    data: &[u8],
+    data_len: usize,
 ) -> Result<bool, Error> {
     let (params, record) = read_mft_record_io(io, rec)?;
     if attr_io::find_attribute(&record, AttrType::AttributeList, None).is_some() {
@@ -7641,11 +7828,11 @@ fn named_stream_takes_list_io<T: BlockIo + ?Sized>(
     let room = allocated.saturating_sub(used) + existing.as_ref().map_or(0, |l| l.attr_length);
     let name_bytes = 2 * stream_name.encode_utf16().count();
     let align8 = crate::record_build::align8;
-    let resident = align8(align8(0x18 + name_bytes) + data.len());
+    let resident = align8(align8(0x18 + name_bytes) + data_len);
     if existing.as_ref().is_none_or(|l| l.is_resident) && room >= resident {
         return Ok(false);
     }
-    let clusters = (data.len() as u64).div_ceil(params.cluster_size).max(1);
+    let clusters = (data_len as u64).div_ceil(params.cluster_size).max(1);
     let bm = bitmap::locate_bitmap_io(io)?;
     let Some(lcn) = bitmap::find_free_run_io(io, &bm, clusters, params.mft_lcn)? else {
         return Ok(false);
