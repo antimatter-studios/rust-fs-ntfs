@@ -7663,6 +7663,10 @@ fn write_named_stream_resident_unstamped_io<T: BlockIo + ?Sized>(
     data: &[u8],
 ) -> Result<(), Error> {
     let stream_name = &stored_stream_name_io(io, file_path, stream_name)?;
+    if !stream_name.is_empty() {
+        let rec = resolve_path_to_record_number_io(io, file_path)?;
+        check_named_stream_quota_io(io, rec, stream_name, data.len() as u64)?;
+    }
     write_named_stream_resident_attempt_io(io, file_path, stream_name, data)
         .map_err(ResidentWriteError::into_error)
 }
