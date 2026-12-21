@@ -1478,6 +1478,10 @@ pub fn grow_nonresident_by_record_number_io<T: BlockIo + ?Sized>(
             "grow: new_size {new_size} not greater than current {current_len}"
         )));
     }
+    // Work out the charge the larger stream would cost before any cluster
+    // is allocated or the record changes, so an enforced hard limit or
+    // unchargeable owner refuses with the volume unchanged (#1586).
+    check_quota_recharge_io(io, record_number, Some(new_size))?;
 
     let mapping_offset = loc
         .non_resident_mapping_pairs_offset
