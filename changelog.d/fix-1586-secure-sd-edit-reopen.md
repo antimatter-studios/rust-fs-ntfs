@@ -8,6 +8,7 @@
 - **Named-stream writes preflight the quota hard limit** (#1586). With quota enforcement on, `write::write_named_stream_io` works out the charge the named `$DATA` stream's new size would incur before touching the stream or its record, wherever the record or its `$ATTRIBUTE_LIST` keeps it, and refuses with `NoSpace` leaving the file and `$Q` unchanged when it would take the owner past the hard limit.
 
 - **Quota usage records and clears when its owner passes the warning limit** (#1586). `write::quota_move_io` writes the current NT time into the owner's `$Q` exceeded time when usage goes past its warning limit, keeps that first time while usage stays over it, and clears it to zero when usage falls back to or below the warning limit.
+- **An unsupported owner `$Q` record version is refused** (#1586). `write::quota_move_io` and `write::plan_quota_owner_change_io` check the version of an owner's `$Q` record like the control entry's, refusing any version other than 2 naming it without writing.
 
 - **An edited security descriptor is written through `$Secure` and kept across a close/reopen** (#1586, #1661). `descriptor_edit::plan_io` reads a file's stored descriptor as Windows reads it, and `write_io` refuses a stale preview, adds the edited descriptor with `sds::add_io`, and points the file's security id at it. `rust-ntfs security-edit` plans and writes an edit from the command line. A refused, unsupported or stale edit leaves the volume unchanged; Windows grades the edited volume Clean with `chkdsk`.
 
