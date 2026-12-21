@@ -11535,6 +11535,50 @@ mod tests {
     }
 
     #[test]
+    fn an_unsupported_owner_quota_record_version_is_refused_without_writing() {
+        let mut dev = fresh_vol();
+        let root = u64::from(crate::mkfs::rec::ROOT);
+        update_mft_record_io(&mut dev, root, |record| {
+            let loc = attr_io::find_attribute(record, AttrType::StandardInformation, None)
+                .expect("root $STANDARD_INFORMATION");
+            let start = attr_io::resident_value_start(&loc).expect("resident");
+            record[start + SI_OWNER_ID..start + SI_OWNER_ID + 4]
+                .copy_from_slice(&0x100u32.to_le_bytes());
+            Ok(())
+        })
+        .unwrap();
+        let quota_rec = resolve_path_to_record_number_io(&mut dev, view_index::QUOTA_PATH).unwrap();
+        let control_key = QUOTA_CONTROL_OWNER.to_le_bytes();
+        let mut control =
+            view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &control_key)
+                .unwrap()
+                .unwrap();
+        control[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4]
+            .copy_from_slice(&QUOTA_FLAG_TRACKING_ENABLED.to_le_bytes());
+        view_index::put_io(
+            &mut dev,
+            quota_rec,
+            view_index::QUOTA_INDEX,
+            &control_key,
+            &control,
+        )
+        .unwrap();
+        create_file_io(&mut dev, "/", "first.bin").unwrap();
+        let owner_key = 0x100u32.to_le_bytes();
+        let mut q = view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key)
+            .unwrap()
+            .unwrap();
+        // A version this crate does not know how to charge and refund under.
+        q[0..4].copy_from_slice(&3u32.to_le_bytes());
+        view_index::put_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key, &q).unwrap();
+        let before = dev.snapshot();
+        let err = create_file_io(&mut dev, "/", "second.bin")
+            .expect_err("an unsupported owner $Q record version must be refused");
+        assert!(err.contains("version"), "{err}");
+        dev.assert_unchanged(&before, "refused create changed the volume");
+    }
+
+    #[test]
     fn a_named_stream_growing_past_an_enforced_hard_limit_is_refused_without_writing() {
         let mut dev = fresh_vol();
         let quota_rec = resolve_path_to_record_number_io(&mut dev, view_index::QUOTA_PATH).unwrap();
