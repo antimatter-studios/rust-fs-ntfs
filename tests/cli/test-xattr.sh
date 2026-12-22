@@ -62,7 +62,8 @@ command -v ntfscp >/dev/null 2>&1 || {
 }
 printf seed >"$SANDBOX/seed"
 ntfscp -N capability "$img" "$SANDBOX/seed" /plain >"$SANDBOX/setup" 2>&1
-check "ntfscp authored the capability stream ($(cat "$SANDBOX/setup"))" test $? -eq 0
+status=$?
+check "ntfscp authored the capability stream ($(cat "$SANDBOX/setup"))" test "$status" -eq 0
 copy_image "$img" "$SANDBOX/stream-before.img"
 fs.ntfs "$img" xattr /plain >"$SANDBOX/out" 2>"$SANDBOX/err"
 check "xattr listing with a named stream succeeds" test $? -eq 0
