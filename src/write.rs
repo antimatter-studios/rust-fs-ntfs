@@ -12058,6 +12058,87 @@ mod tests {
     }
 
     #[test]
+    fn a_new_owners_quota_entry_records_when_it_was_created() {
+        use crate::descriptor_edit::{plan, plan_io, write_io, Edit};
+        use crate::quota;
+
+        const NETWORK_SERVICE: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 20, 0, 0, 0];
+        const SYSTEM: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+        let mut dev = fresh_vol();
+        let quota_rec = resolve_path_to_record_number_io(&mut dev, view_index::QUOTA_PATH).unwrap();
+        let control_key = QUOTA_CONTROL_OWNER.to_le_bytes();
+        let mut control =
+            view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &control_key)
+                .unwrap()
+                .unwrap();
+        control[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4]
+            .copy_from_slice(&QUOTA_FLAG_TRACKING_ENABLED.to_le_bytes());
+        view_index::put_io(
+            &mut dev,
+            quota_rec,
+            view_index::QUOTA_INDEX,
+            &control_key,
+            &control,
+        )
+        .unwrap();
+        create_file_io(&mut dev, "/", "known.txt").unwrap();
+
+        // An owner change to a SID the volume does not map yet adds its
+        // $Q entry, as Windows does when a file's owner changes to a new
+        // SID (quota-new-owner.txt of the Windows run records the new
+        // owner's change time as when the entry was added).
+        let before = crate::record_build::nt_time_now();
+        let edit = plan_io(
+            &mut dev,
+            "/known.txt",
+            &[Edit::SetOwner(NETWORK_SERVICE.to_vec())],
+        )
+        .expect("plan setting the owner to NETWORK SERVICE");
+        write_io(&mut dev, "/known.txt", &edit).expect("write the owner change");
+        let after = crate::record_build::nt_time_now();
+        let tables = quota::tables_io(&mut dev).unwrap();
+        let changed = tables
+            .records
+            .iter()
+            .find(|(id, _)| *id == 0x101)
+            .expect("$Q holds the new owner id")
+            .1
+            .clone();
+        assert!(
+            (before..=after).contains(&changed.change_time),
+            "the new $Q entry's change time {} was not when it was created ({}..={})",
+            changed.change_time,
+            before,
+            after
+        );
+
+        // A create whose descriptor names a SID the volume does not map
+        // yet adds its $O and $Q entries with the same creation time.
+        let bytes = crate::sds::file_descriptor_io(&mut dev, "/").unwrap();
+        let edited = plan(&bytes, &[Edit::SetOwner(SYSTEM.to_vec())]).expect("plan the root owner");
+        let id = crate::sds::add_io(&mut dev, edited.after()).unwrap();
+        set_security_id_io(&mut dev, "/", id).unwrap();
+        let before = crate::record_build::nt_time_now();
+        create_file_io(&mut dev, "/", "new.txt").unwrap();
+        let after = crate::record_build::nt_time_now();
+        let tables = quota::tables_io(&mut dev).unwrap();
+        let created = tables
+            .records
+            .iter()
+            .find(|(id, _)| *id == 0x102)
+            .expect("$Q holds the created file's new owner")
+            .1
+            .clone();
+        assert!(
+            (before..=after).contains(&created.change_time),
+            "the created file's new owner change time {} was not when it was created ({}..={})",
+            created.change_time,
+            before,
+            after
+        );
+    }
+
+    #[test]
     fn a_refused_create_does_not_add_a_quota_owner_mapping() {
         use crate::descriptor_edit::{plan, Edit};
         use crate::quota;
