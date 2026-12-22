@@ -3680,6 +3680,34 @@ jobs:
           mv "$dir/jq-windows-amd64.exe" "$dir/jq.exe"
           "$dir/jq.exe" --version
           cygpath -w "$dir" >> "$GITHUB_PATH"
+      # tests/cli/test-docs.sh has man(1) find each installed page, and
+      # Windows has none: MSYS2's man-db is the same program. The wrapper
+      # hands it MANPATH as an argument, because Git Bash would rewrite the
+      # variable into Windows paths on the way.
+      - name: MSYS2 with man-db
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MSYS
+          install: man-db
+      - name: man, first on PATH
+        env:
+          MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          set -euo pipefail
+          dir="$(cygpath -u "$RUNNER_TEMP")/cli-test-tools"
+          man="$(cygpath -u "$MSYS2_ROOT")/usr/bin/man.exe"
+          test -x "$man"
+          mkdir -p "$dir"
+          {
+            echo '#!/usr/bin/env bash'
+            echo 'args=()'
+            echo '[ -z "${MANPATH:-}" ] || args=(-M "$MANPATH")'
+            echo 'unset MANPATH'
+            echo "MSYS_NO_PATHCONV=1 exec '$man' \"\${args[@]}\" \"\$@\""
+          } > "$dir/man"
+          chmod +x "$dir/man"
+          "$dir/man" --version
       # As the release builds them. package-cli.sh refuses a binary that
       # imports VCRUNTIME140.dll, so this job proves the flag removes it.
       - name: Build the tools
@@ -3782,6 +3810,34 @@ jobs:
           mv "$dir/jq-windows-arm64.exe" "$dir/jq.exe"
           "$dir/jq.exe" --version
           cygpath -w "$dir" >> "$GITHUB_PATH"
+      # tests/cli/test-docs.sh has man(1) find each installed page, and
+      # Windows has none: MSYS2's man-db is the same program. The wrapper
+      # hands it MANPATH as an argument, because Git Bash would rewrite the
+      # variable into Windows paths on the way.
+      - name: MSYS2 with man-db
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MSYS
+          install: man-db
+      - name: man, first on PATH
+        env:
+          MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          set -euo pipefail
+          dir="$(cygpath -u "$RUNNER_TEMP")/cli-test-tools"
+          man="$(cygpath -u "$MSYS2_ROOT")/usr/bin/man.exe"
+          test -x "$man"
+          mkdir -p "$dir"
+          {
+            echo '#!/usr/bin/env bash'
+            echo 'args=()'
+            echo '[ -z "${MANPATH:-}" ] || args=(-M "$MANPATH")'
+            echo 'unset MANPATH'
+            echo "MSYS_NO_PATHCONV=1 exec '$man' \"\${args[@]}\" \"\$@\""
+          } > "$dir/man"
+          chmod +x "$dir/man"
+          "$dir/man" --version
       # As the release builds them. package-cli.sh refuses a binary that
       # imports VCRUNTIME140.dll, so this job proves the flag removes it.
       - name: Build the tools
