@@ -1331,6 +1331,14 @@ jobs:
           set -euo pipefail
           cargo test --profile test-opt --locked --features ffi --lib c_abi_layout 2>&1 | tee c-abi-layout.log
           grep -q 'test result: ok. 2 passed' c-abi-layout.log
+      # fsck.ntfs knows its volume by another name on Windows too (#1668): a
+      # hard link has its own canonical path. The filter must run all three.
+      - name: fsck.ntfs refuses a hard link to the volume as the volume
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --profile test-opt --locked --features cli --bin rust-fs-ntfs a_hard_link_to_the_volume 2>&1 | tee fsck-hard-link.log
+          grep -q 'test result: ok. 3 passed' fsck-hard-link.log
       - name: Compare Windows descriptors and verify retained evidence
         shell: bash
         timeout-minutes: 10

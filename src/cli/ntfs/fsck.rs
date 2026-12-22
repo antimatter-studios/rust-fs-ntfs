@@ -1208,3 +1208,81 @@ fn file_name_link_finding(kind: &str, record: u64, parent: u64, name: &str) -> J
         ("repairable", Json::from(false)),
     ])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A volume and a hard link to it, which `fsck.ntfs ARGS` must refuse
+    /// with `code` and `why`, leaving the volume's bytes as they were. The
+    /// refusal comes before the volume is parsed, so any bytes serve.
+    fn a_hard_link_is_refused(stem: &str, args: &[&str], code: u8, why: &str) {
+        let volume = crate::test_scratch::temp_image_path(stem);
+        let link = format!("{volume}.link");
+        let bytes: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
+        std::fs::write(&volume, &bytes).unwrap();
+        std::fs::hard_link(&volume, &link).unwrap();
+
+        let args = args.iter().map(|arg| match *arg {
+            "VOLUME" => volume.as_str(),
+            "LINK" => link.as_str(),
+            other => other,
+        });
+        let matches = command()
+            .try_get_matches_from(std::iter::once("fsck.ntfs").chain(args))
+            .expect("the arguments parse");
+        let Err(refused) = run(&matches) else {
+            panic!("{stem}: a hard link to the volume was accepted");
+        };
+        assert!(
+            refused.message.contains(why),
+            "{stem}: refused, but not because it {why}: {}",
+            refused.message
+        );
+        assert_eq!(refused.code, code, "{}", refused.message);
+        assert_eq!(std::fs::read(&volume).unwrap(), bytes, "{stem}: volume");
+    }
+
+    #[test]
+    fn a_hard_link_to_the_volume_is_the_volume_for_plan() {
+        a_hard_link_is_refused(
+            "fsck_plan_hard_link",
+            &["--dry-run", "--plan", "LINK", "VOLUME"],
+            OPERATIONAL,
+            "is the volume itself",
+        );
+    }
+
+    #[test]
+    fn a_hard_link_to_the_volume_is_the_source_for_to() {
+        a_hard_link_is_refused(
+            "fsck_to_hard_link",
+            &["--apply", "no-plan", "--to", "LINK", "VOLUME"],
+            USAGE,
+            "is the source",
+        );
+    }
+
+    /// Off Unix every in-place repair is refused, whatever `--journal` names.
+    #[test]
+    fn a_hard_link_to_the_volume_is_refused_for_journal() {
+        a_hard_link_is_refused(
+            "fsck_journal_hard_link",
+            &[
+                "--apply",
+                "no-plan",
+                "--in-place",
+                "--resume",
+                "--journal",
+                "LINK",
+                "VOLUME",
+            ],
+            USAGE,
+            if cfg!(unix) {
+                "is the volume itself"
+            } else {
+                "supported on Unix only"
+            },
+        );
+    }
+}
