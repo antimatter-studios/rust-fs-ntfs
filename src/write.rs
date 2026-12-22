@@ -6441,6 +6441,31 @@ fn check_named_stream_delete_quota_io<T: BlockIo + ?Sized>(
     check_quota_recharge_due(io, owner, charged, due)
 }
 
+/// Refuse promoting the resident unnamed `$DATA` of the file at `rec` into
+/// `n_clusters` clusters when the charge it would incur cannot be moved in
+/// `$Q`, before any cluster is allocated or written, as
+/// [`check_quota_recharge_io`] does for writes.
+fn check_promote_quota_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    rec: u64,
+    record: &[u8],
+    record_size: u64,
+    cluster_size: u64,
+    n_clusters: u64,
+) -> Result<(), Error> {
+    let Some((owner, charged)) = quota_charge_of(record).filter(|&(o, c)| o != 0 && c != 0) else {
+        return Ok(());
+    };
+    let current = quota_charge_due_io(io, rec, record, record_size)?;
+    let allocated = n_clusters
+        .checked_mul(cluster_size)
+        .ok_or_else(|| Error::io("quota: promoted allocation overflows"))?;
+    let due = current
+        .checked_add(allocated)
+        .ok_or_else(|| Error::io("quota: charge overflows"))?;
+    check_quota_recharge_due(io, owner, charged, due)
+}
+
 /// What [`quota_charge_due_io`] would charge the file at `rec` once its
 /// unnamed stream holds `new_size` bytes, worked out with nothing written.
 fn quota_charge_due_after_unnamed_size_io<T: BlockIo + ?Sized>(
@@ -8426,6 +8451,14 @@ fn promote_resident_record_data_io<T: BlockIo + ?Sized>(
     // Allocate clusters for the new data.
     let new_size = new_data.len() as u64;
     let n_clusters = new_size.div_ceil(cluster_size).max(1);
+    check_promote_quota_io(
+        io,
+        rec,
+        &record,
+        params.file_record_size,
+        cluster_size,
+        n_clusters,
+    )?;
     let bm = crate::bitmap::locate_bitmap_io(io)?;
     let new_lcn = crate::bitmap::find_free_run_io(io, &bm, n_clusters, params.mft_lcn)?
         .ok_or_else(|| {
