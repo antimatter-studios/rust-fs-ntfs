@@ -10,7 +10,7 @@
 //! A listing and `chkdsk /scan` both pass a block holding a duplicated
 //! entry, which is the shape #514 found on `open-at-checkpoint`, so the
 //! blocks are compared directly and every entry of a differing one is
-//! printed.
+//! printed, the entry and field of each difference first (#1672).
 //!
 //! The node's allocated size is at INDEX_HEADER + 0x08, or INDX + 0x20:
 //! <https://flatcap.github.io/linux-ntfs/ntfs/concepts/node_header.html>

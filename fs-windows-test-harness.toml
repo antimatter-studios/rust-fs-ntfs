@@ -623,7 +623,7 @@ expect_exit = 0
 # to the host: every index block the replay's undo writes must match the
 # same block after an uninterrupted replay of the untouched capture, fixups
 # undone, update sequence number blanked, LSN ignored (#756). Prints the
-# offsets and entries of each block that differs.
+# entry and field that differ in each such block, its bytes and its entries.
 host = "host"
 command = "bash scripts/cli-oracle.sh undo-index-compare {image_dir}/{run_id}/{scenario.image} {step.snapshot}"
 expect_exit = 0
