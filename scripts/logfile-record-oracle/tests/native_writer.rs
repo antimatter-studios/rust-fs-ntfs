@@ -22,15 +22,25 @@ use sha2::{Digest, Sha256};
 const CAPTURE: &str = "test-disks/windows-interrupted-logfile-1.bin.gz";
 const CAPTURE_SHA256: &str = "e6a36b92ace6fa15378af53d9239b1df0aacdf931e4c721d10ce287259d638eb";
 
+/// A Windows log that has wrapped: its records run on from the log's last
+/// page to its first ones, and end at 0x37000, with the NTFS client's oldest
+/// LSN still ahead of them, at 0x1f3a88.
+const WRAPPED: &str = "test-disks/logfile-checkpoint-4.logfile.gz";
+const WRAPPED_SHA256: &str = "dc211e05cbc08be366188e994e59858928cd69a90f3adc170e8f996cd48ffe40";
+
 fn capture() -> Vec<u8> {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../").to_owned() + CAPTURE;
+    windows_log(CAPTURE, CAPTURE_SHA256)
+}
+
+fn windows_log(name: &str, sha: &str) -> Vec<u8> {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../").to_owned() + name;
     let out = Command::new("gzip")
         .arg("-dc")
         .arg(&path)
         .output()
         .expect("install gzip to read the immutable Windows capture");
     assert!(out.status.success(), "gzip -dc {path}: {:?}", out.stderr);
-    assert_eq!(format!("{:x}", Sha256::digest(&out.stdout)), CAPTURE_SHA256);
+    assert_eq!(format!("{:x}", Sha256::digest(&out.stdout)), sha);
     out.stdout
 }
 
@@ -270,4 +280,110 @@ fn the_independent_decoder_reads_a_native_rollback_as_update_compensation_forget
         f.previous_lsn, j.compensation,
         "the forget follows the compensation"
     );
+}
+
+/// The records Windows' NTFS client still needs, as the independent decoder
+/// reads them: from the oldest LSN the newest restart area names for the
+/// client, sorted by LSN. `offset` is where a record was read, and the last
+/// page's tail copy gives way to the page itself, so it is left out.
+fn needed(log: &[u8], oldest: u64) -> Vec<LogRecord> {
+    let mut v: Vec<_> = ntfslog::parse(log)
+        .records
+        .into_iter()
+        .filter(|r| r.lsn >= oldest)
+        .map(|r| LogRecord { offset: 0, ..r })
+        .collect();
+    v.sort_by_key(|r| r.lsn);
+    v.dedup();
+    v
+}
+
+/// The first record in `was` that `log` no longer holds as it was.
+fn lost(was: &[LogRecord], log: &[u8], oldest: u64) -> Option<u64> {
+    let now = needed(log, oldest);
+    was.iter().find(|r| !now.contains(r)).map(|r| r.lsn)
+}
+
+fn oldest_lsn(log: &[u8]) -> u64 {
+    ntfslog::parse(log)
+        .restart()
+        .and_then(|r| r.area.clients.iter().find(|c| c.name == "NTFS"))
+        .expect("fixture blocker: no NTFS client in the capture's restart area")
+        .oldest_lsn
+}
+
+fn sized(bytes: usize) -> ResidentUpdate {
+    ResidentUpdate {
+        redo: vec![0x11; bytes],
+        undo: vec![0x22; bytes],
+        ..update()
+    }
+}
+
+#[test]
+fn a_full_log_refuses_the_append_and_keeps_every_record_windows_needs() {
+    let mut log = windows_log(WRAPPED, WRAPPED_SHA256);
+    let oldest = oldest_lsn(&log);
+    let was = needed(&log, oldest);
+    assert_eq!(was.first().map(|r| r.lsn), Some(oldest));
+    let mut last = 0;
+    // Large changes while they fit, then smaller ones into what is left.
+    for bytes in [30_000, 3_000, 8] {
+        let refusal = loop {
+            let before = log.clone();
+            match append_resident_update(&mut log, &sized(bytes)) {
+                Ok(j) => last = j.forget,
+                Err(e) => {
+                    assert!(log == before, "a refused append changed the log");
+                    break e;
+                }
+            }
+            if let Some(lsn) = lost(&was, &log, oldest) {
+                panic!(
+                    "the append ending at LSN {last:#x} was accepted and overwrote Windows' \
+                     record {lsn:#x}, which the NTFS client needs from LSN {oldest:#x} on"
+                );
+            }
+        };
+        assert!(
+            refusal.to_string().contains("the log is full"),
+            "refused for another reason than room: {refusal}"
+        );
+    }
+    // The room was used, not refused early: the last record accepted ends
+    // within two log pages of the page the oldest needed record is on.
+    let new = ntfslog::parse(&log);
+    let at = |lsn| only(&new.records, lsn, "record").offset;
+    let (end, start) = (at(last), at(oldest));
+    assert!(
+        end < start && start - end < 3 * 0x1000,
+        "the last append is at {end:#x}, the oldest needed record at {start:#x}"
+    );
+}
+
+#[test]
+fn an_accepted_append_had_room_to_be_rolled_back() {
+    let mut log = windows_log(WRAPPED, WRAPPED_SHA256);
+    let oldest = oldest_lsn(&log);
+    let was = needed(&log, oldest);
+    let mut accepted = 0;
+    for bytes in [30_000, 3_000, 8] {
+        loop {
+            let mut rolled_back = log.clone();
+            if append_resident_update(&mut log, &sized(bytes)).is_err() {
+                break;
+            }
+            accepted += 1;
+            append_abandoned_resident_update(&mut rolled_back, &sized(bytes)).unwrap_or_else(|e| {
+                panic!("append {accepted} was accepted, and its rollback has no room: {e}")
+            });
+            if let Some(lsn) = lost(&was, &rolled_back, oldest) {
+                panic!(
+                    "the rollback of append {accepted} overwrote Windows' record {lsn:#x}, \
+                     which the NTFS client needs from LSN {oldest:#x} on"
+                );
+            }
+        }
+    }
+    assert!(accepted > 0, "no append was accepted");
 }
