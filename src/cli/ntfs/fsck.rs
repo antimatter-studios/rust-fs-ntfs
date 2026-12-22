@@ -963,13 +963,18 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Whether `a` and `b` name the same existing file, by canonical path.
+/// Whether `a` and `b` name the same existing file: on Windows the same
+/// volume serial number and file index, so a hard link to the source is
+/// caught as on Unix (#1668). Where the files cannot be opened to read
+/// them, by canonical path.
 #[cfg(not(unix))]
 fn same_file(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
+    same_file::is_same_file(a, b).unwrap_or_else(|_| {
+        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    })
 }
 
 /// A dry run's plan as JSON: each unit's writes, by offset, length and the

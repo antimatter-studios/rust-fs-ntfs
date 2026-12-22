@@ -839,6 +839,7 @@ dependencies = [
  "log",
  "ntfs",
  "rust-fs-core",
+ "same-file",
  "saphyr",
  "serde",
  "serde_json",
