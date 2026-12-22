@@ -185,12 +185,19 @@ are documented there.
 Release highlights in reverse chronological order. See [CHANGELOG.md](CHANGELOG.md)
 for the complete release history.
 
+### 2026-12-22 — 0.13.0
+
+- The release attaches the command-line tools for Windows, on x86_64 and
+  arm64, as zips.
+- The C ABI is behind an `ffi` feature, off by default: a consumer of the
+  static library or `include/fs_ntfs.h` builds with `--features ffi`.
+
 ### 2026-12-18 — 0.12.0
 
 - A directory can move into another directory, keeping its record and
   children; a move into itself or below itself is refused.
 - The release attaches linux-arm64 command-line tarballs beside
-  darwin-arm64 and linux-x86_64, and the Windows zips.
+  darwin-arm64 and linux-x86_64.
 
 ### 2026-12-16 — 0.11.0
 
@@ -490,7 +497,7 @@ Plain `mkdir` still needs PATH's parent to exist.
 Reports are JSON on stdout (`--text` for people); a failure is
 `{"error": "...", "code": N}` on stderr, `N` being the exit status. A
 release attaches `rust-fs-ntfs-<version>-<platform>.tar.gz` for macOS arm64
-and Linux x86_64, laid out as an install prefix (`bin/`,
+and Linux x86_64 and arm64, and a `.zip` for Windows x86_64 and arm64, laid out as an install prefix (`bin/`,
 `share/man`, the zsh, bash and fish completions, `share/rust-fs-ntfs/CAVEATS`,
 the licences).
 
