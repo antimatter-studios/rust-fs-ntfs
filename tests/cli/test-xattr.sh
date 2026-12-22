@@ -53,4 +53,34 @@ check "xattr honors the device offset" test $? -eq 0
 jq_check "offset listing is empty" '. == []' "$SANDBOX/out"
 check "all reads and refusals preserve the image" cmp -s "$img" "$SANDBOX/before.img"
 check "offset reads preserve the disk" cmp -s "$SANDBOX/disk.img" "$SANDBOX/disk-before.img"
+
+# ntfs-3g presents NTFS named streams as user.* xattrs, and the checker contract
+# says the one stream is the operand for both verb families.
+command -v ntfscp >/dev/null 2>&1 || {
+    fail "ntfscp missing: install ntfs-3g"
+    finish
+}
+printf seed >"$SANDBOX/seed"
+ntfscp -N capability "$img" "$SANDBOX/seed" /plain >"$SANDBOX/setup" 2>&1
+check "ntfscp authored the capability stream ($(cat "$SANDBOX/setup"))" test $? -eq 0
+copy_image "$img" "$SANDBOX/stream-before.img"
+fs.ntfs "$img" xattr /plain >"$SANDBOX/out" 2>"$SANDBOX/err"
+check "xattr listing with a named stream succeeds" test $? -eq 0
+check "stream listing has no stderr" test ! -s "$SANDBOX/err"
+jq_check "named stream is listed as user.capability with its size" \
+    '[.[] | select(.name == "user.capability" and .size == 4)] | length == 1' "$SANDBOX/out"
+fs.ntfs "$img" xattr /plain user.capability >"$SANDBOX/out" 2>"$SANDBOX/err"
+check "xattr reads the named stream as user.capability" test $? -eq 0
+check "stream read writes the stream bytes" cmp -s "$SANDBOX/seed" "$SANDBOX/out"
+check "stream read has no stderr" test ! -s "$SANDBOX/err"
+fs.ntfs "$img" xattr /plain user.capability -o "$SANDBOX/dest" >"$SANDBOX/out" 2>"$SANDBOX/err"
+check "stream -o succeeds" test $? -eq 0
+check "stream -o writes the stream bytes" cmp -s "$SANDBOX/seed" "$SANDBOX/dest"
+check "stream -o emits no stdout" test ! -s "$SANDBOX/out"
+check "stream -o leaves no partial file" test ! -e "$SANDBOX/dest.partial"
+fs.ntfs "$img" xattr /plain user.absent >"$SANDBOX/out" 2>"$SANDBOX/err"
+check "missing user.* xattr fails" test $? -eq 1
+jq_check "missing user.* xattr is not found, with no not_found kind" \
+    '.code == 1 and .kind == null and (.error|contains("not found"))' "$SANDBOX/err"
+check "all stream reads preserve the image" cmp -s "$img" "$SANDBOX/stream-before.img"
 finish
