@@ -4888,6 +4888,8 @@ pub(crate) const QUOTA_FLAG_TRACKING_ENABLED: u32 = 0x10;
 /// In a `$Q` entry's data: its flags, and the bytes its owner is charged.
 pub(crate) const QUOTA_DATA_FLAGS: usize = 0x04;
 pub(crate) const QUOTA_DATA_BYTES_USED: usize = 0x08;
+/// In a `$Q` entry's data: when the entry was created or changed.
+pub(crate) const QUOTA_DATA_CHANGE_TIME: usize = 0x10;
 /// In a `$Q` entry's data: its owner's warning limit, in bytes.
 pub(crate) const QUOTA_DATA_WARNING_LIMIT: usize = 0x18;
 /// In a `$Q` entry's data: its owner's hard limit, in bytes.
@@ -5150,7 +5152,11 @@ fn quota_charge_for_create_io<T: BlockIo + ?Sized>(
     let mut q = control[..0x30].to_vec();
     q[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4].copy_from_slice(&1u32.to_le_bytes());
     q[QUOTA_DATA_BYTES_USED..QUOTA_DATA_BYTES_USED + 8].copy_from_slice(&0u64.to_le_bytes());
-    q[0x10..0x18].copy_from_slice(&0u64.to_le_bytes());
+    // Windows stamps a new owner's $Q entry with when it was added
+    // (quota-new-owner.txt of the Windows run: both new owners carry the
+    // time the entry was created).
+    q[QUOTA_DATA_CHANGE_TIME..QUOTA_DATA_CHANGE_TIME + 8]
+        .copy_from_slice(&crate::record_build::nt_time_now().to_le_bytes());
     q[0x28..0x30].copy_from_slice(&0u64.to_le_bytes());
     q.extend_from_slice(&owner_sid);
     let o_data = owner.to_le_bytes();
@@ -5386,7 +5392,11 @@ pub(crate) fn plan_quota_owner_change_io<T: BlockIo + ?Sized>(
         let mut q = control[..0x30].to_vec();
         q[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4].copy_from_slice(&1u32.to_le_bytes());
         q[QUOTA_DATA_BYTES_USED..QUOTA_DATA_BYTES_USED + 8].copy_from_slice(&0u64.to_le_bytes());
-        q[0x10..0x18].copy_from_slice(&0u64.to_le_bytes());
+        // Windows stamps a new owner's $Q entry with when it was added
+        // (quota-new-owner.txt of the Windows run: both new owners carry the
+        // time the entry was created).
+        q[QUOTA_DATA_CHANGE_TIME..QUOTA_DATA_CHANGE_TIME + 8]
+            .copy_from_slice(&crate::record_build::nt_time_now().to_le_bytes());
         q[0x28..0x30].copy_from_slice(&0u64.to_le_bytes());
         q.extend_from_slice(new_owner_sid);
         let o_data = owner.to_le_bytes();
