@@ -3658,7 +3658,7 @@ jobs:
           set -euo pipefail
           pin() { sed -n "s/^  $1: *//p" chores.yml | tr -d '\r'; }
           git init --quiet ../rust-fs-core
-          git -C ../rust-fs-core remote add origin "$(pin FS_CORE_URL)"
+          git -C ../rust-fs-core remote add origin https://github.com/antimatter-studios/rust-fs-core.git
           git -C ../rust-fs-core fetch --quiet --depth 1 origin "$(pin FS_CORE_REF)"
           git -C ../rust-fs-core checkout --quiet FETCH_HEAD
           echo "rust-fs-core at $(pin FS_CORE_REF) ($(git -C ../rust-fs-core rev-parse --short HEAD))"
@@ -3760,7 +3760,7 @@ jobs:
           set -euo pipefail
           pin() { sed -n "s/^  $1: *//p" chores.yml | tr -d '\r'; }
           git init --quiet ../rust-fs-core
-          git -C ../rust-fs-core remote add origin "$(pin FS_CORE_URL)"
+          git -C ../rust-fs-core remote add origin https://github.com/antimatter-studios/rust-fs-core.git
           git -C ../rust-fs-core fetch --quiet --depth 1 origin "$(pin FS_CORE_REF)"
           git -C ../rust-fs-core checkout --quiet FETCH_HEAD
           echo "rust-fs-core at $(pin FS_CORE_REF) ($(git -C ../rust-fs-core rev-parse --short HEAD))"
