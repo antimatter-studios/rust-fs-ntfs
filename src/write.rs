@@ -6414,6 +6414,33 @@ fn check_named_stream_quota_io<T: BlockIo + ?Sized>(
     check_quota_recharge_due(io, owner, charged, due)
 }
 
+/// Refuse deleting `stream_name` when the charge it gives back cannot be
+/// moved in `$Q`, before the stream, its clusters or its file change, as
+/// [`check_quota_recharge_io`] does for writes.
+fn check_named_stream_delete_quota_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    rec: u64,
+    stream_name: &str,
+) -> Result<(), Error> {
+    let (params, record) = read_mft_record_io(io, rec)?;
+    let Some((owner, charged)) = quota_charge_of(&record).filter(|&(o, c)| o != 0 && c != 0) else {
+        return Ok(());
+    };
+    let state = named_stream_charge_io(io, rec, &record, stream_name)?;
+    if !state.exists {
+        return Ok(());
+    }
+    let stream_charge = params
+        .file_record_size
+        .checked_add(state.allocated)
+        .ok_or_else(|| Error::io("quota: charge overflows"))?;
+    let current = quota_charge_due_io(io, rec, &record, params.file_record_size)?;
+    let due = current
+        .checked_sub(stream_charge)
+        .ok_or_else(|| Error::io("quota: charge underflows"))?;
+    check_quota_recharge_due(io, owner, charged, due)
+}
+
 /// What [`quota_charge_due_io`] would charge the file at `rec` once its
 /// unnamed stream holds `new_size` bytes, worked out with nothing written.
 fn quota_charge_due_after_unnamed_size_io<T: BlockIo + ?Sized>(
@@ -8229,6 +8256,7 @@ fn delete_named_stream_unstamped_io<T: BlockIo + ?Sized>(
     let stream_name = &stored_stream_name_io(io, file_path, stream_name)?;
     let rec = resolve_path_to_record_number_io(io, file_path)?;
     refuse_metafile_io(io, rec, &format!("delete_named_stream {file_path}"))?;
+    check_named_stream_delete_quota_io(io, rec, stream_name)?;
 
     // A NON-RESIDENT STREAM OWNS CLUSTERS, and removing the attribute
     // was the whole of the delete -- so the last reference to those
