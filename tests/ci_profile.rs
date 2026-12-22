@@ -921,7 +921,11 @@ fn ci_ok_covers_every_gating_job_and_preserves_windows_filter() {
             "validate-mkfs-windows-gate",
             "ci-ok-gate",
             "are-dependency-updated",
-            "are-dependency-updated-gate"
+            "are-dependency-updated-gate",
+            "cli-windows-x86_64-gate",
+            "cli-windows-x86_64",
+            "cli-windows-arm64-gate",
+            "cli-windows-arm64"
         ]
     );
     assert_eq!(
