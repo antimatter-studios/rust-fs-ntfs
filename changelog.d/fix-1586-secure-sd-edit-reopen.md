@@ -37,3 +37,5 @@ otherwise.
 - **A created object inherits its parent's ACEs** (#1586). `access_check::created_descriptor` builds a new file's or directory's descriptor from its parent's inheritable ACEs: object and container flags propagate by kind, effective inherited ACEs map generic rights and replace CREATOR OWNER and CREATOR GROUP, and a creator descriptor's protected DACL or SACL keeps the parent's ACEs out.
 
 - **A mounted child inherits its parent's inheritable ACEs** (#1586). `write::create_file_io` and `write::mkdir_io` derive a new file's or directory's descriptor with `access_check::created_descriptor` when the parent has inheritable DACL or SACL ACEs, add it through `sds::add_io` and point the new record's security id at it; a parent with nothing inheritable keeps its validated security id.
+
+- **A new owner's quota entry records when it was created** (#1586). `write::quota_charge_for_create_io` and `write::plan_quota_owner_change_io` stamp a new owner's `$Q` entry with the current NT time in its change time, as Windows does when its create or owner change adds the `$O`/`$Q` mapping.
