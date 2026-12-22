@@ -12040,6 +12040,44 @@ mod tests {
     }
 
     #[test]
+    fn deleting_a_named_stream_refuses_an_undercharged_owner_without_writing() {
+        let mut dev = fresh_vol();
+        let quota_rec = resolve_path_to_record_number_io(&mut dev, view_index::QUOTA_PATH).unwrap();
+        let control_key = QUOTA_CONTROL_OWNER.to_le_bytes();
+        let mut control =
+            view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &control_key)
+                .unwrap()
+                .unwrap();
+        control[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4]
+            .copy_from_slice(&QUOTA_FLAG_TRACKING_ENABLED.to_le_bytes());
+        view_index::put_io(
+            &mut dev,
+            quota_rec,
+            view_index::QUOTA_INDEX,
+            &control_key,
+            &control,
+        )
+        .unwrap();
+        create_file_io(&mut dev, "/", "charged.bin").unwrap();
+        write_named_stream_io(&mut dev, "/charged.bin", "s1", &[0x5Au8; 8192]).unwrap();
+        // Leave Administrators (owner 0x100) charged less than the file.
+        let owner_key = 0x100u32.to_le_bytes();
+        let mut q = view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key)
+            .unwrap()
+            .unwrap();
+        q[QUOTA_DATA_BYTES_USED..QUOTA_DATA_BYTES_USED + 8].copy_from_slice(&0u64.to_le_bytes());
+        view_index::put_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key, &q).unwrap();
+        let before = dev.snapshot();
+        let err = delete_named_stream_io(&mut dev, "/charged.bin", "s1")
+            .expect_err("an undercharged owner must refuse the delete");
+        assert!(
+            err.contains("less than"),
+            "an undercharged owner is refused: {err}"
+        );
+        dev.assert_unchanged(&before, "refused named stream delete changed the volume");
+    }
+
+    #[test]
     fn a_created_file_is_charged_to_its_descriptors_owner_sid_and_new_owners_are_indexed() {
         use crate::descriptor_edit::{plan_io, write_io, Edit};
         use crate::quota::{self, QuotaRecord};
