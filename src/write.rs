@@ -4897,6 +4897,9 @@ pub(crate) const QUOTA_DATA_HARD_LIMIT: usize = 0x20;
 /// In a `$Q` entry's data: when it went past its warning limit.
 pub(crate) const QUOTA_DATA_EXCEEDED_TIME: usize = 0x28;
 
+/// In a `$Q` owner entry's flags: usage is past the owner's warning limit.
+pub(crate) const QUOTA_FLAG_LIMIT_REACHED: u32 = 0x2;
+
 /// The owner a record is charged to and what it is charged, from its
 /// `$STANDARD_INFORMATION`; `None` for the 48-byte form, which has no quota
 /// fields.
@@ -5030,7 +5033,8 @@ fn quota_move_io<T: BlockIo + ?Sized>(
         }
     }
     let warning_limit = field(&data, QUOTA_DATA_WARNING_LIMIT, 8)?;
-    let exceeded = if left > warning_limit {
+    let over_warning = left > warning_limit;
+    let exceeded = if over_warning {
         let recorded = field(&data, QUOTA_DATA_EXCEEDED_TIME, 8)?;
         if recorded == 0 {
             crate::record_build::nt_time_now()
@@ -5040,6 +5044,13 @@ fn quota_move_io<T: BlockIo + ?Sized>(
     } else {
         0
     };
+    let mut flags = field(&data, QUOTA_DATA_FLAGS, 4)? as u32;
+    if over_warning {
+        flags |= QUOTA_FLAG_LIMIT_REACHED;
+    } else {
+        flags &= !QUOTA_FLAG_LIMIT_REACHED;
+    }
+    data[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4].copy_from_slice(&flags.to_le_bytes());
     data[QUOTA_DATA_EXCEEDED_TIME..QUOTA_DATA_EXCEEDED_TIME + 8]
         .copy_from_slice(&exceeded.to_le_bytes());
     data[QUOTA_DATA_BYTES_USED..QUOTA_DATA_BYTES_USED + 8].copy_from_slice(&left.to_le_bytes());
