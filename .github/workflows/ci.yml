@@ -3689,7 +3689,15 @@ jobs:
         uses: msys2/setup-msys2@v2
         with:
           msystem: MSYS
-          install: man-db
+      # The keyring first: on the self-hosted Windows runner a fresh MSYS2
+      # comes up without one, and pacman then rejects every database.
+      - name: man-db, from MSYS2's signed packages
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          pacman-key --init
+          pacman-key --populate msys2
+          pacman --noconfirm -Sy --needed man-db
       - name: man, first on PATH
         env:
           MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
@@ -3819,7 +3827,15 @@ jobs:
         uses: msys2/setup-msys2@v2
         with:
           msystem: MSYS
-          install: man-db
+      # The keyring first: on the self-hosted Windows runner a fresh MSYS2
+      # comes up without one, and pacman then rejects every database.
+      - name: man-db, from MSYS2's signed packages
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          pacman-key --init
+          pacman-key --populate msys2
+          pacman --noconfirm -Sy --needed man-db
       - name: man, first on PATH
         env:
           MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
