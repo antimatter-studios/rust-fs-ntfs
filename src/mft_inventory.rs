@@ -131,7 +131,9 @@ fn decode_file_name(attr: &[u8]) -> Option<InventoryLink> {
     let namespace = *value.get(0x41)?;
     let name = value
         .get(0x42..0x42 + 2 * units)?
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
     Some(InventoryLink {
