@@ -408,7 +408,10 @@ pub(crate) struct Log<'a> {
     pub(crate) data_offset: usize,
     /// The first page of the record area: where the log continues when it
     /// wraps past its end, its sequence number one higher.
-    first_page: usize,
+    pub(crate) first_page: usize,
+    /// The oldest LSN the newest restart area's client still needs, when a
+    /// client has the log open.
+    pub(crate) oldest: Option<u64>,
     /// Home page offset -> (last LSN, whether this copy sits at that
     /// offset, page with fixups undone), one per valid copy: the page
     /// itself and any tail copy of it.
@@ -557,6 +560,8 @@ struct Restart {
     major: i16,
     /// The in-use client's restart LSN: its last checkpoint.
     checkpoint: Option<u64>,
+    /// The oldest LSN that client still needs.
+    oldest: Option<u64>,
 }
 
 /// The record page at `at`, its fixups undone, and its last LSN; `None`
@@ -584,14 +589,17 @@ fn restart(source: &LogSource<'_>, at: usize, sps: usize) -> Result<Restart, Err
     let ra = u16_at(&page, 0x18)? as usize;
     let clients = u16_at(&page, ra + 0x08)?;
     let in_use = u16_at(&page, ra + 0x0C)?;
-    let checkpoint = if in_use == 0xFFFF {
-        None
+    let (oldest, checkpoint) = if in_use == 0xFFFF {
+        (None, None)
     } else {
         if in_use >= clients {
             return Err(refuse(format!("in-use client {in_use} of {clients}")));
         }
         let client = ra + u16_at(&page, ra + 0x16)? as usize + in_use as usize * 0xA0;
-        Some(u64_at(&page, client + 0x08)?)
+        (
+            Some(u64_at(&page, client)?),
+            Some(u64_at(&page, client + 0x08)?),
+        )
     };
     Ok(Restart {
         current_lsn: u64_at(&page, ra)?,
@@ -601,6 +609,7 @@ fn restart(source: &LogSource<'_>, at: usize, sps: usize) -> Result<Restart, Err
         file_size: u64_at(&page, ra + 0x18)?,
         major: u16_at(&page, 0x1C)? as i16,
         checkpoint,
+        oldest,
     })
 }
 
@@ -751,6 +760,7 @@ pub(crate) fn read_log_from(source: LogSource<'_>) -> Result<(Log<'_>, Option<u6
         seq_bits: ra.seq_bits,
         data_offset: ra.data_offset,
         first_page: 0,
+        oldest: ra.oldest,
         copies: HashMap::new(),
         newest: 0,
     };

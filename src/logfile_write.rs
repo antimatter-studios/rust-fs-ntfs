@@ -61,6 +61,22 @@
 //!   bytes; Windows wrote none for an `UpdateResidentValue` there, so that
 //!   one follows the rule the six share.
 //!
+//! # Room is reserved before anything is written
+//!
+//! The log is circular: past the end of a log that has wrapped lie the
+//! oldest records a restart still needs. Before it writes, an append
+//! reserves room for its change **and for rolling it back** -- the
+//! compensation and the forget after it -- short of the page holding the
+//! oldest LSN the NTFS client needs, as the newest restart area names it.
+//! Without that room the append is refused as a full log, and the log is
+//! left as it was. The older restart area's oldest LSN is not protected:
+//! Windows overwrites it too (`test-disks/logfile-checkpoint-4`, whose page
+//! at 0x1f6000 holds a later pass than the LSN `0x2beda7` its older area
+//! names there).
+//!
+//! Room to roll back other transactions still open in the log, and to write
+//! the next checkpoint, is not reserved yet (#1587).
+//!
 //! # What is not written yet, and refused (#581)
 //!
 //! * A log that is not LFS 2.x. Windows leaves a cleanly dismounted
@@ -421,11 +437,12 @@ fn table(l: &Log<'_>, lsn: u64, op: u16) -> Result<Vec<(usize, Vec<u8>)>, Error>
 /// What a restart would know at the end of the log: the open attributes,
 /// by their offset in the open attribute table, as (type, file record);
 /// the transactions not forgotten; the client id the log's records carry;
-/// and the LSN after the last record.
+/// the LSN analysis starts from; and the LSN after the last record.
 struct Analysis {
     open: BTreeMap<u16, (u32, u64)>,
     transactions: BTreeSet<u32>,
     client: [u8; 4],
+    start: u64,
     after: u64,
 }
 
@@ -511,8 +528,38 @@ fn analyse(l: &Log<'_>, checkpoint: u64) -> Result<Analysis, Error> {
         open,
         transactions,
         client,
+        start,
         after,
     })
+}
+
+/// Refuse `pieces`, all in the pass of the log `lsn` is in, when one lies on
+/// or past the page of `oldest`, the oldest record a restart needs, a whole
+/// record area further on.
+fn reserve(
+    l: &Log<'_>,
+    log_len: usize,
+    lsn: u64,
+    oldest: u64,
+    pieces: &[Piece],
+) -> Result<(), Error> {
+    let area = (log_len - l.first_page) as u64;
+    let page = |wrap: u64, at: usize| -> Result<u64, Error> {
+        let within = at
+            .checked_sub(l.first_page)
+            .ok_or_else(|| unwritten(format!("log offset {at:#x} is before the record pages")))?;
+        Ok(wrap * area + (within - within % l.log_page) as u64)
+    };
+    let limit = page(l.wrap(oldest), l.offset(oldest))? + area;
+    for piece in pieces {
+        if page(l.wrap(lsn), piece.home)? >= limit {
+            return Err(unwritten(format!(
+                "the log is full: the change and its rollback would overwrite LSN {oldest:#x}, \
+                 which a restart still needs, and the checkpoint that frees it is not written yet"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// One piece of a record on one log page: the page's offset in the log,
@@ -652,12 +699,19 @@ fn append(
         let first = update_resident_value(a.after, 0, a.client, transaction, target, update)?;
         let (pieces, mut next) = place(&l, log.len(), a.after, first.len())?;
         records.push((a.after, first, pieces));
+        // Room for the change and for rolling it back, whichever is asked
+        // for: a change the log cannot take back is not recorded.
+        let oldest = l.oldest.map_or(a.start, |lsn| lsn.min(a.start));
+        let clr = compensation(next, a.after, &records[0].1)?;
+        let (clr_pieces, after_clr) = place(&l, log.len(), next, clr.len())?;
+        let end = forget_transaction(after_clr, next, a.client, transaction).len();
+        let (end_pieces, _) = place(&l, log.len(), after_clr, end)?;
+        for pieces in [&records[0].2, &clr_pieces, &end_pieces] {
+            reserve(&l, log.len(), a.after, oldest, pieces)?;
+        }
         if abandon {
-            let (previous, original, _) = &records[0];
-            let clr = compensation(next, *previous, original)?;
-            let (pieces, after) = place(&l, log.len(), next, clr.len())?;
-            records.push((next, clr, pieces));
-            next = after;
+            records.push((next, clr, clr_pieces));
+            next = after_clr;
         }
         let previous = records.last().expect("the update is recorded").0;
         let forget = forget_transaction(next, previous, a.client, transaction);

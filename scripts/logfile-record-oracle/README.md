@@ -348,3 +348,8 @@ The same file also has the decoder read a native record that continues on
 later pages: one 6000-byte update, and ordinary appends repeated until one
 runs across a page boundary. Each is read whole, flagged as spanning pages,
 with the redo/undo bytes asked for and no added decoding problem.
+
+Two tests fill Windows capture `logfile-checkpoint-4`, whose log has wrapped,
+until the writer refuses for want of room. After every append the decoder
+reads each record from the NTFS client's oldest LSN on as Windows wrote it,
+and every accepted change could also have been rolled back in the same room.
