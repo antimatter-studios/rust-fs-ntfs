@@ -1,0 +1,11 @@
+# Every text file is checked out with LF line endings, on Windows too.
+#
+# bash runs these scripts and the tests read these manifests.
+# Git for Windows checks out with CRLF by
+# default, and the first Windows run of the CLI suite (51080582189) read a
+# manifest whose every checksum then ended in a carriage return.
+* text=auto eol=lf
+
+# Images and fuzz corpora are bytes, never text.
+*.bin binary
+*.img binary

@@ -49,17 +49,33 @@ check "offset enumeration leaves the whole disk unchanged" cmp -s "$SANDBOX/disk
 
 # ntfscp supplies streams independently of this driver's writer. The Windows
 # oracle tier separately compares reads with Get-Content -Stream captures.
-command -v ntfscp >/dev/null 2>&1 || {
-    fail "ntfscp missing: install ntfs-3g (apt-get install ntfs-3g)"
+# ntfs-3g has no Windows build: there Windows' own driver writes them.
+on_windows=false
+if command -v cygpath >/dev/null 2>&1; then on_windows=true; fi
+author=ntfscp
+if $on_windows; then author=pwsh; fi
+command -v "$author" >/dev/null 2>&1 || {
+    fail "$author missing: install ntfs-3g (apt-get install ntfs-3g), or PowerShell 7 on Windows"
     finish
 }
 printf 'named\000bytes\377' >"$SANDBOX/named"
 head -c 2097169 /dev/zero | tr '\000' Z >"$SANDBOX/large"
 : >"$SANDBOX/empty"
+if $on_windows; then
+    pwsh -NoProfile -File "$REPO/scripts/windows-author-streams.ps1" \
+        -Image "$img" -File plain -From "$SANDBOX" -Streams named,large,empty \
+        >"$SANDBOX/authored" 2>&1
+    authored=$?
+fi
 for name in named large empty; do
-    ntfscp -N "$name" "$img" "$SANDBOX/$name" /plain >"$SANDBOX/setup" 2>&1
+    if $on_windows; then
+        cp "$SANDBOX/authored" "$SANDBOX/setup"
+        [ "$authored" -eq 0 ] && tr -d '\r' <"$SANDBOX/authored" | grep -qx "authored $name"
+    else
+        ntfscp -N "$name" "$img" "$SANDBOX/$name" /plain >"$SANDBOX/setup" 2>&1
+    fi
     rc=$?
-    check "ntfscp authored $name ($(cat "$SANDBOX/setup"))" test "$rc" -eq 0
+    check "$author authored $name ($(cat "$SANDBOX/setup"))" test "$rc" -eq 0
 done
 fs.ntfs "$img" ln -s /plain /link >/dev/null 2>&1
 check "the refusal link was made" test $? -eq 0
