@@ -66,15 +66,16 @@ jobs:
         shell: bash
         run: scripts/job-memory.sh start
 
+      # rust-fs-core's action checks the download against its release's
+      # checksums.txt and keeps the last copy that passed, so an outage of
+      # GitHub's release storage does not stop this job (#1664).
+      - name: Install chore
+        uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
       # The siblings come through `chore`, at the refs pinned in
       # chores.yml, the same way ci.yml gets them -- rather than a second
       # place naming which rust-fs-core this repository builds against.
-      # Linux only here, so none of ci.yml's Windows fallback is needed.
       - name: chore siblings
-        run: |
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 https://github.com/antimatter-studios/chore/releases/download/v0.11.0/chore-0.11.0-linux-x86_64.tar.gz \
-            | sudo tar xz -C /usr/local/bin chore
-          chore siblings
+        run: chore siblings
       - name: C toolchain for the gated runner
         if: runner.environment == 'self-hosted'
         run: bash ../rust-fs-core/scripts/ci-ensure-packages.sh --via "$CI_APT_WRAPPER" build-essential
