@@ -926,11 +926,15 @@ fn ci_ok_covers_every_gating_job_and_preserves_windows_filter() {
     );
     assert_eq!(
         field(job("ci-ok"), "if").and_then(Yaml::as_str),
-        Some(format!("({READY_PR}) && always()").as_str())
+        Some("always()"),
+        "ci-ok reports on a held-back draft too, as a failure (#1666)"
     );
     assert_eq!(
         field(job("ci-ok"), "name").and_then(Yaml::as_str),
-        Some("ci-ok")
+        Some(
+            "${{ github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'run-pipeline:true' && 'ci-ok (label ignored)' || 'ci-ok' }}"
+        ),
+        "only a run another label started may report under another name (#1666)"
     );
     for gate in ["validate-mkfs-windows", "ci-ok"] {
         let steps = field(job(gate), "steps")
@@ -1005,7 +1009,7 @@ fn gating_keys_of(job: &Yaml) -> Vec<String> {
     // own push, which is not a change being judged. It decides whether
     // to allocate a runner, not whether the result is read, so a job that
     // carries it and nothing else still gates.
-    let draft_guard = "github.event_name != 'pull_request' || !github.event.pull_request.draft";
+    let draft_guard = READY_PR;
     let draft_guarded = match field(job, "if").and_then(Yaml::as_str) {
         Some(condition) => {
             condition == draft_guard
@@ -3114,8 +3118,9 @@ fn the_chore_download_retries_a_transient_server_error() {
 }
 
 /// The draft switch: a draft pull request takes no runner, and marking it
-/// ready for review starts its full pipeline (the rollout of
-/// rust-fs-ext4#723).
+/// ready for review, or the label `run-pipeline:true` (#1666), starts its
+/// full pipeline (the rollout of rust-fs-ext4#723). A run started by any
+/// other label does nothing.
 ///
 /// GitHub's default `pull_request` types are opened, synchronize and
 /// reopened, so without `ready_for_review` a draft turned ready starts
@@ -3126,7 +3131,7 @@ fn the_chore_download_retries_a_transient_server_error() {
 /// other event, so push, merge_group and workflow_dispatch runs, and the
 /// `ci-ok` they report, are unchanged. A workflow that runs only when a pull
 /// request closes takes no runner while it is a draft, so it is left alone.
-const READY_PR: &str = "github.event_name != 'pull_request' || !github.event.pull_request.draft";
+const READY_PR: &str = "github.event_name != 'pull_request' || ((!github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'run-pipeline:true')) && (github.event.action != 'labeled' || github.event.label.name == 'run-pipeline:true'))";
 
 fn draft_switch_workflows() -> PathBuf {
     let mut dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -3199,6 +3204,7 @@ fn pull_request_workflows_skip_runner_allocation_for_drafts() {
             "reopened",
             "ready_for_review",
             "converted_to_draft",
+            "labeled",
         ] {
             if !types.iter().any(|t| t == event) {
                 failures.push(format!(
@@ -3223,7 +3229,12 @@ fn pull_request_workflows_skip_runner_allocation_for_drafts() {
             let overrides_success = ["always()", "cancelled()", "failure()", "success()"]
                 .iter()
                 .any(|function| compact.contains(function));
+            // ci-ok reports on a held-back draft too, as a failure: GitHub
+            // accepts a skipped required check (#1666).
+            let reports_always =
+                path.ends_with("ci.yml") && name == "ci-ok" && condition.trim() == "always()";
             if (!has_needs || overrides_success)
+                && !reports_always
                 && condition.trim() != READY_PR
                 && !condition.trim().starts_with(&format!("({READY_PR}) && "))
             {

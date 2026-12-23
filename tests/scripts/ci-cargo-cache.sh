@@ -85,7 +85,7 @@ def validate(jobs):
 
     require("cargo-cache" in jobs, "the main-only cargo-cache job is missing")
     seed = jobs["cargo-cache"]
-    ready_pr = "github.event_name != 'pull_request' || !github.event.pull_request.draft"
+    ready_pr = "github.event_name != 'pull_request' || ((!github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'run-pipeline:true')) && (github.event.action != 'labeled' || github.event.label.name == 'run-pipeline:true'))"
     require(seed.get("if") == MAIN_ONLY, "cargo-cache: must run only on a push to main")
     require(jobs["cargo-cache-gate"].get("if") == f"({ready_pr}) && ({MAIN_ONLY})",
             "cargo-cache-gate: must run only on a push to main and share the draft guard")

@@ -24,11 +24,12 @@ GATE_LABEL = "antimatter-vps-gate"
 EXPR = re.compile(r"\$\{\{\s*needs\.([A-Za-z0-9_-]+)\.outputs(?:\.runner|\[matrix\.os\])(?:\s*\|\|\s*'([^']+)')?\s*\}\}$")
 
 
-# The draft switch: a draft pull request takes no runner. The guard may stand
+# The draft switch: a draft pull request without the label run-pipeline:true
+# (#1666) takes no runner. The guard may stand
 # alone, as (guard) && always(), or as (guard) && (<the original condition>),
 # on a job or only on its gate (a skipped gate skips the job). It is false only
-# on a draft, so stripping it leaves the condition a ready pull request sees.
-READY_PR = "github.event_name != 'pull_request' || !github.event.pull_request.draft"
+# on such a draft or on a run another label started, so stripping it leaves the condition a ready pull request sees.
+READY_PR = "github.event_name != 'pull_request' || ((!github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'run-pipeline:true')) && (github.event.action != 'labeled' || github.event.label.name == 'run-pipeline:true'))"
 
 
 def balanced(text):
@@ -138,8 +139,10 @@ for job in ("changes", "interrupted-bootstrap", "python-abi", "readonly-file-nam
     assert picked(ci, f"{job}-gate") == ["linux-x64"], job
 # ci-ok and the Windows verdict run after everything, whatever happened to it.
 for job in ("ci-ok", "validate-mkfs-windows"):
-    always = "(github.event_name != 'pull_request' || !github.event.pull_request.draft) && always()"
-    assert ci[f"{job}-gate"]["if"] == always and ci[job]["if"] == always, job
+    always = f"({READY_PR}) && always()"
+    # ci-ok itself reports on a held-back draft too, as a failure (#1666).
+    own = "always()" if job == "ci-ok" else always
+    assert ci[f"{job}-gate"]["if"] == always and ci[job]["if"] == own, job
 assert "ci-ok-gate" in listed(ci["ci-ok"]["needs"]), "ci-ok takes its runner from ci-ok-gate"
 print(f"runner gate: {checked} of {jobs_total} jobs take their runner from a gate job, all built to one shape")
 PY
