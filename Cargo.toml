@@ -85,7 +85,7 @@ licenses = ["LICENSE-APACHE", "LICENSE-MIT", "NOTICE", "THIRD-PARTY-LICENSES.md"
 # dispatch, --version, doctor, the output contract, man pages and
 # completions -- is rust-fs-core's `cli` feature, turned on only here, so
 # the static library gains nothing. clap is MIT/Apache-2.0.
-cli = ["dep:clap", "plan-file", "rust-fs-core/cli"]
+cli = ["dep:clap", "dep:same-file", "plan-file", "rust-fs-core/cli"]
 # The C ABI: src/capi.rs and rust-fs-core's `ffi` module beneath it. Off by
 # default, so a Rust crate depending on this one never compiles a second
 # copy of core's `#[no_mangle]` symbols (rust-fs-core#639, #641).
@@ -152,6 +152,12 @@ clap = { version = "4.5", optional = true, default-features = false, features = 
 # and the one a rescue export reports of the image it wrote (#993), so the
 # library needs it too. MIT/Apache-2.0, pure Rust.
 sha2 = "0.10"
+
+# Off Unix, whether two paths name one file: the volume serial number and
+# file index `fsck.ntfs` compares to refuse writing onto its own volume
+# (#1668). Unlicense/MIT, already in the tree through rust-fs-core's `cli`.
+[target.'cfg(not(unix))'.dependencies]
+same-file = { version = "1.0.6", optional = true }
 
 [dev-dependencies]
 # YAML parser for tests/ci_profile.rs, which reads .github/workflows/ci.yml
