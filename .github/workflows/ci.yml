@@ -3629,6 +3629,286 @@ jobs:
         if: always()
         shell: bash
         run: scripts/job-memory.sh report 4096
+  # THE TOOLS AS A WINDOWS USER GETS THEM (rust-fs-core#618): built natively,
+  # packaged by core's package-cli.sh into the .zip release-cli attaches for
+  # each Windows platform, unpacked with Expand-Archive, and tested from
+  # there, first on PATH, by the same scripts/test-cli.sh suite `cli` runs.
+  cli-windows-x86_64-gate:
+    if: needs.changes.outputs.code == 'true'
+    needs: [changes]
+    runs-on: antimatter-vps-gate
+    timeout-minutes: 1
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+    steps:
+      - id: pick
+        run: runner-gate pick windows-x64
+
+  cli-windows-x86_64:
+    if: needs.changes.outputs.code == 'true'
+    name: cli (Windows x86_64, the release zip's tools on PATH)
+    needs: [changes, cli-windows-x86_64-gate]
+    runs-on: ${{ needs.cli-windows-x86_64-gate.outputs.runner }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Git Bash makes real symlinks, or fails; never a copy in their place.
+      MSYS: winsymlinks:nativestrict
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
+      - name: The rust-fs-core sibling, at chores.yml's pin
+        run: |
+          set -euo pipefail
+          pin() { sed -n "s/^  $1: *//p" chores.yml | tr -d '\r'; }
+          git init --quiet ../rust-fs-core
+          git -C ../rust-fs-core remote add origin https://github.com/antimatter-studios/rust-fs-core.git
+          git -C ../rust-fs-core fetch --quiet --depth 1 origin "$(pin FS_CORE_REF)"
+          git -C ../rust-fs-core checkout --quiet FETCH_HEAD
+          echo "rust-fs-core at $(pin FS_CORE_REF) ($(git -C ../rust-fs-core rev-parse --short HEAD))"
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+      # The newest release, checked against the checksums it publishes; the
+      # version is printed.
+      - name: jq, which the suite reads every report with
+        run: |
+          set -euo pipefail
+          dir="$(cygpath -u "$RUNNER_TEMP")/cli-test-tools"
+          mkdir -p "$dir"
+          base=https://github.com/jqlang/jq/releases/latest/download
+          curl -fsSL --retry 3 -o "$dir/jq-windows-amd64.exe" "$base/jq-windows-amd64.exe"
+          curl -fsSL --retry 3 -o "$dir/sha256sum.txt" "$base/sha256sum.txt"
+          (cd "$dir" && grep ' jq-windows-amd64.exe$' sha256sum.txt | tr -d '\r' | sha256sum --check --strict -)
+          mv "$dir/jq-windows-amd64.exe" "$dir/jq.exe"
+          "$dir/jq.exe" --version
+          cygpath -w "$dir" >> "$GITHUB_PATH"
+      # tests/cli/test-docs.sh has man(1) find each installed page, and
+      # Windows has none: MSYS2's man-db is the same program. The wrapper
+      # hands it MANPATH as an argument, because Git Bash would rewrite the
+      # variable into Windows paths on the way.
+      - name: MSYS2 with man-db
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MSYS
+      # The keyring first: on the self-hosted Windows runner a fresh MSYS2
+      # comes up without one, and pacman then rejects every database.
+      - name: man-db, from MSYS2's signed packages
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          pacman-key --init
+          pacman-key --populate msys2
+          pacman --noconfirm -Sy --needed man-db
+      - name: man, first on PATH
+        env:
+          MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          set -euo pipefail
+          dir="$(cygpath -u "$RUNNER_TEMP")/cli-test-tools"
+          man="$(cygpath -u "$MSYS2_ROOT")/usr/bin/man.exe"
+          test -x "$man"
+          mkdir -p "$dir"
+          {
+            echo '#!/usr/bin/env bash'
+            echo 'args=()'
+            echo '[ -z "${MANPATH:-}" ] || args=(-M "$MANPATH")'
+            echo 'unset MANPATH'
+            echo "MSYS_NO_PATHCONV=1 exec '$man' \"\${args[@]}\" \"\$@\""
+          } > "$dir/man"
+          chmod +x "$dir/man"
+          "$dir/man" --version
+      # As the release builds them. package-cli.sh refuses a binary that
+      # imports VCRUNTIME140.dll, so this job proves the flag removes it.
+      - name: Build the tools
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --locked --release --features cli --bin rust-fs-ntfs --quiet
+      - name: The release zip, packaged and its layout checked
+        id: pack
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          mkdir -p tmp/package
+          cd tmp/package
+          zip="$(bash ../../../rust-fs-core/scripts/package-cli.sh "$version" windows-x86_64 ../../target/release | tail -n 1)"
+          echo "zip=tmp/package/$zip" >> "$GITHUB_OUTPUT"
+      - name: Unpacked as a Windows user would, first on PATH
+        shell: pwsh
+        env:
+          ZIP: ${{ steps.pack.outputs.zip }}
+        run: |
+          $prefix = Join-Path $PWD 'tmp\cli-windows'
+          Expand-Archive -Path $env:ZIP -DestinationPath $prefix -Force
+          Join-Path $prefix 'bin' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      # Git Bash rewrites any argument that starts with / into a Windows path,
+      # `fs.ntfs IMG ls /` included. MSYS_NO_PATHCONV turns that off, so the
+      # suite hands the tools their own paths.
+      - name: test:cli, the tools from the zip
+        id: tier
+        env:
+          MSYS_NO_PATHCONV: "1"
+        run: |
+          set -euo pipefail
+          bash ../rust-fs-core/scripts/tier.sh --refuse-skips cli -- scripts/test-cli.sh
+      - name: Keep the tier logs
+        # Not before the tier ran: there is no log then, and this step's red
+        # would hide the real one.
+        if: always() && steps.tier.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tier-logs-cli-windows-x86_64
+          path: tmp/logs/*.log
+          if-no-files-found: error
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: scripts/job-memory.sh report 4096
+
+  cli-windows-arm64-gate:
+    if: needs.changes.outputs.code == 'true'
+    needs: [changes]
+    runs-on: antimatter-vps-gate
+    timeout-minutes: 1
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+    steps:
+      - id: pick
+        run: runner-gate pick windows-arm64
+
+  cli-windows-arm64:
+    if: needs.changes.outputs.code == 'true'
+    name: cli (Windows arm64, the release zip's tools on PATH)
+    needs: [changes, cli-windows-arm64-gate]
+    runs-on: ${{ needs.cli-windows-arm64-gate.outputs.runner }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Git Bash makes real symlinks, or fails; never a copy in their place.
+      MSYS: winsymlinks:nativestrict
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sample the memory the job holds
+        shell: bash
+        run: scripts/job-memory.sh start
+      - name: The rust-fs-core sibling, at chores.yml's pin
+        run: |
+          set -euo pipefail
+          pin() { sed -n "s/^  $1: *//p" chores.yml | tr -d '\r'; }
+          git init --quiet ../rust-fs-core
+          git -C ../rust-fs-core remote add origin https://github.com/antimatter-studios/rust-fs-core.git
+          git -C ../rust-fs-core fetch --quiet --depth 1 origin "$(pin FS_CORE_REF)"
+          git -C ../rust-fs-core checkout --quiet FETCH_HEAD
+          echo "rust-fs-core at $(pin FS_CORE_REF) ($(git -C ../rust-fs-core rev-parse --short HEAD))"
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+      # The newest release, checked against the checksums it publishes; the
+      # version is printed.
+      - name: jq, which the suite reads every report with
+        run: |
+          set -euo pipefail
+          dir="$(cygpath -u "$RUNNER_TEMP")/cli-test-tools"
+          mkdir -p "$dir"
+          base=https://github.com/jqlang/jq/releases/latest/download
+          curl -fsSL --retry 3 -o "$dir/jq-windows-arm64.exe" "$base/jq-windows-arm64.exe"
+          curl -fsSL --retry 3 -o "$dir/sha256sum.txt" "$base/sha256sum.txt"
+          (cd "$dir" && grep ' jq-windows-arm64.exe$' sha256sum.txt | tr -d '\r' | sha256sum --check --strict -)
+          mv "$dir/jq-windows-arm64.exe" "$dir/jq.exe"
+          "$dir/jq.exe" --version
+          cygpath -w "$dir" >> "$GITHUB_PATH"
+      # tests/cli/test-docs.sh has man(1) find each installed page, and
+      # Windows has none: MSYS2's man-db is the same program. The wrapper
+      # hands it MANPATH as an argument, because Git Bash would rewrite the
+      # variable into Windows paths on the way.
+      - name: MSYS2 with man-db
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MSYS
+      # The keyring first: on the self-hosted Windows runner a fresh MSYS2
+      # comes up without one, and pacman then rejects every database.
+      - name: man-db, from MSYS2's signed packages
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          pacman-key --init
+          pacman-key --populate msys2
+          pacman --noconfirm -Sy --needed man-db
+      - name: man, first on PATH
+        env:
+          MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          set -euo pipefail
+          dir="$(cygpath -u "$RUNNER_TEMP")/cli-test-tools"
+          man="$(cygpath -u "$MSYS2_ROOT")/usr/bin/man.exe"
+          test -x "$man"
+          mkdir -p "$dir"
+          {
+            echo '#!/usr/bin/env bash'
+            echo 'args=()'
+            echo '[ -z "${MANPATH:-}" ] || args=(-M "$MANPATH")'
+            echo 'unset MANPATH'
+            echo "MSYS_NO_PATHCONV=1 exec '$man' \"\${args[@]}\" \"\$@\""
+          } > "$dir/man"
+          chmod +x "$dir/man"
+          "$dir/man" --version
+      # As the release builds them. package-cli.sh refuses a binary that
+      # imports VCRUNTIME140.dll, so this job proves the flag removes it.
+      - name: Build the tools
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --locked --release --features cli --bin rust-fs-ntfs --quiet
+      - name: The release zip, packaged and its layout checked
+        id: pack
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          mkdir -p tmp/package
+          cd tmp/package
+          zip="$(bash ../../../rust-fs-core/scripts/package-cli.sh "$version" windows-arm64 ../../target/release | tail -n 1)"
+          echo "zip=tmp/package/$zip" >> "$GITHUB_OUTPUT"
+      - name: Unpacked as a Windows user would, first on PATH
+        shell: pwsh
+        env:
+          ZIP: ${{ steps.pack.outputs.zip }}
+        run: |
+          $prefix = Join-Path $PWD 'tmp\cli-windows'
+          Expand-Archive -Path $env:ZIP -DestinationPath $prefix -Force
+          Join-Path $prefix 'bin' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      # Git Bash rewrites any argument that starts with / into a Windows path,
+      # `fs.ntfs IMG ls /` included. MSYS_NO_PATHCONV turns that off, so the
+      # suite hands the tools their own paths.
+      - name: test:cli, the tools from the zip
+        id: tier
+        env:
+          MSYS_NO_PATHCONV: "1"
+        run: |
+          set -euo pipefail
+          bash ../rust-fs-core/scripts/tier.sh --refuse-skips cli -- scripts/test-cli.sh
+      - name: Keep the tier logs
+        # Not before the tier ran: there is no log then, and this step's red
+        # would hide the real one.
+        if: always() && steps.tier.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tier-logs-cli-windows-arm64
+          path: tmp/logs/*.log
+          if-no-files-found: error
+      - name: Memory the job held
+        if: always()
+        shell: bash
+        run: scripts/job-memory.sh report 4096
+
   kernel-gate:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -3829,7 +4109,7 @@ jobs:
         run: scripts/job-memory.sh report 4096
 
   ci-ok-gate:
-    needs: [readonly-file-name, test-linux-x64, test-linux-arm64, darwin-cross, windows-native-read-fixtures, windows-4kn-fixture, integration, changes, validate-mkfs-windows, cli, kernel, semver, interrupted-bootstrap, python-abi, python-volume-info-windows, op-sequence-chkdsk, interrupted-bootstrap-gate, python-abi-gate, python-volume-info-windows-gate, readonly-file-name-gate, test-linux-x64-gate, test-linux-arm64-gate, darwin-cross-gate, op-sequence-chkdsk-gate, windows-native-read-fixtures-gate, windows-4kn-fixture-gate, integration-gate, changes-gate, cli-gate, kernel-gate, semver-gate, validate-mkfs-windows-gate, are-dependency-updated, are-dependency-updated-gate]
+    needs: [readonly-file-name, test-linux-x64, test-linux-arm64, darwin-cross, windows-native-read-fixtures, windows-4kn-fixture, integration, changes, validate-mkfs-windows, cli, kernel, semver, interrupted-bootstrap, python-abi, python-volume-info-windows, op-sequence-chkdsk, interrupted-bootstrap-gate, python-abi-gate, python-volume-info-windows-gate, readonly-file-name-gate, test-linux-x64-gate, test-linux-arm64-gate, darwin-cross-gate, op-sequence-chkdsk-gate, windows-native-read-fixtures-gate, windows-4kn-fixture-gate, integration-gate, changes-gate, cli-gate, kernel-gate, semver-gate, validate-mkfs-windows-gate, are-dependency-updated, are-dependency-updated-gate, cli-windows-x86_64-gate, cli-windows-x86_64, cli-windows-arm64-gate, cli-windows-arm64]
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && always()
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
@@ -3848,7 +4128,7 @@ jobs:
     name: ci-ok
     runs-on: ${{ needs.ci-ok-gate.outputs.runner || 'ubuntu-latest' }}
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && always()
-    needs: [readonly-file-name, test-linux-x64, test-linux-arm64, darwin-cross, windows-native-read-fixtures, windows-4kn-fixture, integration, changes, validate-mkfs-windows, cli, kernel, semver, interrupted-bootstrap, python-abi, python-volume-info-windows, op-sequence-chkdsk, interrupted-bootstrap-gate, python-abi-gate, python-volume-info-windows-gate, readonly-file-name-gate, test-linux-x64-gate, test-linux-arm64-gate, darwin-cross-gate, op-sequence-chkdsk-gate, windows-native-read-fixtures-gate, windows-4kn-fixture-gate, integration-gate, changes-gate, cli-gate, kernel-gate, semver-gate, validate-mkfs-windows-gate, ci-ok-gate, are-dependency-updated, are-dependency-updated-gate]
+    needs: [readonly-file-name, test-linux-x64, test-linux-arm64, darwin-cross, windows-native-read-fixtures, windows-4kn-fixture, integration, changes, validate-mkfs-windows, cli, kernel, semver, interrupted-bootstrap, python-abi, python-volume-info-windows, op-sequence-chkdsk, interrupted-bootstrap-gate, python-abi-gate, python-volume-info-windows-gate, readonly-file-name-gate, test-linux-x64-gate, test-linux-arm64-gate, darwin-cross-gate, op-sequence-chkdsk-gate, windows-native-read-fixtures-gate, windows-4kn-fixture-gate, integration-gate, changes-gate, cli-gate, kernel-gate, semver-gate, validate-mkfs-windows-gate, ci-ok-gate, are-dependency-updated, are-dependency-updated-gate, cli-windows-x86_64-gate, cli-windows-x86_64, cli-windows-arm64-gate, cli-windows-arm64]
     steps:
       - uses: actions/checkout@v4
       - name: Sample the memory the job holds

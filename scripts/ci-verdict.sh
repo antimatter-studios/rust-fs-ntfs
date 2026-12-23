@@ -33,7 +33,8 @@ case "${1:-}" in
         # job in ci.yml.
         filter='def full: ["windows-native-read-fixtures", "windows-4kn-fixture", "integration",
                 "cli", "kernel", "python-volume-info-windows",
-                "op-sequence-chkdsk", "test-linux-arm64"];
+                "op-sequence-chkdsk", "test-linux-arm64",
+                "cli-windows-x86_64", "cli-windows-arm64"];
             # A gate job only picks the runner of its job. It runs and skips
             # exactly when that job does, so it is judged as that job is: a gate
             # that failed or was skipped when the job had to run is the job failing.
@@ -47,7 +48,8 @@ case "${1:-}" in
             (to_entries | all(.value | type == "object") and
                 all(.value as $v | .key as $k | $v | ok($k))) and
             (["test-linux-x64", "test-linux-arm64", "windows-native-read-fixtures", "integration",
-              "changes", "validate-mkfs-windows", "cli", "kernel",
+              "changes", "validate-mkfs-windows", "cli", "cli-windows-x86_64",
+              "cli-windows-arm64", "kernel",
               "semver"] | all(. as $k | $needs | has($k) and
                 (.[$k] | ok($k))))'
         ;;

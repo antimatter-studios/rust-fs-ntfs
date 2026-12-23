@@ -22,7 +22,7 @@ check() {
 
 windows_true='{"changes":{"result":"success","outputs":{"mkfs":"true"}},"validate-mkfs-windows-run":{"result":"success"},"validate-mkfs-windows-matrix":{"result":"success"}}'
 windows_false='{"changes":{"result":"success","outputs":{"mkfs":"false"}},"validate-mkfs-windows-run":{"result":"skipped"},"validate-mkfs-windows-matrix":{"result":"skipped"}}'
-aggregate='{"test-linux-x64":{"result":"success"},"test-linux-arm64":{"result":"success"},"windows-native-read-fixtures":{"result":"success"},"integration":{"result":"success"},"changes":{"result":"success"},"validate-mkfs-windows":{"result":"success"},"cli":{"result":"success"},"kernel":{"result":"success"},"semver":{"result":"success"}}'
+aggregate='{"test-linux-x64":{"result":"success"},"test-linux-arm64":{"result":"success"},"windows-native-read-fixtures":{"result":"success"},"integration":{"result":"success"},"changes":{"result":"success"},"validate-mkfs-windows":{"result":"success"},"cli":{"result":"success"},"cli-windows-x86_64":{"result":"success"},"cli-windows-arm64":{"result":"success"},"kernel":{"result":"success"},"semver":{"result":"success"}}'
 
 check windows-required-ran windows pass "$windows_true"
 check windows-unneeded-skipped windows pass "$windows_false"
@@ -46,7 +46,7 @@ check aggregate-green aggregate pass "$aggregate" true
 # semver and windows-native-read-fixtures are in ci-ok's `needs:` and were
 # once absent from the verdict's list, so a failing semver job left ci-ok
 # green (#409).
-for job in test-linux-x64 test-linux-arm64 windows-native-read-fixtures integration changes validate-mkfs-windows cli kernel semver; do
+for job in test-linux-x64 test-linux-arm64 windows-native-read-fixtures integration changes validate-mkfs-windows cli cli-windows-x86_64 cli-windows-arm64 kernel semver; do
     for result in failure cancelled skipped; do
         check "aggregate-$job-$result" aggregate fail \
             "$(jq -c --arg job "$job" --arg result "$result" '.[$job].result=$result' <<< "$aggregate")" true
@@ -54,7 +54,7 @@ for job in test-linux-x64 test-linux-arm64 windows-native-read-fixtures integrat
 done
 # A push to main skips the Windows fixtures and what reads them, and the
 # kernel oracle, because the merge queue already validated that tree.
-docs_only="$(jq -c '.["windows-native-read-fixtures"].result="skipped" | .integration.result="skipped" | .cli.result="skipped" | .kernel.result="skipped" | .["test-linux-arm64"].result="skipped"' <<< "$aggregate")"
+docs_only="$(jq -c '.["windows-native-read-fixtures"].result="skipped" | .integration.result="skipped" | .cli.result="skipped" | .["cli-windows-x86_64"].result="skipped" | .["cli-windows-arm64"].result="skipped" | .kernel.result="skipped" | .["test-linux-arm64"].result="skipped"' <<< "$aggregate")"
 check aggregate-docs-only-skips aggregate pass "$docs_only" false
 # Each job's `<job>-gate` picks its runner and is judged as the job is: a gate
 # that failed or was skipped when its job had to run is that job failing.
@@ -77,6 +77,9 @@ check aggregate-docs-only-changes-skipped aggregate fail "$(jq -c '.changes.resu
 check aggregate-missing-integration aggregate fail '{"test-linux-x64":{"result":"success"},"test-linux-arm64":{"result":"success"},"changes":{"result":"success"},"validate-mkfs-windows":{"result":"success"},"cli":{"result":"success"}}' true
 check aggregate-missing-cli aggregate fail '{"test-linux-x64":{"result":"success"},"test-linux-arm64":{"result":"success"},"integration":{"result":"success"},"changes":{"result":"success"},"validate-mkfs-windows":{"result":"success"}}' true
 check aggregate-missing-semver aggregate fail "$(jq -c 'del(.semver)' <<< "$aggregate")" true
+for job in cli-windows-x86_64 cli-windows-arm64; do
+    check "aggregate-missing-$job" aggregate fail "$(jq -c --arg job "$job" 'del(.[$job])' <<< "$aggregate")" true
+done
 check aggregate-missing-kernel aggregate fail "$(jq -c 'del(.kernel)' <<< "$aggregate")" true
 # A job added to ci-ok's `needs:` is judged even before this list learns it.
 check aggregate-extra-need-failed aggregate fail "$(jq -c '.["new-job"].result="failure"' <<< "$aggregate")" true
@@ -97,7 +100,7 @@ for job in test-linux-x64 changes validate-mkfs-windows semver; do
     check "aggregate-quick-$job-skipped" aggregate fail \
         "$(jq -c --arg job "$job" '.[$job].result="skipped"' <<< "$docs_only")" false
 done
-for job in test-linux-x64 test-linux-arm64 windows-native-read-fixtures integration changes validate-mkfs-windows cli kernel semver; do
+for job in test-linux-x64 test-linux-arm64 windows-native-read-fixtures integration changes validate-mkfs-windows cli cli-windows-x86_64 cli-windows-arm64 kernel semver; do
     for result in failure cancelled; do
         check "aggregate-quick-$job-$result" aggregate fail \
             "$(jq -c --arg job "$job" --arg result "$result" '.[$job].result=$result' <<< "$docs_only")" false

@@ -183,6 +183,8 @@ tasks:
         --not-covered "changes: GitHub event and diff classification"
         --not-covered "ci-ok: GitHub job aggregation"
         --not-covered "test-linux-arm64: native arm64 tiers require an arm64 Linux host"
+        --not-covered "cli-windows-x86_64: the Windows release zip requires Windows"
+        --not-covered "cli-windows-arm64: the Windows release zip requires Windows"
         --not-covered "validate-mkfs-windows: verdict over both Windows matrix jobs"
         --not-covered "op-sequence-chkdsk: Windows chkdsk grading requires Windows"
         --not-covered "windows-native-read-fixtures: Windows-authored fixtures require Windows"
