@@ -12,7 +12,7 @@ name: Slate checker oracle (advisory)
 # measured run of reliability; until then it reports, it does not gate.
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, labeled]
   # Daily, so #694's reliability window fills in days rather than weeks;
   # scheduled runs are always on main (#883).
   schedule:
@@ -25,8 +25,8 @@ on:
 # converted_to_draft, so a skipped draft run never cancels the newest
 # commit's run (#1592). tests/scripts/ci-concurrency.sh holds this block.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'red:') && !startsWith(github.head_ref, 'red/') && (!github.event.pull_request.draft || github.event.action == 'converted_to_draft') && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'red:') && !startsWith(github.head_ref, 'red/') && (!github.event.pull_request.draft || github.event.action == 'converted_to_draft') }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'red:') && !startsWith(github.head_ref, 'red/') && (((!github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'run-pipeline:true')) && (github.event.action != 'labeled' || github.event.label.name == 'run-pipeline:true')) || github.event.action == 'converted_to_draft') && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'red:') && !startsWith(github.head_ref, 'red/') && (((!github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'run-pipeline:true')) && (github.event.action != 'labeled' || github.event.label.name == 'run-pipeline:true')) || github.event.action == 'converted_to_draft') }}
 
 permissions:
   contents: read
@@ -39,7 +39,7 @@ env:
 jobs:
 
   writer-cases-gate:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    if: github.event_name != 'pull_request' || ((!github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'run-pipeline:true')) && (github.event.action != 'labeled' || github.event.label.name == 'run-pipeline:true'))
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -49,7 +49,7 @@ jobs:
         run: runner-gate pick linux-x64
 
   writer-cases:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    if: github.event_name != 'pull_request' || ((!github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'run-pipeline:true')) && (github.event.action != 'labeled' || github.event.label.name == 'run-pipeline:true'))
     name: Capture matrix data writes before Windows mounts
     needs: writer-cases-gate
     runs-on: ${{ needs.writer-cases-gate.outputs.runner }}
@@ -449,7 +449,7 @@ jobs:
 
   slate-writes-windows-gate:
     needs: slate-check
-    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (!cancelled()) && needs.slate-check.outputs.writes == 'true'
+    if: (github.event_name != 'pull_request' || ((!github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'run-pipeline:true')) && (github.event.action != 'labeled' || github.event.label.name == 'run-pipeline:true'))) && (!cancelled()) && needs.slate-check.outputs.writes == 'true'
     runs-on: antimatter-vps-gate
     timeout-minutes: 1
     outputs:
@@ -469,7 +469,7 @@ jobs:
   slate-writes-windows:
     name: Windows grades each Slate-written copy
     needs: [slate-check, slate-writes-windows-gate]
-    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (!cancelled()) && needs.slate-check.outputs.writes == 'true'
+    if: (github.event_name != 'pull_request' || ((!github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'run-pipeline:true')) && (github.event.action != 'labeled' || github.event.label.name == 'run-pipeline:true'))) && (!cancelled()) && needs.slate-check.outputs.writes == 'true'
     runs-on: ${{ needs.slate-writes-windows-gate.outputs.runner || 'windows-latest' }}
     # Three 256 MiB copies, each one read-only chkdsk and one read capture. The
     # downloaded copies are moved into the evidence directory, not copied.
