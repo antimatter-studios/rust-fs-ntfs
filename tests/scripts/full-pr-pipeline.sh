@@ -38,10 +38,11 @@ def require(condition, message):
 
 
 # The draft switch (rust-fs-ext4#723): a draft pull request takes no runner,
-# and marking it ready starts the full pipeline. The types add ready_for_review
+# and marking it ready, or the label run-pipeline:true (#1666), starts the full
+# pipeline. A run started by any other label does nothing. The types add ready_for_review
 # to GitHub's default three, and the guard is false only on a draft, so neither
 # filters which ready pull requests are validated.
-READY_PR = "github.event_name != 'pull_request' || !github.event.pull_request.draft"
+READY_PR = "github.event_name != 'pull_request' || ((!github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'run-pipeline:true')) && (github.event.action != 'labeled' || github.event.label.name == 'run-pipeline:true'))"
 # CONVERTED_TO_DRAFT IS ONE OF THEM. `pull_request.types` must list every
 # action the pipeline answers, or none at all: a filtered trigger silently
 # misses the event, and turning a ready pull request back into a draft is the
@@ -54,6 +55,7 @@ READY_TYPES = {
         "reopened",
         "ready_for_review",
         "converted_to_draft",
+        "labeled",
     ]
 }
 

@@ -3,7 +3,8 @@
 # Pushes to main, merge groups, scheduled and manual runs, and `red:`
 # evidence runs each get a group of their own, so nothing cancels or replaces
 # them (#1360, #1403). A draft run joins the pull request's group only when
-# it is the conversion to draft, so a draft run that skips its own jobs can
+# it is the conversion to draft or the label run-pipeline:true makes it do the
+# work (#1666), and a run another label started never does, so a draft run that skips its own jobs can
 # never cancel the newest commit's real run (#1592, INFRA-06).
 set -euo pipefail
 
@@ -21,7 +22,10 @@ SUPERSEDABLE = (
     "github.event_name == 'pull_request' && "
     "!startsWith(github.event.pull_request.title, 'red:') && "
     "!startsWith(github.head_ref, 'red/') && "
-    "(!github.event.pull_request.draft || github.event.action == 'converted_to_draft')"
+    "(((!github.event.pull_request.draft || "
+    "contains(github.event.pull_request.labels.*.name, 'run-pipeline:true')) && "
+    "(github.event.action != 'labeled' || github.event.label.name == 'run-pipeline:true')) || "
+    "github.event.action == 'converted_to_draft')"
 )
 EXPECTED = {
     "group": "${{ github.workflow }}-${{ " + SUPERSEDABLE

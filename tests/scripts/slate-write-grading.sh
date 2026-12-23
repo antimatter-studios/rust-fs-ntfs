@@ -19,7 +19,7 @@ from pathlib import Path
 # The draft switch: GitHub's default three types plus ready_for_review, exactly.
 # A draft takes no runner and marking it ready runs everything, so this list
 # filters no ready pull request; any other key or list is still a filter.
-READY_TYPES = "    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]"
+READY_TYPES = "    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, labeled]"
 
 
 def pr_trigger_unfiltered(text):
@@ -61,7 +61,7 @@ for want, why in [
     # slate-check after the copies are written, and they are still graded.
     # The draft guard may join the condition and change nothing for a ready PR.
     (r"\n    if: (?:\$\{\{ !cancelled\(\) \}\}|"
-     r"(?:\(github\.event_name != 'pull_request' \|\| !github\.event\.pull_request\.draft\) && )?"
+     r"(?:\(github\.event_name != 'pull_request' \|\| \(\(!github\.event\.pull_request\.draft \|\| contains\(github\.event\.pull_request\.labels\.\*\.name, 'run-pipeline:true'\)\) && \(github\.event\.action != 'labeled' \|\| github\.event\.label\.name == 'run-pipeline:true'\)\)\) && )?"
      r"\(!cancelled\(\)\)(?: && needs\.slate-check\.outputs\.writes == 'true')?)\n",
      "is skipped when the comparison disagreed, or runs when Slate wrote no copies"),
     (r"\n    runs-on: \$\{\{ needs\.slate-writes-windows-gate\.outputs\.runner \|\| 'windows-latest' \}\}\n", "does not run on Windows"),
