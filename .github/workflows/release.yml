@@ -70,6 +70,21 @@ jobs:
       - name: Sample the memory the job holds
         shell: bash
         run: scripts/job-memory.sh start
+      # A pull request that lands beside the release commit brings a fragment
+      # nobody gathered, and the notes would leave out what the tag ships.
+      - name: no changelog or features fragment is left ungathered
+        shell: bash
+        run: |
+          left=()
+          for f in changelog.d/*.md features.d/*.md; do
+            [ -f "$f" ] && [ "${f##*/}" != README.md ] && left+=("$f")
+          done
+          if [ "${#left[@]}" -gt 0 ]; then
+            printf '::error::%s holds %s, which no release notes have gathered\n' "$GITHUB_REF_NAME" "${left[@]/#/ }" >&2
+            printf '%s\n' "${left[@]}" >&2
+            exit 1
+          fi
+          echo "every changelog and features fragment is gathered"
       - name: verify tag matches Cargo.toml version
         shell: bash
         run: |
