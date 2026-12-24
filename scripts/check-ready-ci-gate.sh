@@ -6,7 +6,7 @@ set -euo pipefail
 
 workflow=$(mktemp)
 trap 'rm -f "$workflow"' EXIT
-draft_guard="github.event_name != 'pull_request' || !github.event.pull_request.draft"
+draft_guard="github.event_name != 'pull_request' || ((!github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'run-pipeline:true')) && (github.event.action != 'labeled' || github.event.label.name == 'run-pipeline:true'))"
 awk -v guard="$draft_guard" '
     $0 == "    if: " guard { next }
     $0 == "    if: (" guard ") && always()" { $0 = "    if: always()" }
