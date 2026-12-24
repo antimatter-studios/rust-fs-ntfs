@@ -24,6 +24,13 @@ pull request; a release gathers them into a section here.
 - **The lockfiles adopt serde 1.0.230**, replacing the yanked 1.0.229.
 - **The fuzz manifest, fuzz lockfile and third-party notices follow rust-fs-core 0.7.1 and serde 1.0.230**, so every fuzz target builds and `THIRD-PARTY-LICENSES.md` is current.
 
+### Fixed
+
+- **On Windows `fsck.ntfs` recognises a hard link to the volume as the volume
+  itself** (#1668). `--plan` and `--to` compared canonical paths, which two
+  hard links to one file do not share, so the refusal said only that the file
+  already exists.
+
 ## [0.12.0] — 2026-12-18
 
 ### Added
