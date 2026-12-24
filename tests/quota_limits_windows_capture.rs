@@ -95,8 +95,8 @@ fn sid_string(sid: &[u8]) -> String {
     assert!(sid.len() >= 8, "a SID of {} bytes", sid.len());
     let authority = sid[2..8].iter().fold(0u64, |a, b| (a << 8) | u64::from(*b));
     let mut text = format!("S-{}-{authority}", sid[0]);
-    for sub in sid[8..].chunks_exact(4) {
-        text.push_str(&format!("-{}", u32::from_le_bytes(sub.try_into().unwrap())));
+    for sub in sid[8..].as_chunks::<4>().0 {
+        text.push_str(&format!("-{}", u32::from_le_bytes(*sub)));
     }
     text
 }

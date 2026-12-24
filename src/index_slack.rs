@@ -656,7 +656,9 @@ mod windows_capture {
                 .as_str()
                 .unwrap()
                 .as_bytes()
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
                 .collect();
             let used = u32::from_le_bytes(raw[28..32].try_into().unwrap()) as usize;
@@ -710,7 +712,9 @@ mod windows_capture {
                 .as_str()
                 .unwrap()
                 .as_bytes()
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
                 .collect();
             assert_eq!(basic.len(), 52);
@@ -752,7 +756,9 @@ mod windows_capture {
             let at = observation["entry_offset_in_block"].as_u64().unwrap() as usize;
             let raw: Vec<u8> = hex
                 .as_bytes()
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
                 .collect();
             assert_eq!(

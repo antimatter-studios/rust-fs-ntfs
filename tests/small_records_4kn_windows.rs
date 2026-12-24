@@ -224,7 +224,7 @@ fn every_log_page_windows_wrote_decodes_with_512_byte_strides() {
     // The system and log page sizes the first restart page names.
     assert_eq!(&log.bytes[0x10..0x18], &[0, 0x10, 0, 0, 0, 0x10, 0, 0]);
     let (mut restart_pages, mut record_pages) = (0, 0);
-    for (index, page) in log.bytes.chunks_exact(4096).enumerate() {
+    for (index, page) in log.bytes.as_chunks::<4096>().0.iter().enumerate() {
         let magic: &[u8; 4] = match &page[..4] {
             b"RSTR" => {
                 restart_pages += 1;
@@ -277,7 +277,7 @@ fn index_blocks_of_the_directory(device: &Image) -> Vec<u64> {
     while at < device.size_bytes() {
         let count = (device.size_bytes() - at).min(chunk.len() as u64) as usize;
         device.read_at(at, &mut chunk[..count]).unwrap();
-        for (index, block) in chunk[..count].chunks_exact(4096).enumerate() {
+        for (index, block) in chunk[..count].as_chunks::<4096>().0.iter().enumerate() {
             if &block[..4] == b"INDX"
                 && block
                     .windows(16)
