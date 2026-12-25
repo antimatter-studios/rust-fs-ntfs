@@ -132,6 +132,9 @@ pub fn apply(meta: &UnixMetadata, eas: &mut Vec<Ea>) {
     }
 }
 
+/// `S-1-1-0`, Everyone: the one group every Windows access token holds.
+const EVERYONE_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+
 /// An explicit mapping from Linux user and group IDs to Windows SIDs.
 ///
 /// A token is never guessed from an unmapped ID: every owner and group ID the
@@ -160,6 +163,20 @@ impl SidMapping {
         self.groups.push((gid, sid));
         self
     }
+
+    fn user_sid(&self, uid: u32) -> Option<&[u8]> {
+        self.users
+            .iter()
+            .find(|(mapped, _)| *mapped == uid)
+            .map(|(_, sid)| sid.as_slice())
+    }
+
+    fn group_sid(&self, gid: u32) -> Option<&[u8]> {
+        self.groups
+            .iter()
+            .find(|(mapped, _)| *mapped == gid)
+            .map(|(_, sid)| sid.as_slice())
+    }
 }
 
 /// The explicit access token for a file whose Linux metadata is `meta`.
@@ -173,10 +190,41 @@ pub fn token_for(
     mapping: &SidMapping,
     supplementary_gids: &[u32],
 ) -> Result<Token, Error> {
-    let _ = (meta, mapping, supplementary_gids);
-    Err(Error::refused(
-        "explicit UID/GID-to-SID token mapping is not implemented yet",
-    ))
+    use crate::access_check::SE_GROUP_ENABLED;
+
+    let uid = meta.uid.ok_or_else(|| {
+        Error::refused("the file has no $LXUID, so no explicit token user can be mapped")
+    })?;
+    let user = mapping
+        .user_sid(uid)
+        .ok_or_else(|| Error::refused(format!("UID {uid} has no SID in the explicit mapping")))?
+        .to_vec();
+
+    let gid = meta.gid.ok_or_else(|| {
+        Error::refused("the file has no $LXGID, so no explicit token group can be mapped")
+    })?;
+    let mut groups = Vec::with_capacity(2 + supplementary_gids.len());
+    let mut seen_gids = Vec::with_capacity(1 + supplementary_gids.len());
+    for gid in std::iter::once(gid).chain(supplementary_gids.iter().copied()) {
+        if seen_gids.contains(&gid) {
+            continue;
+        }
+        let sid = mapping
+            .group_sid(gid)
+            .ok_or_else(|| Error::refused(format!("GID {gid} has no SID in the explicit mapping")))?
+            .to_vec();
+        seen_gids.push(gid);
+        groups.push((sid, SE_GROUP_ENABLED));
+    }
+    if !groups.iter().any(|(sid, _)| sid == &EVERYONE_SID) {
+        groups.push((EVERYONE_SID.to_vec(), SE_GROUP_ENABLED));
+    }
+
+    Ok(Token {
+        user,
+        groups,
+        privileges: crate::access_check::Privileges::default(),
+    })
 }
 
 #[cfg(test)]
