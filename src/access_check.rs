@@ -3,13 +3,32 @@
 //! <https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dtyp/4b1c8d94-4ac4-4a8a-9d5c-ba7ab7b20dc0>.
 //!
 //! Only what the token states is used: its user, its groups with their
-//! attributes, and its enabled privileges. The host's own identity (root on
-//! Linux, Administrator on Windows) conveys nothing. A descriptor holding a
-//! policy this module does not evaluate (a callback or conditional ACE, an
-//! unknown ACE type in the DACL, a mandatory label or a resource attribute in
-//! the SACL) is refused with [`AccessError::Unsupported`], never guessed.
+//! attributes, its integrity level SID (`S-1-16-*`), and its enabled
+//! privileges. The host's own identity (root on Linux, Administrator on
+//! Windows) conveys nothing. Mandatory labels are evaluated as [MS-DTYP]
+//! `MandatoryIntegrityCheck` describes: an object without a label (or with an
+//! inherit-only one) is medium with `NO_WRITE_UP`, and a token without an
+//! integrity SID is medium too. A lower-integrity token is refused by the
+//! object's label policy (`NO_*_UP`) and the token's `MandatoryPolicy`: with
+//! `TOKEN_MANDATORY_POLICY_NO_WRITE_UP` the token itself refuses write-up,
+//! while `TOKEN_MANDATORY_POLICY_OFF` and
+//! `TOKEN_MANDATORY_POLICY_NEW_PROCESS_MIN` disable the mandatory check. A
+//! descriptor holding a policy this module does not evaluate (a callback or
+//! conditional ACE, an unknown ACE type in the DACL, or a resource attribute
+//! or scoped policy in the SACL) is refused with [`AccessError::Unsupported`],
+//! never guessed; an unknown token `MandatoryPolicy` or object label policy
+//! bit is refused too.
+//!
+//! [`created_descriptor`] derives a new file's or directory's descriptor from
+//! its parent's, applying [MS-DTYP] `ComputeInheritedACLfromParent` rules:
+//! inheritable ACEs are copied with the propagation flags for the child kind,
+//! effective inherited ACEs map generic rights and replace CREATOR OWNER and
+//! CREATOR GROUP, and a creator descriptor's protected DACL or SACL keeps
+//! the parent's ACEs out.
 
-use crate::security_descriptor::{AclState, SecurityDescriptor};
+use crate::security_descriptor::{
+    AceBody, Acl, AclState, DescriptorParts, OwnedAce, OwnedAcl, SecurityDescriptor,
+};
 
 /// `DELETE`.
 pub const DELETE: u32 = 0x0001_0000;
@@ -47,9 +66,33 @@ const ACCESS_DENIED_ACE_TYPE: u8 = 0x01;
 const ACCESS_ALLOWED_OBJECT_ACE_TYPE: u8 = 0x05;
 const ACCESS_DENIED_OBJECT_ACE_TYPE: u8 = 0x06;
 const SYSTEM_MANDATORY_LABEL_ACE_TYPE: u8 = 0x11;
+const SYSTEM_MANDATORY_LABEL_NO_WRITE_UP: u32 = 0x1;
+const SYSTEM_MANDATORY_LABEL_NO_READ_UP: u32 = 0x2;
+const SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP: u32 = 0x4;
+/// `TOKEN_MANDATORY_POLICY_OFF`: no mandatory integrity policy is enforced
+/// for the token.
+pub const TOKEN_MANDATORY_POLICY_OFF: u32 = 0x0;
+/// `TOKEN_MANDATORY_POLICY_NO_WRITE_UP`: the token refuses write-up while it
+/// is below the object's integrity level.
+pub const TOKEN_MANDATORY_POLICY_NO_WRITE_UP: u32 = 0x1;
+/// `TOKEN_MANDATORY_POLICY_NEW_PROCESS_MIN`: the token's child-process
+/// integrity policy; no mandatory integrity check is enforced for the token.
+pub const TOKEN_MANDATORY_POLICY_NEW_PROCESS_MIN: u32 = 0x2;
+const MEDIUM_INTEGRITY_RID: u32 = 0x2000;
 const SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE: u8 = 0x12;
 const SYSTEM_SCOPED_POLICY_ID_ACE_TYPE: u8 = 0x13;
+const OBJECT_INHERIT_ACE: u8 = 0x01;
+const CONTAINER_INHERIT_ACE: u8 = 0x02;
+const NO_PROPAGATE_INHERIT_ACE: u8 = 0x04;
 const INHERIT_ONLY_ACE: u8 = 0x08;
+const INHERITED_ACE: u8 = 0x10;
+const DACL_PROTECTED: u16 = 0x1000;
+const SACL_PROTECTED: u16 = 0x2000;
+
+/// `S-1-3-0`, CREATOR OWNER.
+const CREATOR_OWNER: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0];
+/// `S-1-3-1`, CREATOR GROUP.
+const CREATOR_GROUP: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 3, 1, 0, 0, 0];
 
 /// How the four generic rights map to specific ones for an object type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +148,12 @@ pub struct Token {
     pub user: Vec<u8>,
     /// Each group SID with its `SE_GROUP_*` attributes.
     pub groups: Vec<(Vec<u8>, u32)>,
+    /// `Token.MandatoryPolicy`: `TOKEN_MANDATORY_POLICY_OFF`,
+    /// `TOKEN_MANDATORY_POLICY_NO_WRITE_UP` or
+    /// `TOKEN_MANDATORY_POLICY_NEW_PROCESS_MIN`. With `NO_WRITE_UP` a token
+    /// below the object's integrity level refuses write-up; `OFF` and
+    /// `NEW_PROCESS_MIN` disable the mandatory check.
+    pub mandatory_policy: u32,
     pub privileges: Privileges,
 }
 
@@ -122,6 +171,12 @@ pub enum AccessError {
     },
     /// An ACE whose layout does not decode.
     MalformedAce { sacl: bool, ace_index: u16 },
+    /// A token `MandatoryPolicy` that is not one of `OFF`, `NO_WRITE_UP` or
+    /// `NEW_PROCESS_MIN`.
+    UnsupportedTokenPolicy { policy: u32 },
+    /// An object label policy with a bit outside `NO_WRITE_UP`,
+    /// `NO_READ_UP` and `NO_EXECUTE_UP`.
+    UnsupportedLabelPolicy { ace_index: u16, policy: u32 },
 }
 
 impl std::fmt::Display for AccessError {
@@ -141,6 +196,14 @@ impl std::fmt::Display for AccessError {
                 f,
                 "{} ACE {ace_index} does not decode",
                 if *sacl { "SACL" } else { "DACL" }
+            ),
+            Self::UnsupportedTokenPolicy { policy } => write!(
+                f,
+                "token mandatory policy {policy:#x} is not evaluated"
+            ),
+            Self::UnsupportedLabelPolicy { ace_index, policy } => write!(
+                f,
+                "SACL ACE {ace_index} has mandatory label policy {policy:#x}, a policy that is not evaluated"
             ),
         }
     }
@@ -167,6 +230,8 @@ pub fn access_check(
     let (Some(owner), Some(_)) = (sd.owner, sd.group) else {
         return Err(AccessError::MissingOwnerOrGroup);
     };
+    let label = mandatory_label(sd)?;
+    let mandatory_denied = mandatory_denied(token, &label)?;
     let aces: Vec<(bool, u32, &[u8])> = applicable_aces(sd)?
         .into_iter()
         .map(|a| (a.deny, a.mask, a.sid))
@@ -209,7 +274,7 @@ pub fn access_check(
             wanted
         };
         return Ok(Decision {
-            granted: granted | all,
+            granted: (granted | all) & !mandatory_denied,
             allowed: true,
         }
         .finish(wanted, maximum));
@@ -246,10 +311,220 @@ pub fn access_check(
         }
     }
     Ok(Decision {
-        granted,
+        granted: granted & !mandatory_denied,
         allowed: true,
     }
     .finish(wanted, maximum))
+}
+
+/// The kind of object being created: a file inherits object-inherit ACEs and a
+/// directory inherits container-inherit ACEs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewObject {
+    File,
+    Directory,
+}
+
+/// Builds the descriptor of a new object created in `parent`, with its owner
+/// and group taken from `creator` when that supplies them and otherwise from
+/// `owner` and `group`. Inheritable ACEs from `parent` are copied as
+/// [MS-DTYP] `ComputeInheritedACLfromParent` describes, effective inherited
+/// ACEs are mapped with `mapping` and substitute CREATOR OWNER and CREATOR
+/// GROUP, and a `creator` descriptor's protected DACL or SACL keeps the
+/// parent's ACEs out of that ACL. Unsupported SACL policies are refused.
+pub fn created_descriptor(
+    parent: &SecurityDescriptor<'_>,
+    creator: Option<&SecurityDescriptor<'_>>,
+    object: NewObject,
+    owner: &[u8],
+    group: &[u8],
+    mapping: &GenericMapping,
+) -> Result<Vec<u8>, AccessError> {
+    let mut parts = DescriptorParts::from_descriptor(parent);
+    parts.owner = Some(
+        creator
+            .and_then(|c| c.owner)
+            .map_or(owner, |s| s.as_bytes())
+            .to_vec(),
+    );
+    parts.group = Some(
+        creator
+            .and_then(|c| c.group)
+            .map_or(group, |s| s.as_bytes())
+            .to_vec(),
+    );
+    let dacl_protected = creator.is_some_and(|c| c.header.control & DACL_PROTECTED != 0);
+    let sacl_protected = creator.is_some_and(|c| c.header.control & SACL_PROTECTED != 0);
+    parts.dacl = created_acl(
+        parent.dacl_state().acl(),
+        creator.and_then(|c| c.dacl()),
+        dacl_protected,
+        object,
+        owner,
+        group,
+        mapping,
+        false,
+    )?;
+    parts.sacl = created_acl(
+        parent.sacl_state().acl(),
+        creator.and_then(|c| c.sacl()),
+        sacl_protected,
+        object,
+        owner,
+        group,
+        mapping,
+        true,
+    )?;
+    let mut control = creator.map_or(parent.header.control, |c| c.header.control);
+    control &= !(DACL_PROTECTED | SACL_PROTECTED);
+    if dacl_protected {
+        control |= DACL_PROTECTED;
+    }
+    if sacl_protected {
+        control |= SACL_PROTECTED;
+    }
+    if creator.is_some() {
+        // The creator's present bits describe its absent or null ACLs; a
+        // non-null result keeps the bit set via the source control.
+    }
+    if parts.dacl.is_some() {
+        control |= 0x0004;
+    }
+    if parts.sacl.is_some() {
+        control |= 0x0010;
+    }
+    parts.control = control;
+    parts.layout.clear();
+    parts.tail.clear();
+    Ok(parts.encode())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn created_acl(
+    parent: Option<Acl<'_>>,
+    creator: Option<Acl<'_>>,
+    protected: bool,
+    object: NewObject,
+    owner: &[u8],
+    group: &[u8],
+    mapping: &GenericMapping,
+    sacl: bool,
+) -> Result<Option<OwnedAcl>, AccessError> {
+    let inherited = match parent {
+        Some(acl) => inherited_aces(acl, object, owner, group, mapping, sacl)?,
+        None => Vec::new(),
+    };
+    let mut aces = Vec::new();
+    let (mut revision, mut sbz1, mut sbz2, mut padding) = (2, 0, 0, Vec::new());
+    if let Some(acl) = creator {
+        if sacl {
+            check_supported_sacl(acl)?;
+        }
+        let mut owned = OwnedAcl::from_acl(acl);
+        revision = owned.revision;
+        sbz1 = owned.sbz1;
+        sbz2 = owned.sbz2;
+        padding = owned.padding;
+        for mut ace in owned.aces.drain(..) {
+            if protected {
+                ace.flags &= !INHERITED_ACE;
+            }
+            aces.push(ace);
+        }
+    }
+    if !protected {
+        aces.extend(inherited);
+    }
+    if creator.is_none() && parent.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(OwnedAcl {
+        revision,
+        sbz1,
+        sbz2,
+        aces,
+        padding,
+    }))
+}
+
+fn check_supported_sacl(acl: Acl<'_>) -> Result<(), AccessError> {
+    for (i, ace) in acl.aces().enumerate() {
+        if matches!(
+            ace.ace_type,
+            SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE | SYSTEM_SCOPED_POLICY_ID_ACE_TYPE
+        ) {
+            return Err(AccessError::Unsupported {
+                sacl: true,
+                ace_index: i as u16,
+                ace_type: ace.ace_type,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn inherited_aces(
+    acl: Acl<'_>,
+    object: NewObject,
+    owner: &[u8],
+    group: &[u8],
+    mapping: &GenericMapping,
+    sacl: bool,
+) -> Result<Vec<OwnedAce>, AccessError> {
+    if sacl {
+        check_supported_sacl(acl)?;
+    }
+    let mut out = Vec::new();
+    for ace in acl.aces() {
+        let flags =
+            ace.flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE | NO_PROPAGATE_INHERIT_ACE);
+        let (inherited, effective, new_flags) = match object {
+            NewObject::File => {
+                if flags & OBJECT_INHERIT_ACE != 0 {
+                    (true, true, INHERITED_ACE)
+                } else {
+                    (false, false, 0)
+                }
+            }
+            NewObject::Directory => {
+                if flags & CONTAINER_INHERIT_ACE != 0 {
+                    let mut f = INHERITED_ACE;
+                    if flags & NO_PROPAGATE_INHERIT_ACE == 0 {
+                        f |= CONTAINER_INHERIT_ACE;
+                        if flags & OBJECT_INHERIT_ACE != 0 {
+                            f |= OBJECT_INHERIT_ACE;
+                        }
+                    }
+                    (true, true, f)
+                } else if flags & OBJECT_INHERIT_ACE != 0 && flags & NO_PROPAGATE_INHERIT_ACE == 0 {
+                    (
+                        true,
+                        false,
+                        INHERITED_ACE | INHERIT_ONLY_ACE | OBJECT_INHERIT_ACE,
+                    )
+                } else {
+                    (false, false, 0)
+                }
+            }
+        };
+        if !inherited {
+            continue;
+        }
+        let mut owned = OwnedAce::from_ace(ace);
+        owned.flags = new_flags;
+        if effective {
+            if let AceBody::Fields { mask, sid, .. } = &mut owned.body {
+                *mask = mapping.map(*mask);
+                if sid.as_slice() == CREATOR_OWNER {
+                    *sid = owner.to_vec();
+                } else if sid.as_slice() == CREATOR_GROUP {
+                    *sid = group.to_vec();
+                }
+            }
+        }
+        out.push(owned);
+    }
+    Ok(out)
 }
 
 /// What decides one right in [`explain`].
@@ -268,6 +543,10 @@ pub enum Source {
     Allow { ace_index: u16 },
     /// The access-denied ACE at this position in the DACL denies the right.
     Deny { ace_index: u16 },
+    /// The mandatory integrity check refuses the right to a token of lower
+    /// integrity: its label ACE at this position in the SACL (or the implicit
+    /// medium default when `u16::MAX`), or the token's `MandatoryPolicy`.
+    MandatoryLabel { ace_index: u16 },
     /// Nothing grants the right, so it is not granted.
     Unmatched,
 }
@@ -275,7 +554,10 @@ pub enum Source {
 impl Source {
     /// Whether this source grants the right.
     pub fn grants(self) -> bool {
-        !matches!(self, Self::Deny { .. } | Self::Unmatched)
+        !matches!(
+            self,
+            Self::Deny { .. } | Self::MandatoryLabel { .. } | Self::Unmatched
+        )
     }
 }
 
@@ -303,6 +585,8 @@ pub fn explain(
     let (Some(owner), Some(_)) = (sd.owner, sd.group) else {
         return Err(AccessError::MissingOwnerOrGroup);
     };
+    let label = mandatory_label(sd)?;
+    let mandatory_denied = mandatory_denied(token, &label)?;
     let aces = applicable_aces(sd)?;
     let is_owner = holds(token, owner.as_bytes(), false);
     let owner_rights_present = aces.iter().any(|a| a.sid == OWNER_RIGHTS);
@@ -314,7 +598,11 @@ pub fn explain(
     }
     let mut out = Vec::new();
     for bit in (0..32).map(|b| 1u32 << b).filter(|b| wanted & b != 0) {
-        let source = if bit == ACCESS_SYSTEM_SECURITY {
+        let source = if bit & mandatory_denied != 0 {
+            Source::MandatoryLabel {
+                ace_index: label.ace_index,
+            }
+        } else if bit == ACCESS_SYSTEM_SECURITY {
             // Only the privilege grants it, and only when it was asked for:
             // AccessCheck does not include a privilege right in MAXIMUM_ALLOWED.
             if token.privileges.security && explicit & bit != 0 {
@@ -353,6 +641,142 @@ pub fn explain(
     Ok(out)
 }
 
+/// The object's mandatory label: its integrity level, policy mask and the
+/// SACL index of the ACE that named it (`u16::MAX` for the implicit medium
+/// default when no non-inherit-only label exists).
+#[derive(Debug, Clone, Copy)]
+struct MandatoryLabel {
+    ace_index: u16,
+    integrity_rid: u32,
+    policy: u32,
+}
+
+/// The first `SYSTEM_MANDATORY_LABEL_ACE` in the SACL, decoded. Decoding
+/// happens before any right is granted, so a malformed label is refused rather
+/// than replaced by the default.
+fn mandatory_label(sd: &SecurityDescriptor<'_>) -> Result<MandatoryLabel, AccessError> {
+    let default = MandatoryLabel {
+        ace_index: u16::MAX,
+        integrity_rid: MEDIUM_INTEGRITY_RID,
+        policy: SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
+    };
+    let Some(sacl) = sd.sacl_state().acl() else {
+        return Ok(default);
+    };
+    for (i, ace) in sacl.aces().enumerate() {
+        if ace.ace_type != SYSTEM_MANDATORY_LABEL_ACE_TYPE {
+            continue;
+        }
+        let index = i as u16;
+        let bytes = ace.as_bytes();
+        let malformed = Err(AccessError::MalformedAce {
+            sacl: true,
+            ace_index: index,
+        });
+        if bytes.len() < 16 {
+            return malformed;
+        }
+        let count = usize::from(bytes[9]);
+        let sid_len = count.checked_mul(4).and_then(|n| n.checked_add(8));
+        let Some(sid_len) = sid_len else {
+            return malformed;
+        };
+        if bytes.len() < 8 + sid_len {
+            return malformed;
+        }
+        let sid = &bytes[8..8 + sid_len];
+        let Some(rid) = integrity_rid(sid) else {
+            return malformed;
+        };
+        if ace.flags & INHERIT_ONLY_ACE != 0 {
+            return Ok(default);
+        }
+        let policy = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        if policy
+            & !(SYSTEM_MANDATORY_LABEL_NO_WRITE_UP
+                | SYSTEM_MANDATORY_LABEL_NO_READ_UP
+                | SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP)
+            != 0
+        {
+            return Err(AccessError::UnsupportedLabelPolicy {
+                ace_index: index,
+                policy,
+            });
+        }
+        return Ok(MandatoryLabel {
+            ace_index: index,
+            integrity_rid: rid,
+            policy,
+        });
+    }
+    Ok(default)
+}
+
+/// The RID of an integrity-level SID (`S-1-16-<rid>`).
+fn integrity_rid(sid: &[u8]) -> Option<u32> {
+    if sid.len() != 12 || sid[0] != 1 || sid[1] != 1 {
+        return None;
+    }
+    if sid[2..8] != [0, 0, 0, 0, 0, 16] {
+        return None;
+    }
+    Some(u32::from_le_bytes([sid[8], sid[9], sid[10], sid[11]]))
+}
+
+/// The token's integrity level: the highest `S-1-16-*` SID among its groups,
+/// or medium when the token names none.
+fn token_integrity_rid(token: &Token) -> u32 {
+    token
+        .groups
+        .iter()
+        .filter_map(|(sid, _)| integrity_rid(sid))
+        .max()
+        .unwrap_or(MEDIUM_INTEGRITY_RID)
+}
+
+/// The rights a lower-integrity token is refused by its own `MandatoryPolicy`
+/// (`NO_WRITE_UP`) and `label` (`NO_*_UP`).
+fn mandatory_denied(token: &Token, label: &MandatoryLabel) -> Result<u32, AccessError> {
+    if !matches!(
+        token.mandatory_policy,
+        TOKEN_MANDATORY_POLICY_OFF
+            | TOKEN_MANDATORY_POLICY_NO_WRITE_UP
+            | TOKEN_MANDATORY_POLICY_NEW_PROCESS_MIN
+    ) {
+        return Err(AccessError::UnsupportedTokenPolicy {
+            policy: token.mandatory_policy,
+        });
+    }
+    if token.mandatory_policy == TOKEN_MANDATORY_POLICY_OFF
+        || token.mandatory_policy == TOKEN_MANDATORY_POLICY_NEW_PROCESS_MIN
+    {
+        return Ok(0);
+    }
+    if token_integrity_rid(token) >= label.integrity_rid {
+        return Ok(0);
+    }
+    let mut denied = 0;
+    if token.mandatory_policy == TOKEN_MANDATORY_POLICY_NO_WRITE_UP
+        || label.policy & SYSTEM_MANDATORY_LABEL_NO_WRITE_UP != 0
+    {
+        denied |= FILE_WRITE_DATA
+            | FILE_APPEND_DATA
+            | FILE_DELETE_CHILD
+            | FILE_WRITE_EA
+            | FILE_WRITE_ATTRIBUTES
+            | DELETE
+            | WRITE_DAC
+            | WRITE_OWNER;
+    }
+    if label.policy & SYSTEM_MANDATORY_LABEL_NO_READ_UP != 0 {
+        denied |= FILE_READ_DATA | FILE_READ_EA | FILE_READ_ATTRIBUTES | READ_CONTROL;
+    }
+    if label.policy & SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP != 0 {
+        denied |= FILE_EXECUTE;
+    }
+    Ok(denied)
+}
+
 /// A DACL ACE that takes part in a decision, with its position in the DACL.
 struct Applicable<'a> {
     index: u16,
@@ -372,9 +796,7 @@ fn applicable_aces<'a>(sd: &SecurityDescriptor<'a>) -> Result<Vec<Applicable<'a>
         for (i, ace) in sacl.aces().enumerate() {
             if matches!(
                 ace.ace_type,
-                SYSTEM_MANDATORY_LABEL_ACE_TYPE
-                    | SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE
-                    | SYSTEM_SCOPED_POLICY_ID_ACE_TYPE
+                SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE | SYSTEM_SCOPED_POLICY_ID_ACE_TYPE
             ) {
                 return Err(AccessError::Unsupported {
                     sacl: true,
@@ -447,6 +869,77 @@ impl Decision {
             }
         }
     }
+}
+
+/// An operation on a mounted file or directory whose native rights are
+/// checked through [`access_check_operation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operation {
+    /// Traverse a directory (`FILE_TRAVERSE`).
+    Traverse,
+    /// Read data, attributes or extended attributes (`FILE_READ_*`).
+    Read,
+    /// Write or append data, attributes or extended attributes
+    /// (`FILE_WRITE_*`).
+    Write,
+    /// Create a file in a directory (`FILE_ADD_FILE`).
+    CreateFile,
+    /// Create a directory in a directory (`FILE_ADD_SUBDIRECTORY`).
+    CreateDirectory,
+    /// Delete a file or directory (`DELETE`).
+    Delete,
+    /// Rename a file or directory: `DELETE` on this object, and
+    /// [`Operation::CreateFile`] or [`Operation::CreateDirectory`] on the
+    /// directory it moves into.
+    Rename,
+    /// Edit the DACL (`WRITE_DAC`).
+    EditAcl,
+    /// Edit the owner or group (`WRITE_OWNER`).
+    EditOwner,
+}
+
+/// `FILE_READ_DATA`; also `FILE_LIST_DIRECTORY` on a directory.
+pub const FILE_READ_DATA: u32 = 0x0000_0001;
+/// `FILE_WRITE_DATA`; also `FILE_ADD_FILE` on a directory.
+pub const FILE_WRITE_DATA: u32 = 0x0000_0002;
+/// `FILE_APPEND_DATA`; also `FILE_ADD_SUBDIRECTORY` on a directory.
+pub const FILE_APPEND_DATA: u32 = 0x0000_0004;
+/// `FILE_DELETE_CHILD`.
+pub const FILE_DELETE_CHILD: u32 = 0x0000_0040;
+/// `FILE_READ_EA`.
+pub const FILE_READ_EA: u32 = 0x0000_0008;
+/// `FILE_WRITE_EA`.
+pub const FILE_WRITE_EA: u32 = 0x0000_0010;
+/// `FILE_EXECUTE`; also `FILE_TRAVERSE` on a directory.
+pub const FILE_EXECUTE: u32 = 0x0000_0020;
+/// `FILE_READ_ATTRIBUTES`.
+pub const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+/// `FILE_WRITE_ATTRIBUTES`.
+pub const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
+
+/// The rights Windows checks for `operation` on one object.
+pub fn required_access(operation: Operation) -> u32 {
+    match operation {
+        Operation::Traverse => FILE_EXECUTE,
+        Operation::Read => FILE_READ_DATA | FILE_READ_EA | FILE_READ_ATTRIBUTES,
+        Operation::Write => {
+            FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES
+        }
+        Operation::CreateFile => FILE_WRITE_DATA,
+        Operation::CreateDirectory => FILE_APPEND_DATA,
+        Operation::Delete | Operation::Rename => DELETE,
+        Operation::EditAcl => WRITE_DAC,
+        Operation::EditOwner => WRITE_OWNER,
+    }
+}
+
+/// Decides `operation` for `token` against `sd` through [`access_check`].
+pub fn access_check_operation(
+    sd: &SecurityDescriptor<'_>,
+    token: &Token,
+    operation: Operation,
+) -> Result<Decision, AccessError> {
+    access_check(sd, token, required_access(operation), &GenericMapping::FILE)
 }
 
 /// Whether `token` holds `sid`: as its user, as an enabled group, or (when
@@ -540,6 +1033,7 @@ mod tests {
                 (world(), SE_GROUP_ENABLED | 0x3),
                 (admins(), SE_GROUP_USE_FOR_DENY_ONLY),
             ],
+            mandatory_policy: 0,
             privileges: Privileges::default(),
         }
     }
@@ -692,17 +1186,17 @@ mod tests {
                 ace_type: 9
             })
         );
-        let label = descriptor(
+        let resource = descriptor(
             &other(),
             Some(&[ace(0, 0, 0x1, &world())]),
-            Some(&[ace(0x11, 0, 0x1, &sid(&[0x3000], 16))]),
+            Some(&[ace(0x12, 0, 0x1, &sid(&[0x3000], 16))]),
         );
         assert_eq!(
-            check(&label, &token(), 0x1),
+            check(&resource, &token(), 0x1),
             Err(AccessError::Unsupported {
                 sacl: true,
                 ace_index: 0,
-                ace_type: 0x11
+                ace_type: 0x12
             })
         );
         let mut no_owner = descriptor(&other(), Some(&[]), None);
@@ -713,6 +1207,287 @@ mod tests {
         );
     }
 
+    const NO_WRITE_UP: u32 = 0x1;
+    const NO_READ_UP: u32 = 0x2;
+    const NO_EXECUTE_UP: u32 = 0x4;
+
+    fn token_at(integrity_rid: u32) -> Token {
+        let mut t = token();
+        t.groups.push((sid(&[integrity_rid], 16), 0x20));
+        t.mandatory_policy = TOKEN_MANDATORY_POLICY_NO_WRITE_UP;
+        t
+    }
+
+    fn labelled(
+        owner: &[u8],
+        dacl: Option<&[Vec<u8>]>,
+        label_flags: u8,
+        policy: u32,
+        integrity_rid: u32,
+    ) -> Vec<u8> {
+        let label = ace(0x11, label_flags, policy, &sid(&[integrity_rid], 16));
+        descriptor(owner, dacl, Some(&[label]))
+    }
+
+    #[test]
+    fn mandatory_integrity_refuses_write_up_and_allows_read_down() {
+        const LOW: u32 = 0x1000;
+        const MEDIUM: u32 = 0x2000;
+        const HIGH: u32 = 0x3000;
+        let all = [ace(0, 0, GenericMapping::FILE.all, &world())];
+        let high = labelled(&other(), Some(&all), 0, NO_WRITE_UP, HIGH);
+        let medium = token_at(MEDIUM);
+        // A higher-integrity object refuses every write-class right to a
+        // lower-integrity token, while read, execute and synchronize pass.
+        for write in [
+            FILE_WRITE_DATA,
+            FILE_APPEND_DATA,
+            FILE_WRITE_EA,
+            FILE_WRITE_ATTRIBUTES,
+            DELETE,
+            WRITE_DAC,
+            WRITE_OWNER,
+        ] {
+            assert_eq!(check(&high, &medium, write), DENIED, "write {write:#x}");
+        }
+        for read in [
+            FILE_READ_DATA,
+            FILE_READ_EA,
+            FILE_READ_ATTRIBUTES,
+            FILE_EXECUTE,
+            READ_CONTROL,
+            0x0010_0000,
+        ] {
+            assert_eq!(check(&high, &medium, read), granted(read), "read {read:#x}");
+        }
+        let refused = FILE_WRITE_DATA
+            | FILE_APPEND_DATA
+            | FILE_DELETE_CHILD
+            | FILE_WRITE_EA
+            | FILE_WRITE_ATTRIBUTES
+            | DELETE
+            | WRITE_DAC
+            | WRITE_OWNER;
+        assert_eq!(
+            check(&high, &medium, MAXIMUM_ALLOWED),
+            granted(GenericMapping::FILE.all & !refused)
+        );
+        // Equal or higher integrity writes, and a lower object accepts a
+        // higher token.
+        assert_eq!(
+            check(&high, &token_at(HIGH), FILE_WRITE_DATA),
+            granted(FILE_WRITE_DATA)
+        );
+        let low = labelled(&other(), Some(&all), 0, NO_WRITE_UP, LOW);
+        assert_eq!(
+            check(&low, &medium, FILE_WRITE_DATA),
+            granted(FILE_WRITE_DATA)
+        );
+    }
+
+    #[test]
+    fn unlabelled_objects_are_medium_integrity() {
+        const LOW: u32 = 0x1000;
+        const MEDIUM: u32 = 0x2000;
+        let unlabelled = descriptor(&other(), Some(&[ace(0, 0, 0x3, &world())]), None);
+        assert_eq!(check(&unlabelled, &token_at(LOW), FILE_WRITE_DATA), DENIED);
+        assert_eq!(
+            check(&unlabelled, &token_at(LOW), FILE_READ_DATA),
+            granted(FILE_READ_DATA)
+        );
+        assert_eq!(
+            check(&unlabelled, &token_at(MEDIUM), FILE_WRITE_DATA),
+            granted(FILE_WRITE_DATA)
+        );
+        // A token with no integrity SID is medium too.
+        assert_eq!(
+            check(&unlabelled, &token(), FILE_WRITE_DATA),
+            granted(FILE_WRITE_DATA)
+        );
+    }
+
+    #[test]
+    fn mandatory_integrity_honours_its_read_execute_and_inherit_only_policies() {
+        const LOW: u32 = 0x1000;
+        const MEDIUM: u32 = 0x2000;
+        const HIGH: u32 = 0x3000;
+        let all = [ace(0, 0, 0x27, &world())];
+        let medium = token_at(MEDIUM);
+        let no_read = labelled(&other(), Some(&all), 0, NO_READ_UP, HIGH);
+        assert_eq!(check(&no_read, &medium, FILE_READ_DATA), DENIED);
+        assert_eq!(
+            check(&no_read, &medium, FILE_EXECUTE),
+            granted(FILE_EXECUTE)
+        );
+        // The token's own NO_WRITE_UP refuses write-up even when the label
+        // only refuses read-up.
+        assert_eq!(check(&no_read, &medium, FILE_WRITE_DATA), DENIED);
+        let no_execute = labelled(&other(), Some(&all), 0, NO_EXECUTE_UP, HIGH);
+        assert_eq!(check(&no_execute, &medium, FILE_EXECUTE), DENIED);
+        assert_eq!(
+            check(&no_execute, &medium, FILE_READ_DATA),
+            granted(FILE_READ_DATA)
+        );
+        assert_eq!(check(&no_execute, &medium, FILE_WRITE_DATA), DENIED);
+        // An inherit-only label is not this object's label: the object
+        // defaults to medium with no-write-up.
+        let inherited = labelled(&other(), Some(&all), INHERIT_ONLY_ACE, NO_READ_UP, HIGH);
+        assert_eq!(
+            check(&inherited, &token_at(LOW), FILE_READ_DATA),
+            granted(FILE_READ_DATA)
+        );
+        assert_eq!(check(&inherited, &token_at(LOW), FILE_WRITE_DATA), DENIED);
+        assert_eq!(
+            check(&inherited, &medium, FILE_WRITE_DATA),
+            granted(FILE_WRITE_DATA)
+        );
+    }
+
+    #[test]
+    fn token_mandatory_policy_refuses_write_up_to_a_higher_label() {
+        const LOW: u32 = 0x1000;
+        const MEDIUM: u32 = 0x2000;
+        const HIGH: u32 = 0x3000;
+        let all = [ace(0, 0, 0x27, &world())];
+        // The label itself only refuses read-up, but the token policy refuses
+        // write-up too while the token is below the object's integrity level.
+        let read_denied = labelled(&other(), Some(&all), 0, NO_READ_UP, HIGH);
+        let mut medium = token_at(MEDIUM);
+        medium.mandatory_policy = TOKEN_MANDATORY_POLICY_NO_WRITE_UP;
+        assert_eq!(check(&read_denied, &medium, FILE_WRITE_DATA), DENIED);
+        assert_eq!(check(&read_denied, &medium, FILE_READ_DATA), DENIED);
+        let refused = FILE_WRITE_DATA
+            | FILE_APPEND_DATA
+            | FILE_WRITE_EA
+            | FILE_WRITE_ATTRIBUTES
+            | DELETE
+            | WRITE_DAC
+            | WRITE_OWNER
+            | FILE_READ_DATA
+            | FILE_READ_EA
+            | FILE_READ_ATTRIBUTES
+            | READ_CONTROL;
+        assert_eq!(
+            check(&read_denied, &medium, MAXIMUM_ALLOWED),
+            granted(0x27 & !refused)
+        );
+        assert_eq!(
+            explained(&read_denied, &medium, FILE_READ_DATA | FILE_WRITE_DATA),
+            vec![
+                (FILE_READ_DATA, Source::MandatoryLabel { ace_index: 0 }),
+                (FILE_WRITE_DATA, Source::MandatoryLabel { ace_index: 0 }),
+            ]
+        );
+        // With the token policy off the object's label policy is not consulted.
+        let mut permissive = token_at(MEDIUM);
+        permissive.mandatory_policy = TOKEN_MANDATORY_POLICY_OFF;
+        assert_eq!(
+            check(&read_denied, &permissive, FILE_WRITE_DATA),
+            granted(FILE_WRITE_DATA)
+        );
+        assert_eq!(
+            check(&read_denied, &permissive, FILE_READ_DATA),
+            granted(FILE_READ_DATA)
+        );
+        // A token at or above the object's label is not restricted.
+        let mut equal = token_at(HIGH);
+        equal.mandatory_policy = TOKEN_MANDATORY_POLICY_NO_WRITE_UP;
+        assert_eq!(
+            check(&read_denied, &equal, FILE_WRITE_DATA),
+            granted(FILE_WRITE_DATA)
+        );
+        // The token policy also refuses write-up to an unlabelled object,
+        // whose implicit medium label is above a low token.
+        let unlabelled = descriptor(&other(), Some(&all), None);
+        let mut low = token_at(LOW);
+        low.mandatory_policy = TOKEN_MANDATORY_POLICY_NO_WRITE_UP;
+        assert_eq!(check(&unlabelled, &low, FILE_WRITE_DATA), DENIED);
+        assert_eq!(
+            check(&unlabelled, &low, FILE_READ_DATA),
+            granted(FILE_READ_DATA)
+        );
+    }
+
+    #[test]
+    fn token_mandatory_policy_off_and_new_process_min_disable_the_mandatory_check() {
+        const MEDIUM: u32 = 0x2000;
+        const HIGH: u32 = 0x3000;
+        let all = [ace(0, 0, 0x27, &world())];
+        let high = labelled(
+            &other(),
+            Some(&all),
+            0,
+            NO_WRITE_UP | NO_READ_UP | NO_EXECUTE_UP,
+            HIGH,
+        );
+        // [MS-DTYP] 2.5.3.3: Token.MandatoryPolicy OFF or NEW_PROCESS_MIN
+        // allows GENERIC_ALL and returns without consulting the object label.
+        for policy in [
+            TOKEN_MANDATORY_POLICY_OFF,
+            TOKEN_MANDATORY_POLICY_NEW_PROCESS_MIN,
+        ] {
+            let mut token = token_at(MEDIUM);
+            token.mandatory_policy = policy;
+            assert_eq!(
+                check(&high, &token, FILE_WRITE_DATA),
+                granted(FILE_WRITE_DATA),
+                "policy {policy:#x}"
+            );
+            assert_eq!(
+                check(&high, &token, FILE_READ_DATA),
+                granted(FILE_READ_DATA),
+                "policy {policy:#x}"
+            );
+            assert_eq!(
+                check(&high, &token, FILE_EXECUTE),
+                granted(FILE_EXECUTE),
+                "policy {policy:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn mandatory_integrity_refuses_delete_child_write_up_on_a_null_dacl() {
+        const MEDIUM: u32 = 0x2000;
+        const HIGH: u32 = 0x3000;
+        let null_dacl = labelled(&user(), None, 0, NO_WRITE_UP, HIGH);
+        assert_eq!(check(&null_dacl, &token_at(MEDIUM), 0x40), DENIED);
+    }
+
+    #[test]
+    fn mandatory_integrity_refuses_a_null_dacl_and_an_owner_right_by_policy() {
+        const MEDIUM: u32 = 0x2000;
+        const HIGH: u32 = 0x3000;
+        let null_dacl = labelled(&user(), None, 0, NO_WRITE_UP, HIGH);
+        let medium = token_at(MEDIUM);
+        assert_eq!(
+            check(&null_dacl, &medium, FILE_READ_DATA),
+            granted(FILE_READ_DATA)
+        );
+        assert_eq!(check(&null_dacl, &medium, FILE_WRITE_DATA), DENIED);
+        assert_eq!(check(&null_dacl, &medium, WRITE_DAC), DENIED);
+    }
+
+    #[test]
+    fn explain_names_the_mandatory_label_that_denies_write_up() {
+        const MEDIUM: u32 = 0x2000;
+        const HIGH: u32 = 0x3000;
+        let sd = labelled(
+            &other(),
+            Some(&[ace(0, 0, 0x3, &world())]),
+            0,
+            NO_WRITE_UP,
+            HIGH,
+        );
+        assert_eq!(
+            explained(&sd, &token_at(MEDIUM), 0x3),
+            vec![
+                (0x1, Source::Allow { ace_index: 0 }),
+                (0x2, Source::MandatoryLabel { ace_index: 0 }),
+            ]
+        );
+    }
+
     #[test]
     fn host_identity_conveys_nothing_without_the_token_saying_so() {
         // A token with no groups and no privileges, as root would hold if root
@@ -720,6 +1495,7 @@ mod tests {
         let bare = Token {
             user: user(),
             groups: vec![],
+            mandatory_policy: 0,
             privileges: Privileges::default(),
         };
         let sd = descriptor(
@@ -885,5 +1661,368 @@ mod tests {
             explain(&sd, &token(), 0x1, &GenericMapping::FILE),
             Err(AccessError::Unsupported { ace_index: 0, .. })
         ));
+    }
+
+    fn created(
+        parent: &[u8],
+        creator: Option<&[u8]>,
+        object: NewObject,
+        owner: &[u8],
+        group: &[u8],
+    ) -> Vec<u8> {
+        let p = SecurityDescriptor::parse(parent).expect("parent parses");
+        let c = creator.map(|b| SecurityDescriptor::parse(b).expect("creator parses"));
+        created_descriptor(&p, c.as_ref(), object, owner, group, &GenericMapping::FILE)
+            .expect("descriptor is created")
+    }
+
+    fn dacl_aces(sd: &SecurityDescriptor<'_>) -> Vec<OwnedAce> {
+        sd.dacl()
+            .map(|a| OwnedAcl::from_acl(a).aces)
+            .unwrap_or_default()
+    }
+
+    fn ace_sid(ace: &OwnedAce) -> Vec<u8> {
+        match &ace.body {
+            AceBody::Fields { sid, .. } => sid.clone(),
+            AceBody::Raw(_) => panic!("expected decoded ACE fields"),
+        }
+    }
+
+    fn ace_mask(ace: &OwnedAce) -> u32 {
+        match &ace.body {
+            AceBody::Fields { mask, .. } => *mask,
+            AceBody::Raw(_) => panic!("expected decoded ACE fields"),
+        }
+    }
+
+    #[test]
+    fn a_new_file_inherits_object_inherit_aces_with_creator_and_generic_mapping() {
+        let parent = descriptor(
+            &other(),
+            Some(&[
+                ace(0, CONTAINER_INHERIT_ACE, 0x1, &world()),
+                ace(0, OBJECT_INHERIT_ACE, GENERIC_READ, &world()),
+                ace(
+                    1,
+                    OBJECT_INHERIT_ACE | NO_PROPAGATE_INHERIT_ACE,
+                    DELETE,
+                    &world(),
+                ),
+                ace(
+                    0,
+                    OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                    0x1,
+                    &CREATOR_OWNER,
+                ),
+            ]),
+            None,
+        );
+        let child_bytes = created(&parent, None, NewObject::File, &user(), &sid(&[18], 5));
+        let child = SecurityDescriptor::parse(&child_bytes).expect("created descriptor parses");
+        let aces = dacl_aces(&child);
+        assert_eq!(
+            aces.len(),
+            3,
+            "the container-inherit-only ACE is not inherited"
+        );
+        assert_eq!(aces[0].flags, INHERITED_ACE);
+        assert_eq!(ace_mask(&aces[0]), GenericMapping::FILE.read);
+        assert_eq!(ace_sid(&aces[0]), world());
+        assert_eq!(aces[1].flags, INHERITED_ACE);
+        assert_eq!(ace_mask(&aces[1]), DELETE);
+        assert_eq!(aces[2].flags, INHERITED_ACE);
+        assert_eq!(ace_sid(&aces[2]), user(), "CREATOR OWNER becomes the owner");
+        // The effective inherited ACE decides for the child itself.
+        assert_eq!(
+            access_check(
+                &child,
+                &token(),
+                GenericMapping::FILE.read,
+                &GenericMapping::FILE
+            )
+            .expect("decided"),
+            Decision {
+                granted: GenericMapping::FILE.read,
+                allowed: true
+            }
+        );
+        assert_eq!(child.owner.expect("owner").as_bytes(), user());
+    }
+
+    #[test]
+    fn a_new_directory_inherits_container_flags_and_passes_them_on() {
+        let parent = descriptor(
+            &other(),
+            Some(&[
+                ace(0, CONTAINER_INHERIT_ACE, 0x2, &world()),
+                ace(0, CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE, 0x4, &world()),
+                ace(
+                    0,
+                    CONTAINER_INHERIT_ACE | NO_PROPAGATE_INHERIT_ACE,
+                    0x100,
+                    &world(),
+                ),
+                ace(0, OBJECT_INHERIT_ACE | INHERIT_ONLY_ACE, 0x1, &world()),
+                ace(
+                    0,
+                    OBJECT_INHERIT_ACE | NO_PROPAGATE_INHERIT_ACE,
+                    0x100,
+                    &world(),
+                ),
+            ]),
+            None,
+        );
+        let created_bytes = created(&parent, None, NewObject::Directory, &user(), &sid(&[18], 5));
+        let directory =
+            SecurityDescriptor::parse(&created_bytes).expect("created descriptor parses");
+        let aces = dacl_aces(&directory);
+        assert_eq!(aces.len(), 4);
+        assert_eq!(aces[0].flags, INHERITED_ACE | CONTAINER_INHERIT_ACE);
+        assert_eq!(
+            aces[1].flags,
+            INHERITED_ACE | CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE
+        );
+        assert_eq!(aces[2].flags, INHERITED_ACE);
+        assert_eq!(
+            aces[3].flags,
+            INHERITED_ACE | INHERIT_ONLY_ACE | OBJECT_INHERIT_ACE
+        );
+        // The inherit-only ACE does not decide access here, but a file in this
+        // directory inherits it as an effective ACE.
+        assert_eq!(
+            access_check(&directory, &token(), 0x1, &GenericMapping::FILE).expect("decided"),
+            Decision {
+                granted: 0,
+                allowed: false
+            }
+        );
+        let directory_bytes = directory.as_bytes().to_vec();
+        let file_bytes = created(
+            &directory_bytes,
+            None,
+            NewObject::File,
+            &user(),
+            &sid(&[18], 5),
+        );
+        let file = SecurityDescriptor::parse(&file_bytes).expect("created descriptor parses");
+        let file_aces = dacl_aces(&file);
+        assert_eq!(
+            file_aces.last().expect("inherited ACE").flags,
+            INHERITED_ACE
+        );
+        assert_eq!(
+            access_check(&file, &token(), 0x1, &GenericMapping::FILE).expect("decided"),
+            Decision {
+                granted: 0x1,
+                allowed: true
+            }
+        );
+    }
+
+    #[test]
+    fn a_creators_protected_dacl_and_sacl_keep_the_parents_aces_out() {
+        const HIGH: u32 = 0x3000;
+        const MEDIUM: u32 = 0x2000;
+        let parent = descriptor(
+            &other(),
+            Some(&[ace(
+                0,
+                OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                0x1,
+                &world(),
+            )]),
+            Some(&[ace(
+                0x11,
+                OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                NO_WRITE_UP,
+                &sid(&[HIGH], 16),
+            )]),
+        );
+        let mut explicit = descriptor(&user(), Some(&[ace(0, 0, 0x2, &user())]), Some(&[]));
+        explicit[2..4].copy_from_slice(
+            &(0x8000u16 | 0x0004 | 0x0010 | DACL_PROTECTED | SACL_PROTECTED).to_le_bytes(),
+        );
+        let protected_bytes = created(
+            &parent,
+            Some(&explicit),
+            NewObject::File,
+            &other(),
+            &sid(&[18], 5),
+        );
+        let protected =
+            SecurityDescriptor::parse(&protected_bytes).expect("created descriptor parses");
+        assert_ne!(protected.header.control & DACL_PROTECTED, 0);
+        assert_ne!(protected.header.control & SACL_PROTECTED, 0);
+        let aces = dacl_aces(&protected);
+        assert_eq!(aces.len(), 1, "the parent ACE is kept out");
+        assert_eq!(ace_mask(&aces[0]), 0x2);
+        assert_eq!(
+            access_check(
+                &protected,
+                &token_at(MEDIUM),
+                FILE_WRITE_DATA,
+                &GenericMapping::FILE
+            )
+            .expect("decided"),
+            Decision {
+                granted: 0x2,
+                allowed: true
+            },
+            "the parent's high label was not inherited"
+        );
+        let mut unprotected = explicit.clone();
+        unprotected[2..4].copy_from_slice(&(0x8000u16 | 0x0004 | 0x0010).to_le_bytes());
+        let child_bytes = created(
+            &parent,
+            Some(&unprotected),
+            NewObject::File,
+            &other(),
+            &sid(&[18], 5),
+        );
+        let child = SecurityDescriptor::parse(&child_bytes).expect("created descriptor parses");
+        assert_eq!(child.header.control & (DACL_PROTECTED | SACL_PROTECTED), 0);
+        let aces = dacl_aces(&child);
+        assert_eq!(aces.len(), 2, "the explicit ACE precedes the inherited one");
+        assert_eq!(aces[0].flags, 0);
+        assert_eq!(aces[1].flags, INHERITED_ACE);
+        assert_eq!(ace_mask(&aces[1]), 0x1);
+        assert_eq!(
+            access_check(
+                &child,
+                &token_at(MEDIUM),
+                FILE_WRITE_DATA,
+                &GenericMapping::FILE
+            )
+            .expect("decided"),
+            Decision {
+                granted: 0,
+                allowed: false
+            },
+            "the inherited high label refuses write-up"
+        );
+    }
+
+    #[test]
+    fn each_operation_requires_its_windows_rights() {
+        assert_eq!(required_access(Operation::Traverse), FILE_EXECUTE);
+        assert_eq!(
+            required_access(Operation::Read),
+            FILE_READ_DATA | FILE_READ_EA | FILE_READ_ATTRIBUTES
+        );
+        assert_eq!(
+            required_access(Operation::Write),
+            FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES
+        );
+        assert_eq!(required_access(Operation::CreateFile), FILE_WRITE_DATA);
+        assert_eq!(
+            required_access(Operation::CreateDirectory),
+            FILE_APPEND_DATA
+        );
+        assert_eq!(required_access(Operation::Delete), DELETE);
+        assert_eq!(required_access(Operation::Rename), DELETE);
+        assert_eq!(required_access(Operation::EditAcl), WRITE_DAC);
+        assert_eq!(required_access(Operation::EditOwner), WRITE_OWNER);
+    }
+
+    #[test]
+    fn each_operation_is_decided_by_its_rights_and_host_identity_conveys_nothing() {
+        let sd = descriptor(
+            &other(),
+            Some(&[ace(0, 0, GenericMapping::FILE.all, &world())]),
+            None,
+        );
+        let parsed = SecurityDescriptor::parse(&sd).expect("descriptor parses");
+        for op in [
+            Operation::Traverse,
+            Operation::Read,
+            Operation::Write,
+            Operation::CreateFile,
+            Operation::CreateDirectory,
+            Operation::Delete,
+            Operation::Rename,
+            Operation::EditAcl,
+            Operation::EditOwner,
+        ] {
+            let decision = access_check_operation(&parsed, &token(), op).expect("decided");
+            assert!(decision.allowed, "{op:?} is allowed by all file rights");
+            assert_eq!(decision.granted, required_access(op));
+        }
+        // Administrators-only rights do not apply to a bare token: the host
+        // root or Administrator identity conveys nothing by itself.
+        let admin_only = descriptor(
+            &other(),
+            Some(&[ace(0, 0, GenericMapping::FILE.all, &admins())]),
+            None,
+        );
+        let admin_sd = SecurityDescriptor::parse(&admin_only).expect("descriptor parses");
+        let bare = Token {
+            user: user(),
+            groups: vec![],
+            mandatory_policy: 0,
+            privileges: Privileges::default(),
+        };
+        assert!(
+            !access_check_operation(&admin_sd, &bare, Operation::Read)
+                .expect("decided")
+                .allowed
+        );
+        // WRITE_OWNER comes from the privilege when no ACE grants it, and
+        // DELETE is refused without an ACE or the owner's implicit rights.
+        let empty = descriptor(&other(), Some(&[]), None);
+        let empty_sd = SecurityDescriptor::parse(&empty).expect("descriptor parses");
+        assert!(
+            !access_check_operation(&empty_sd, &token(), Operation::EditAcl)
+                .expect("decided")
+                .allowed
+        );
+        assert!(
+            !access_check_operation(&empty_sd, &token(), Operation::Delete)
+                .expect("decided")
+                .allowed
+        );
+        let mut owner = token();
+        owner.privileges.take_ownership = true;
+        assert!(
+            access_check_operation(&empty_sd, &owner, Operation::EditOwner)
+                .expect("decided")
+                .allowed
+        );
+        // Rename needs DELETE on the object and CreateFile on its target.
+        let delete_only = descriptor(&other(), Some(&[ace(0, 0, DELETE, &world())]), None);
+        let delete_sd = SecurityDescriptor::parse(&delete_only).expect("descriptor parses");
+        assert!(
+            access_check_operation(&delete_sd, &token(), Operation::Rename)
+                .expect("decided")
+                .allowed
+        );
+        assert!(
+            !access_check_operation(&delete_sd, &token(), Operation::CreateFile)
+                .expect("decided")
+                .allowed
+        );
+    }
+
+    #[test]
+    fn an_unknown_mandatory_policy_is_refused() {
+        const MEDIUM: u32 = 0x2000;
+        let sd = descriptor(&other(), Some(&[ace(0, 0, 0x2, &world())]), None);
+        let mut unknown_token = token();
+        unknown_token.mandatory_policy = 0x4;
+        assert!(
+            check(&sd, &unknown_token, FILE_WRITE_DATA).is_err(),
+            "an unknown token mandatory policy is refused"
+        );
+        let unknown_label = labelled(
+            &other(),
+            Some(&[ace(0, 0, 0x2, &world())]),
+            0,
+            NO_WRITE_UP | NO_READ_UP | NO_EXECUTE_UP | 0x8,
+            MEDIUM,
+        );
+        assert!(
+            check(&unknown_label, &token_at(MEDIUM), FILE_WRITE_DATA).is_err(),
+            "an unknown object label policy is refused"
+        );
     }
 }

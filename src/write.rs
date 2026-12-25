@@ -479,6 +479,42 @@ fn inherited_security_id_io<T: BlockIo + ?Sized>(
     )))
 }
 
+/// Pick the security id for a newly created child. A parent descriptor with
+/// inheritable ACEs gives its child the inherited descriptor written through
+/// `$Secure`; when there is nothing to inherit the parent's validated id (or
+/// the volume's default) is kept as before.
+fn created_security_id_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    parent_path: &str,
+    object: crate::access_check::NewObject,
+) -> Result<u32, Error> {
+    use crate::access_check::{created_descriptor, GenericMapping};
+    let parent_id = inherited_security_id_io(io, parent_path)?;
+    let parent_bytes = crate::sds::descriptor_by_id_io(io, parent_id)?;
+    let parent = crate::security_descriptor::SecurityDescriptor::parse(&parent_bytes)
+        .map_err(|e| Error::refused(format!("parent '{parent_path}' descriptor: {e}")))?;
+    let inheritable = |acl: Option<crate::security_descriptor::Acl<'_>>| {
+        acl.is_some_and(|acl| acl.aces().any(|ace| ace.flags & (0x01 | 0x02) != 0))
+    };
+    if !inheritable(parent.dacl_state().acl()) && !inheritable(parent.sacl_state().acl()) {
+        return Ok(parent_id);
+    }
+    let owner = parent
+        .owner
+        .ok_or_else(|| Error::refused(format!("parent '{parent_path}' has no owner SID")))?
+        .as_bytes()
+        .to_vec();
+    let group = parent
+        .group
+        .ok_or_else(|| Error::refused(format!("parent '{parent_path}' has no group SID")))?
+        .as_bytes()
+        .to_vec();
+    let inherited =
+        created_descriptor(&parent, None, object, &owner, &group, &GenericMapping::FILE)
+            .map_err(|e| Error::refused(format!("create in '{parent_path}': {e}")))?;
+    crate::sds::add_io(io, &inherited)
+}
+
 fn assign_new_record_security_id(record: &mut [u8], security_id: u32) -> Result<(), Error> {
     let offset = si_security_id_offset(record)?;
     record[offset..offset + 4].copy_from_slice(&security_id.to_le_bytes());
@@ -676,10 +712,10 @@ pub fn write_at_io<T: BlockIo + ?Sized>(
     // Refused before the record's `$DATA` is looked at: a metafile such as
     // `$Extend` has none, and would otherwise fail on that instead.
     refuse_metafile_io(io, rec, "write_at")?;
-    check_quota_recharge_io(io, rec)?;
     let end = offset
         .checked_add(data.len() as u64)
         .ok_or(Error::io("offset + len overflow"))?;
+    check_quota_recharge_io(io, rec, Some(end))?;
     // POSITIONAL WRITES START AND EXTEND FILES (#500).
     //
     // This took only a non-resident `$DATA`, and only inside its current
@@ -1137,7 +1173,7 @@ pub fn truncate_io<T: BlockIo + ?Sized>(
 ) -> Result<u64, Error> {
     let rec = resolve_path_to_record_number_io(io, file_path)?;
     refuse_metafile_io(io, rec, "truncate")?;
-    check_quota_recharge_io(io, rec)?;
+    check_quota_recharge_io(io, rec, Some(new_size))?;
     // A FILE WITH AN $ATTRIBUTE_LIST IS RESIZED THROUGH IT.
     //
     // Its unnamed `$DATA` may be in an extension record, where the base
@@ -1192,7 +1228,7 @@ fn truncate_resident_data_io<T: BlockIo + ?Sized>(
     if size == value.len() {
         return Ok(());
     }
-    check_quota_recharge_io(io, rec)?;
+    check_quota_recharge_io(io, rec, Some(new_size))?;
     value
         .try_reserve_exact(size.saturating_sub(value.len()))
         .map_err(|e| Error::no_space(format!("truncate: cannot hold {size} bytes: {e}")))?;
@@ -1442,6 +1478,10 @@ pub fn grow_nonresident_by_record_number_io<T: BlockIo + ?Sized>(
             "grow: new_size {new_size} not greater than current {current_len}"
         )));
     }
+    // Work out the charge the larger stream would cost before any cluster
+    // is allocated or the record changes, so an enforced hard limit or
+    // unchargeable owner refuses with the volume unchanged (#1586).
+    check_quota_recharge_io(io, record_number, Some(new_size))?;
 
     let mapping_offset = loc
         .non_resident_mapping_pairs_offset
@@ -2409,7 +2449,7 @@ use crate::mft_bitmap::FIRST_USER_RECORD;
 const ROOT_RECORD: u64 = 5;
 const EXTEND_RECORD: u64 = 11;
 
-fn refuse_metafile_io<T: BlockIo + ?Sized>(
+pub(crate) fn refuse_metafile_io<T: BlockIo + ?Sized>(
     io: &mut T,
     record_number: u64,
     what: &str,
@@ -2673,8 +2713,19 @@ pub fn create_file_io<T: BlockIo + ?Sized>(
     parent_path: &str,
     basename: &str,
 ) -> Result<u64, Error> {
+    let prepared = prepare_create_io(io, parent_path, basename, false, "create")?;
     let charge = quota_charge_for_create_io(io, parent_path)?;
-    let rec = create_file_unstamped_io(io, parent_path, basename)?;
+    let rec = match create_file_unstamped_io(io, parent_path, basename, prepared) {
+        Ok(rec) => rec,
+        Err(e) => {
+            return Err(match abandon_created_quota_io(io, charge) {
+                Ok(()) => e,
+                Err(cleanup) => e.map_message(|m| {
+                    format!("{m} (removing the new quota owner entry failed: {cleanup})")
+                }),
+            });
+        }
+    };
     charge_created_io(io, rec, charge)?;
     let parent = resolve_path_to_record_number_io(io, parent_path)?;
     stamp_written_io(io, parent)?;
@@ -2683,11 +2734,24 @@ pub fn create_file_io<T: BlockIo + ?Sized>(
 
 /// [`create_file_io`] without advancing the times of what it changed; see
 /// [`stamp_written_io`].
-fn create_file_unstamped_io<T: BlockIo + ?Sized>(
+/// What a new file or directory needs from its parent, validated before
+/// any quota owner mapping is written.
+struct PreparedCreate {
+    parent_rec: u64,
+    params: crate::mft_io::BootParams,
+    parent_record_bytes: Vec<u8>,
+    parent_has_overflow: bool,
+}
+
+/// Validate a create in `parent_path` before anything is written: the
+/// basename, parent directory, absent name and room for the index entry.
+fn prepare_create_io<T: BlockIo + ?Sized>(
     io: &mut T,
     parent_path: &str,
     basename: &str,
-) -> Result<u64, Error> {
+    is_dir: bool,
+    operation: &str,
+) -> Result<PreparedCreate, Error> {
     // The directory index is ordered by COLLATION_FILE_NAME, so a
     // lookup in it has to fold case the same way the insert did;
     // see `index_io::find_index_entry`.
@@ -2695,7 +2759,7 @@ fn create_file_unstamped_io<T: BlockIo + ?Sized>(
     validate_basename(basename)?;
 
     let parent_rec = resolve_path_to_record_number_io(io, parent_path)?;
-    refuse_metafile_io(io, parent_rec, &format!("create in {parent_path}"))?;
+    refuse_metafile_io(io, parent_rec, &format!("{operation} in {parent_path}"))?;
 
     // Read parent; check it's a directory and remember whether its index
     // has an $INDEX_ALLOCATION child tree.
@@ -2731,10 +2795,30 @@ fn create_file_unstamped_io<T: BlockIo + ?Sized>(
             parent_rec,
             &parent_record_bytes,
             basename,
-            false,
+            is_dir,
             &upcase,
         )?;
     }
+    Ok(PreparedCreate {
+        parent_rec,
+        params,
+        parent_record_bytes,
+        parent_has_overflow,
+    })
+}
+
+fn create_file_unstamped_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    parent_path: &str,
+    basename: &str,
+    prepared: PreparedCreate,
+) -> Result<u64, Error> {
+    let PreparedCreate {
+        parent_rec,
+        params,
+        parent_record_bytes,
+        parent_has_overflow,
+    } = prepared;
 
     // Allocate a free MFT record.
     let (mbm, new_rec) = crate::mft_bitmap::find_or_grow_free_record_io(io, 24)?;
@@ -2743,7 +2827,8 @@ fn create_file_unstamped_io<T: BlockIo + ?Sized>(
     // parent_reference. Sequence is at record header offset +0x10.
     let parent_seq = crate::mft_io::record_sequence(&parent_record_bytes);
     let parent_reference = crate::record_build::encode_file_reference(parent_rec, parent_seq);
-    let security_id = inherited_security_id_io(io, parent_path)?;
+    let security_id =
+        created_security_id_io(io, parent_path, crate::access_check::NewObject::File)?;
 
     // Build the new record.
     let nt_time = crate::record_build::nt_time_now();
@@ -3831,8 +3916,19 @@ pub fn mkdir_io<T: BlockIo + ?Sized>(
     parent_path: &str,
     basename: &str,
 ) -> Result<u64, Error> {
+    let prepared = prepare_create_io(io, parent_path, basename, true, "mkdir")?;
     let charge = quota_charge_for_create_io(io, parent_path)?;
-    let rec = mkdir_unstamped_io(io, parent_path, basename)?;
+    let rec = match mkdir_unstamped_io(io, parent_path, basename, prepared) {
+        Ok(rec) => rec,
+        Err(e) => {
+            return Err(match abandon_created_quota_io(io, charge) {
+                Ok(()) => e,
+                Err(cleanup) => e.map_message(|m| {
+                    format!("{m} (removing the new quota owner entry failed: {cleanup})")
+                }),
+            });
+        }
+    };
     charge_created_io(io, rec, charge)?;
     let parent = resolve_path_to_record_number_io(io, parent_path)?;
     stamp_written_io(io, parent)?;
@@ -3845,56 +3941,21 @@ fn mkdir_unstamped_io<T: BlockIo + ?Sized>(
     io: &mut T,
     parent_path: &str,
     basename: &str,
+    prepared: PreparedCreate,
 ) -> Result<u64, Error> {
-    // The directory index is ordered by COLLATION_FILE_NAME, so a
-    // lookup in it has to fold case the same way the insert did;
-    // see `index_io::find_index_entry`.
-    let upcase = crate::upcase::UpcaseTable::load_io(io)?;
-    validate_basename(basename)?;
-
-    let parent_rec = resolve_path_to_record_number_io(io, parent_path)?;
-    refuse_metafile_io(io, parent_rec, &format!("mkdir in {parent_path}"))?;
-
-    let (params, parent_record_bytes) = read_mft_record_io(io, parent_rec)?;
-    let parent_flags = crate::mft_io::record_flags(&parent_record_bytes);
-    if parent_flags & crate::mft_io::MFT_FLAG_DIRECTORY == 0 {
-        return Err(Error::not_directory(format!(
-            "parent '{parent_path}' is not a directory"
-        )));
-    }
-    let ir_flags = index_io::index_root_flags(&parent_record_bytes)
-        .ok_or_else(|| missing_index_root(&parent_record_bytes, "add a name to a directory"))?;
-    let parent_has_overflow = ir_flags & index_io::IH_FLAG_HAS_SUBNODES != 0;
-    if index_io::find_index_entry(&parent_record_bytes, basename, Some(&upcase))?.is_some() {
-        return Err(Error::exists(format!(
-            "'{basename}' already exists in '{parent_path}'"
-        )));
-    }
-    if parent_has_overflow {
-        let ia = idx_block::load_for_directory_io(io, parent_rec)?;
-        for vcn in ia.tree_block_vcns(io)? {
-            let blk = idx_block::read_indx_block_io(io, &ia, vcn)?;
-            if index_io::find_entry_in_indx_block(&blk, basename, Some(&upcase))?.is_some() {
-                return Err(Error::exists(format!(
-                    "'{basename}' already exists in '{parent_path}'"
-                )));
-            }
-        }
-        preflight_parent_insert_io(
-            io,
-            parent_rec,
-            &parent_record_bytes,
-            basename,
-            true,
-            &upcase,
-        )?;
-    }
+    let PreparedCreate {
+        parent_rec,
+        params,
+        parent_record_bytes,
+        parent_has_overflow,
+    } = prepared;
 
     let (mbm, new_rec) = crate::mft_bitmap::find_or_grow_free_record_io(io, 24)?;
 
     let parent_seq = crate::mft_io::record_sequence(&parent_record_bytes);
     let parent_reference = crate::record_build::encode_file_reference(parent_rec, parent_seq);
-    let security_id = inherited_security_id_io(io, parent_path)?;
+    let security_id =
+        created_security_id_io(io, parent_path, crate::access_check::NewObject::Directory)?;
 
     let nt_time = crate::record_build::nt_time_now();
     // CONTINUE THE SLOT'S HISTORY RATHER THAN RESTARTING IT. This was
@@ -4821,10 +4882,23 @@ fn drop_view_index_entries_io<T: BlockIo + ?Sized>(
 /// `$Q`'s quota control entry, under owner id 1, whose flags say whether
 /// the volume tracks quotas (Linux-NTFS documentation, `$Quota`).
 pub(crate) const QUOTA_CONTROL_OWNER: u32 = 1;
+/// The only `$Q` record version this crate charges and refunds under.
+pub(crate) const QUOTA_RECORD_VERSION: u32 = 2;
 pub(crate) const QUOTA_FLAG_TRACKING_ENABLED: u32 = 0x10;
 /// In a `$Q` entry's data: its flags, and the bytes its owner is charged.
 pub(crate) const QUOTA_DATA_FLAGS: usize = 0x04;
 pub(crate) const QUOTA_DATA_BYTES_USED: usize = 0x08;
+/// In a `$Q` entry's data: when the entry was created or changed.
+pub(crate) const QUOTA_DATA_CHANGE_TIME: usize = 0x10;
+/// In a `$Q` entry's data: its owner's warning limit, in bytes.
+pub(crate) const QUOTA_DATA_WARNING_LIMIT: usize = 0x18;
+/// In a `$Q` entry's data: its owner's hard limit, in bytes.
+pub(crate) const QUOTA_DATA_HARD_LIMIT: usize = 0x20;
+/// In a `$Q` entry's data: when it went past its warning limit.
+pub(crate) const QUOTA_DATA_EXCEEDED_TIME: usize = 0x28;
+
+/// In a `$Q` owner entry's flags: usage is past the owner's warning limit.
+pub(crate) const QUOTA_FLAG_LIMIT_REACHED: u32 = 0x2;
 
 /// The owner a record is charged to and what it is charged, from its
 /// `$STANDARD_INFORMATION`; `None` for the 48-byte form, which has no quota
@@ -4849,6 +4923,8 @@ struct QuotaRefund {
     quota_rec: u64,
     owner: u32,
     data: Vec<u8>,
+    /// The new owner SID when this charge added its `$O` and `$Q` entries.
+    new_sid: Option<Vec<u8>>,
 }
 
 /// What the file whose record is `record` gives back to its owner's quota
@@ -4912,15 +4988,29 @@ fn quota_move_io<T: BlockIo + ?Sized>(
     };
     let control = entry(io, QUOTA_CONTROL_OWNER)?
         .ok_or_else(|| Error::io(format!("{path}: $Q has no quota control entry")))?;
-    if field(&control, QUOTA_DATA_FLAGS, 4)? & u64::from(QUOTA_FLAG_TRACKING_ENABLED) == 0 {
+    let version = field(&control, 0, 4)?;
+    if version != u64::from(QUOTA_RECORD_VERSION) {
+        return Err(Error::io(format!(
+            "{path}: unsupported $Q record version {version}"
+        )));
+    }
+    let control_flags = field(&control, QUOTA_DATA_FLAGS, 4)?;
+    if control_flags & u64::from(QUOTA_FLAG_TRACKING_ENABLED) == 0 {
         return Ok(None);
     }
+    let enforced = control_flags & u64::from(crate::quota::QUOTA_FLAG_ENFORCEMENT_ENABLED) != 0;
     let mut data = entry(io, owner)?.ok_or_else(|| {
         Error::io(format!(
             "{path}: the file is charged {charge} bytes to owner {owner}, who has no $Q \
              entry; chkdsk rebuilds the quota accounting"
         ))
     })?;
+    let version = field(&data, 0, 4)?;
+    if version != u64::from(QUOTA_RECORD_VERSION) {
+        return Err(Error::io(format!(
+            "{path}: unsupported $Q record version {version}"
+        )));
+    }
     let used = field(&data, QUOTA_DATA_BYTES_USED, 8)?;
     let left = used.checked_sub(charge).ok_or_else(|| {
         Error::io(format!(
@@ -4933,11 +5023,42 @@ fn quota_move_io<T: BlockIo + ?Sized>(
             "{path}: owner {owner} is charged {used} bytes in $Q, too many to add {to} to"
         ))
     })?;
+    if enforced && left > used {
+        let hard_limit = field(&data, QUOTA_DATA_HARD_LIMIT, 8)?;
+        if left > hard_limit {
+            return Err(Error::no_space(format!(
+                "{path}: owner {owner} would be charged {left} bytes, over its hard limit of \
+                 {hard_limit} bytes"
+            )));
+        }
+    }
+    let warning_limit = field(&data, QUOTA_DATA_WARNING_LIMIT, 8)?;
+    let over_warning = left > warning_limit;
+    let exceeded = if over_warning {
+        let recorded = field(&data, QUOTA_DATA_EXCEEDED_TIME, 8)?;
+        if recorded == 0 {
+            crate::record_build::nt_time_now()
+        } else {
+            recorded
+        }
+    } else {
+        0
+    };
+    let mut flags = field(&data, QUOTA_DATA_FLAGS, 4)? as u32;
+    if over_warning {
+        flags |= QUOTA_FLAG_LIMIT_REACHED;
+    } else {
+        flags &= !QUOTA_FLAG_LIMIT_REACHED;
+    }
+    data[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4].copy_from_slice(&flags.to_le_bytes());
+    data[QUOTA_DATA_EXCEEDED_TIME..QUOTA_DATA_EXCEEDED_TIME + 8]
+        .copy_from_slice(&exceeded.to_le_bytes());
     data[QUOTA_DATA_BYTES_USED..QUOTA_DATA_BYTES_USED + 8].copy_from_slice(&left.to_le_bytes());
     Ok(Some(QuotaRefund {
         quota_rec,
         owner,
         data,
+        new_sid: None,
     }))
 }
 
@@ -4958,11 +5079,419 @@ fn quota_charge_for_create_io<T: BlockIo + ?Sized>(
 ) -> Result<Option<(QuotaRefund, u64)>, Error> {
     let parent = resolve_path_to_record_number_io(io, parent_path)?;
     let (params, record) = read_mft_record_io(io, parent)?;
-    let Some((owner, _)) = quota_charge_of(&record).filter(|&(o, _)| o != 0) else {
+    let Some((parent_owner, _)) = quota_charge_of(&record) else {
         return Ok(None);
     };
     let charge = params.file_record_size;
-    Ok(quota_move_io(io, owner, 0, charge)?.map(|entry| (entry, charge)))
+    let path = view_index::QUOTA_PATH;
+    let quota_rec = resolve_path_to_record_number_io(io, path).map_err(|e| {
+        e.context(format!(
+            "{path}, which holds the quota usage files are charged to"
+        ))
+    })?;
+    let control = view_index::data_io(
+        io,
+        quota_rec,
+        view_index::QUOTA_INDEX,
+        &QUOTA_CONTROL_OWNER.to_le_bytes(),
+    )
+    .map_err(|e| e.context(path))?
+    .ok_or_else(|| Error::io(format!("{path}: $Q has no quota control entry")))?;
+    let field = |data: &[u8], at: usize, n: usize| -> Result<u64, Error> {
+        let bytes = data
+            .get(at..at + n)
+            .ok_or_else(|| Error::io(format!("{path}: a $Q entry of {} bytes", data.len())))?;
+        let mut value = [0u8; 8];
+        value[..n].copy_from_slice(bytes);
+        Ok(u64::from_le_bytes(value))
+    };
+    let version = field(&control, 0, 4)?;
+    if version != u64::from(QUOTA_RECORD_VERSION) {
+        return Err(Error::io(format!(
+            "{path}: unsupported $Q record version {version}"
+        )));
+    }
+    let control_flags = field(&control, QUOTA_DATA_FLAGS, 4)?;
+    if control_flags & u64::from(QUOTA_FLAG_TRACKING_ENABLED) == 0 {
+        return Ok(None);
+    }
+    // Windows charges a created file to the owner SID of its descriptor,
+    // looked up in `$O` and given a new owner id and `$Q` record when the
+    // SID is new to the volume, not copied from the parent's owner id.
+    let owner_sid = crate::sds::file_descriptor_io(io, parent_path)
+        .ok()
+        .and_then(|bytes| {
+            crate::security_descriptor::SecurityDescriptor::parse(&bytes)
+                .ok()
+                .and_then(|sd| sd.owner.map(|sid| sid.as_bytes().to_vec()))
+        });
+    let Some(owner_sid) = owner_sid else {
+        return Ok(quota_move_io(io, parent_owner, 0, charge)?.map(|entry| (entry, charge)));
+    };
+    for (sid, _) in view_index::keys_io(io, quota_rec, crate::quota::OWNER_INDEX)
+        .map_err(|e| e.context(path))?
+    {
+        if sid == owner_sid {
+            let data = view_index::data_io(io, quota_rec, crate::quota::OWNER_INDEX, &sid)
+                .map_err(|e| e.context(path))?
+                .ok_or_else(|| Error::io(format!("{path}: an $O key with no entry")))?;
+            let owner = data
+                .get(..4)
+                .ok_or_else(|| Error::io(format!("{path}: an $O entry of {} bytes", data.len())))?;
+            let owner = u32::from_le_bytes(owner.try_into().expect("four bytes"));
+            return Ok(quota_move_io(io, owner, 0, charge)?.map(|entry| (entry, charge)));
+        }
+    }
+    // A new SID gets max non-control owner id + 1, as Windows assigns
+    // them in order.
+    let mut next = 0x100u32;
+    for (key, _) in
+        view_index::keys_io(io, quota_rec, view_index::QUOTA_INDEX).map_err(|e| e.context(path))?
+    {
+        let id: [u8; 4] = key
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::io(format!("{path}: a $Q key of {} bytes", key.len())))?;
+        let id = u32::from_le_bytes(id);
+        if id != QUOTA_CONTROL_OWNER && id >= next {
+            next = id
+                .checked_add(1)
+                .ok_or_else(|| Error::io(format!("{path}: no owner id past {id}")))?;
+        }
+    }
+    let owner = next;
+    let mut q = control[..0x30].to_vec();
+    q[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4].copy_from_slice(&1u32.to_le_bytes());
+    q[QUOTA_DATA_BYTES_USED..QUOTA_DATA_BYTES_USED + 8].copy_from_slice(&0u64.to_le_bytes());
+    // Windows stamps a new owner's $Q entry with when it was added
+    // (quota-new-owner.txt of the Windows run: both new owners carry the
+    // time the entry was created).
+    q[QUOTA_DATA_CHANGE_TIME..QUOTA_DATA_CHANGE_TIME + 8]
+        .copy_from_slice(&crate::record_build::nt_time_now().to_le_bytes());
+    q[0x28..0x30].copy_from_slice(&0u64.to_le_bytes());
+    q.extend_from_slice(&owner_sid);
+    let o_data = owner.to_le_bytes();
+    let key = owner.to_le_bytes();
+    view_index::check_put_io(
+        io,
+        quota_rec,
+        crate::quota::OWNER_INDEX,
+        &owner_sid,
+        &o_data,
+    )
+    .map_err(|e| e.context(path))?;
+    view_index::check_put_io(io, quota_rec, view_index::QUOTA_INDEX, &key, &q)
+        .map_err(|e| e.context(path))?;
+    let enforced = control_flags & u64::from(crate::quota::QUOTA_FLAG_ENFORCEMENT_ENABLED) != 0;
+    if enforced {
+        let hard_limit = field(&control, QUOTA_DATA_HARD_LIMIT, 8)?;
+        if charge > hard_limit {
+            return Err(Error::no_space(format!(
+                "{path}: owner {owner} would be charged {charge} bytes, over its hard limit of {hard_limit} bytes"
+            )));
+        }
+    }
+    view_index::put_io(
+        io,
+        quota_rec,
+        crate::quota::OWNER_INDEX,
+        &owner_sid,
+        &o_data,
+    )
+    .map_err(|e| e.context(path))?;
+    if let Err(e) = view_index::put_io(io, quota_rec, view_index::QUOTA_INDEX, &key, &q)
+        .map_err(|e| e.context(path.to_string()))
+    {
+        let _ = view_index::remove_io(io, quota_rec, crate::quota::OWNER_INDEX, &owner_sid);
+        return Err(e);
+    }
+    match quota_move_io(io, owner, 0, charge) {
+        Ok(moved) => Ok(moved.map(|mut entry| {
+            entry.new_sid = Some(owner_sid.clone());
+            (entry, charge)
+        })),
+        Err(e) => {
+            let _ = view_index::remove_io(io, quota_rec, crate::quota::OWNER_INDEX, &owner_sid);
+            let _ = view_index::remove_io(io, quota_rec, view_index::QUOTA_INDEX, &key);
+            Err(e)
+        }
+    }
+}
+
+/// Remove the new owner mapping [`quota_charge_for_create_io`] wrote when
+/// the create it was planned for is refused before anything else changed.
+fn abandon_created_quota_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    charge: Option<(QuotaRefund, u64)>,
+) -> Result<(), Error> {
+    let Some((
+        QuotaRefund {
+            quota_rec,
+            owner,
+            new_sid: Some(sid),
+            ..
+        },
+        _,
+    )) = charge
+    else {
+        return Ok(());
+    };
+    let path = view_index::QUOTA_PATH;
+    view_index::remove_io(io, quota_rec, view_index::QUOTA_INDEX, &owner.to_le_bytes())
+        .map_err(|e| e.context(path))?;
+    view_index::remove_io(io, quota_rec, crate::quota::OWNER_INDEX, &sid)
+        .map_err(|e| e.context(path))?;
+    Ok(())
+}
+
+/// A planned move of an existing file's quota charge to the owner SID of
+/// its edited descriptor: what [`plan_quota_owner_change_io`] worked out
+/// with nothing written.
+pub(crate) struct QuotaOwnerChange {
+    rec: u64,
+    quota_rec: u64,
+    old_owner: u32,
+    new_owner: u32,
+    charged: u64,
+    /// The new `$O` and `$Q` entries when the new owner is new to the
+    /// volume.
+    new_entries: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+/// Work out what moving the file at `file_path` to the owner SID
+/// `new_owner_sid` costs its old and new owners, before anything is
+/// written (#1586, ACCESS-06). A file charged under tracking quotas
+/// moves its charge from its old owner's `$Q` entry to its new owner's,
+/// creating the new owner's `$O` mapping and `$Q` entry when the SID is
+/// new to the volume. An enforced hard limit the new owner would pass
+/// refuses with `NoSpace` before the edit writes anything. An old owner
+/// with no `$Q` entry, or charged less than the file is, refuses with
+/// the accounting error before anything is planned to move, so a refused
+/// change leaves the volume unchanged. `None` when
+/// the volume does not track quotas, the file is charged to nobody, or
+/// the new owner is already the owner.
+pub(crate) fn plan_quota_owner_change_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    file_path: &str,
+    new_owner_sid: &[u8],
+) -> Result<Option<QuotaOwnerChange>, Error> {
+    let rec = resolve_path_to_record_number_io(io, file_path)?;
+    let (_, record) = read_mft_record_io(io, rec)?;
+    let Some((old_owner, charged)) = quota_charge_of(&record).filter(|&(o, c)| o != 0 && c != 0)
+    else {
+        return Ok(None);
+    };
+    let path = view_index::QUOTA_PATH;
+    let quota_rec = resolve_path_to_record_number_io(io, path).map_err(|e| {
+        e.context(format!(
+            "{path}, which holds the quota usage files are charged to"
+        ))
+    })?;
+    let field = |data: &[u8], at: usize, n: usize| -> Result<u64, Error> {
+        let bytes = data
+            .get(at..at + n)
+            .ok_or_else(|| Error::io(format!("{path}: a $Q entry of {} bytes", data.len())))?;
+        let mut value = [0u8; 8];
+        value[..n].copy_from_slice(bytes);
+        Ok(u64::from_le_bytes(value))
+    };
+    let control = view_index::data_io(
+        io,
+        quota_rec,
+        view_index::QUOTA_INDEX,
+        &QUOTA_CONTROL_OWNER.to_le_bytes(),
+    )
+    .map_err(|e| e.context(path))?
+    .ok_or_else(|| Error::io(format!("{path}: $Q has no quota control entry")))?;
+    let version = field(&control, 0, 4)?;
+    if version != u64::from(QUOTA_RECORD_VERSION) {
+        return Err(Error::io(format!(
+            "{path}: unsupported $Q record version {version}"
+        )));
+    }
+    let control_flags = field(&control, QUOTA_DATA_FLAGS, 4)?;
+    if control_flags & u64::from(QUOTA_FLAG_TRACKING_ENABLED) == 0 {
+        return Ok(None);
+    }
+    let old_data = view_index::data_io(
+        io,
+        quota_rec,
+        view_index::QUOTA_INDEX,
+        &old_owner.to_le_bytes(),
+    )
+    .map_err(|e| e.context(path))?
+    .ok_or_else(|| {
+        Error::io(format!(
+            "{path}: the file is charged {charged} bytes to owner {old_owner}, who has no \
+                     $Q entry; chkdsk rebuilds the quota accounting"
+        ))
+    })?;
+    let version = field(&old_data, 0, 4)?;
+    if version != u64::from(QUOTA_RECORD_VERSION) {
+        return Err(Error::io(format!(
+            "{path}: unsupported $Q record version {version}"
+        )));
+    }
+    let used = field(&old_data, QUOTA_DATA_BYTES_USED, 8)?;
+    if used < charged {
+        return Err(Error::io(format!(
+            "{path}: owner {old_owner} is charged {used} bytes in $Q, less than the {charged} \
+             bytes the file is charged; chkdsk rebuilds the quota accounting"
+        )));
+    }
+    let enforced = control_flags & u64::from(crate::quota::QUOTA_FLAG_ENFORCEMENT_ENABLED) != 0;
+    let mut new_entries = None;
+    let mut new_owner = None;
+    for (sid, _) in view_index::keys_io(io, quota_rec, crate::quota::OWNER_INDEX)
+        .map_err(|e| e.context(path))?
+    {
+        if sid == new_owner_sid {
+            let data = view_index::data_io(io, quota_rec, crate::quota::OWNER_INDEX, &sid)
+                .map_err(|e| e.context(path))?
+                .ok_or_else(|| Error::io(format!("{path}: an $O key with no entry")))?;
+            let id = data
+                .get(..4)
+                .ok_or_else(|| Error::io(format!("{path}: an $O entry of {} bytes", data.len())))?;
+            new_owner = Some(u32::from_le_bytes(id.try_into().expect("four bytes")));
+            break;
+        }
+    }
+    let new_owner = if let Some(owner) = new_owner {
+        if owner == old_owner {
+            return Ok(None);
+        }
+        let data =
+            view_index::data_io(io, quota_rec, view_index::QUOTA_INDEX, &owner.to_le_bytes())
+                .map_err(|e| e.context(path))?
+                .ok_or_else(|| Error::io(format!("{path}: owner {owner} has no $Q entry")))?;
+        let version = field(&data, 0, 4)?;
+        if version != u64::from(QUOTA_RECORD_VERSION) {
+            return Err(Error::io(format!(
+                "{path}: unsupported $Q record version {version}"
+            )));
+        }
+        if enforced {
+            let used = field(&data, QUOTA_DATA_BYTES_USED, 8)?;
+            let hard = field(&data, QUOTA_DATA_HARD_LIMIT, 8)?;
+            let left = used
+                .checked_add(charged)
+                .ok_or_else(|| Error::io(format!("{path}: owner {owner}'s usage overflows")))?;
+            if left > hard {
+                return Err(Error::no_space(format!(
+                    "{path}: owner {owner} would be charged {left} bytes, over its hard limit of {hard} bytes"
+                )));
+            }
+        }
+        owner
+    } else {
+        let mut next = 0x100u32;
+        for (key, _) in view_index::keys_io(io, quota_rec, view_index::QUOTA_INDEX)
+            .map_err(|e| e.context(path))?
+        {
+            let id: [u8; 4] = key
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::io(format!("{path}: a $Q key of {} bytes", key.len())))?;
+            let id = u32::from_le_bytes(id);
+            if id != QUOTA_CONTROL_OWNER && id >= next {
+                next = id
+                    .checked_add(1)
+                    .ok_or_else(|| Error::io(format!("{path}: no owner id past {id}")))?;
+            }
+        }
+        let owner = next;
+        let mut q = control[..0x30].to_vec();
+        q[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4].copy_from_slice(&1u32.to_le_bytes());
+        q[QUOTA_DATA_BYTES_USED..QUOTA_DATA_BYTES_USED + 8].copy_from_slice(&0u64.to_le_bytes());
+        // Windows stamps a new owner's $Q entry with when it was added
+        // (quota-new-owner.txt of the Windows run: both new owners carry the
+        // time the entry was created).
+        q[QUOTA_DATA_CHANGE_TIME..QUOTA_DATA_CHANGE_TIME + 8]
+            .copy_from_slice(&crate::record_build::nt_time_now().to_le_bytes());
+        q[0x28..0x30].copy_from_slice(&0u64.to_le_bytes());
+        q.extend_from_slice(new_owner_sid);
+        let o_data = owner.to_le_bytes();
+        let key = owner.to_le_bytes();
+        view_index::check_put_io(
+            io,
+            quota_rec,
+            crate::quota::OWNER_INDEX,
+            new_owner_sid,
+            &o_data,
+        )
+        .map_err(|e| e.context(path))?;
+        view_index::check_put_io(io, quota_rec, view_index::QUOTA_INDEX, &key, &q)
+            .map_err(|e| e.context(path))?;
+        if enforced {
+            let hard = field(&control, QUOTA_DATA_HARD_LIMIT, 8)?;
+            if charged > hard {
+                return Err(Error::no_space(format!(
+                    "{path}: owner {owner} would be charged {charged} bytes, over its hard limit of {hard} bytes"
+                )));
+            }
+        }
+        new_entries = Some((o_data.to_vec(), q));
+        owner
+    };
+    Ok(Some(QuotaOwnerChange {
+        rec,
+        quota_rec,
+        old_owner,
+        new_owner,
+        charged,
+        new_entries,
+    }))
+}
+
+/// Apply the owner change [`plan_quota_owner_change_io`] worked out: add a
+/// new owner's `$O` and `$Q` entries, move the file's charge in `$Q` from
+/// its old owner to its new owner, and write the new owner id into the
+/// file's `$STANDARD_INFORMATION`.
+pub(crate) fn apply_quota_owner_change_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    change: QuotaOwnerChange,
+    new_owner_sid: &[u8],
+) -> Result<(), Error> {
+    let path = view_index::QUOTA_PATH;
+    let QuotaOwnerChange {
+        rec,
+        quota_rec,
+        old_owner,
+        new_owner,
+        charged,
+        new_entries,
+    } = change;
+    if let Some((o_data, q)) = new_entries {
+        let key = new_owner.to_le_bytes();
+        view_index::put_io(
+            io,
+            quota_rec,
+            crate::quota::OWNER_INDEX,
+            new_owner_sid,
+            &o_data,
+        )
+        .map_err(|e| e.context(path))?;
+        if let Err(e) = view_index::put_io(io, quota_rec, view_index::QUOTA_INDEX, &key, &q)
+            .map_err(|e| e.context(path.to_string()))
+        {
+            let _ = view_index::remove_io(io, quota_rec, crate::quota::OWNER_INDEX, new_owner_sid);
+            return Err(e);
+        }
+    }
+    let moved = quota_move_io(io, new_owner, 0, charged)?;
+    give_back_quota_io(io, moved)?;
+    let moved = quota_move_io(io, old_owner, charged, 0)?;
+    give_back_quota_io(io, moved)?;
+    update_mft_record_io(io, rec, |record| {
+        let loc = attr_io::find_attribute(record, AttrType::StandardInformation, None)
+            .ok_or_else(|| Error::io("no $STANDARD_INFORMATION to charge"))?;
+        let start = attr_io::resident_value_start(&loc)
+            .filter(|_| loc.resident_value_length.unwrap_or(0) as usize >= SI_QUOTA + 8)
+            .ok_or_else(|| Error::io("a $STANDARD_INFORMATION with no quota fields"))?;
+        record[start + SI_OWNER_ID..start + SI_OWNER_ID + 4]
+            .copy_from_slice(&new_owner.to_le_bytes());
+        Ok(())
+    })
 }
 
 /// Charge the record `rec` just created what
@@ -5000,6 +5529,7 @@ fn give_back_quota_io<T: BlockIo + ?Sized>(
         quota_rec,
         owner,
         data,
+        ..
     }) = refund
     else {
         return Ok(());
@@ -5677,14 +6207,379 @@ fn recharge_quota_io<T: BlockIo + ?Sized>(io: &mut T, rec: u64) -> Result<(), Er
 ///
 /// Passes whatever [`recharge_quota_io`] leaves alone: a volume not
 /// tracking quotas, and a file charged to owner 0 or charged nothing.
-fn check_quota_recharge_io<T: BlockIo + ?Sized>(io: &mut T, rec: u64) -> Result<(), Error> {
-    let (_, record) = read_mft_record_io(io, rec)?;
+fn check_quota_recharge_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    rec: u64,
+    new_unnamed_size: Option<u64>,
+) -> Result<(), Error> {
+    let (params, record) = read_mft_record_io(io, rec)?;
     let Some((owner, charged)) = quota_charge_of(&record).filter(|&(o, c)| o != 0 && c != 0) else {
         return Ok(());
     };
-    quota_move_io(io, owner, charged, 0)
+    let due = match new_unnamed_size {
+        Some(new_size) => quota_charge_due_after_unnamed_size_io(
+            io,
+            rec,
+            &record,
+            params.file_record_size,
+            params.cluster_size,
+            new_size,
+        )?,
+        None => quota_charge_due_io(io, rec, &record, params.file_record_size)?,
+    };
+    check_quota_recharge_due(io, owner, charged, due)
+}
+
+/// Refuse moving `owner` from `charged` to `due` bytes when `$Q` will not
+/// take it; see [`quota_move_io`].
+fn check_quota_recharge_due<T: BlockIo + ?Sized>(
+    io: &mut T,
+    owner: u32,
+    charged: u64,
+    due: u64,
+) -> Result<(), Error> {
+    if due == charged {
+        return Ok(());
+    }
+    quota_move_io(io, owner, charged, due)
         .map(|_| ())
         .map_err(|e| e.context("write refused before any data was written"))
+}
+
+/// What a named `$DATA` stream costs its file's charge: its record-sized
+/// amount, plus its allocation when non-resident.
+struct NamedStreamCharge {
+    exists: bool,
+    nonresident: bool,
+    allocated: u64,
+}
+
+/// The charge state of the stream `stream_name` on the file whose base
+/// record is `rec`, read wherever the record or its `$ATTRIBUTE_LIST`
+/// keeps it, with nothing written.
+fn named_stream_charge_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    rec: u64,
+    record: &[u8],
+    stream_name: &str,
+) -> Result<NamedStreamCharge, Error> {
+    if attr_io::find_attribute(record, AttrType::AttributeList, None).is_some() {
+        let file = crate::attr_list::ListedFile::open(io, rec)?;
+        let extents = file.extents(AttrType::Data, stream_name)?;
+        let Some(found) = extents.first() else {
+            return Ok(NamedStreamCharge {
+                exists: false,
+                nonresident: false,
+                allocated: 0,
+            });
+        };
+        if found.loc.is_resident {
+            return Ok(NamedStreamCharge {
+                exists: true,
+                nonresident: false,
+                allocated: 0,
+            });
+        }
+        let attr = file.attribute_bytes(found);
+        let allocated = attr
+            .get(NR_ALLOCATED_SIZE..NR_ALLOCATED_SIZE + 8)
+            .and_then(|b| b.try_into().ok())
+            .map(u64::from_le_bytes)
+            .ok_or_else(|| Error::io("quota: non-resident named $DATA header is short"))?;
+        return Ok(NamedStreamCharge {
+            exists: true,
+            nonresident: true,
+            allocated,
+        });
+    }
+    let Some(loc) = attr_io::find_attribute(record, AttrType::Data, Some(stream_name)) else {
+        return Ok(NamedStreamCharge {
+            exists: false,
+            nonresident: false,
+            allocated: 0,
+        });
+    };
+    if loc.is_resident {
+        return Ok(NamedStreamCharge {
+            exists: true,
+            nonresident: false,
+            allocated: 0,
+        });
+    }
+    let at = loc.attr_offset + NR_ALLOCATED_SIZE;
+    let allocated = record
+        .get(at..at + 8)
+        .and_then(|b| b.try_into().ok())
+        .map(u64::from_le_bytes)
+        .ok_or_else(|| Error::io("quota: non-resident named $DATA header is short"))?;
+    Ok(NamedStreamCharge {
+        exists: true,
+        nonresident: true,
+        allocated,
+    })
+}
+
+/// What [`quota_charge_due_io`] would charge the file at `rec` once its
+/// named stream `stream_name` holds `new_size` bytes, worked out with
+/// nothing written.
+fn quota_charge_due_after_named_stream_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    rec: u64,
+    record: &[u8],
+    record_size: u64,
+    cluster_size: u64,
+    stream_name: &str,
+    new_size: u64,
+) -> Result<u64, Error> {
+    let current = quota_charge_due_io(io, rec, record, record_size)?;
+    let state = named_stream_charge_io(io, rec, record, stream_name)?;
+    let old = if state.exists {
+        record_size
+            .checked_add(state.allocated)
+            .ok_or_else(|| Error::io("quota: charge overflows"))?
+    } else {
+        0
+    };
+    let new_size_usize =
+        usize::try_from(new_size).map_err(|_| Error::io("quota: named stream size overflows"))?;
+    let name_bytes = 2usize
+        .checked_mul(stream_name.encode_utf16().count())
+        .ok_or_else(|| Error::io("quota: named stream name overflows"))?;
+    let header = 0x18usize
+        .checked_add(name_bytes)
+        .ok_or_else(|| Error::io("quota: named stream name overflows"))?;
+    let resident_len = crate::record_build::align8(
+        crate::record_build::align8(header)
+            .checked_add(new_size_usize)
+            .ok_or_else(|| Error::io("quota: resident $DATA length overflows"))?,
+    );
+    let file = crate::attr_list::ListedFile::open(io, rec)?;
+    let nonresident = if state.nonresident {
+        true
+    } else if named_stream_takes_list_io(io, rec, stream_name, new_size_usize)? {
+        resident_len > file.max_attribute_len()
+    } else {
+        let used = u32::from_le_bytes(record[0x18..0x1C].try_into().expect("4 bytes")) as usize;
+        let allocated =
+            u32::from_le_bytes(record[0x1C..0x20].try_into().expect("4 bytes")) as usize;
+        let existing = attr_io::find_attribute(record, AttrType::Data, Some(stream_name));
+        let room = allocated.saturating_sub(used) + existing.as_ref().map_or(0, |l| l.attr_length);
+        resident_len > room
+    };
+    let allocated = if nonresident {
+        if new_size == 0 {
+            0
+        } else {
+            new_size
+                .checked_sub(1)
+                .and_then(|v| v.checked_div(cluster_size))
+                .and_then(|v| v.checked_add(1))
+                .and_then(|clusters| clusters.checked_mul(cluster_size))
+                .ok_or_else(|| Error::io("quota: new named stream allocation overflows"))?
+        }
+    } else {
+        0
+    };
+    let new = record_size
+        .checked_add(allocated)
+        .ok_or_else(|| Error::io("quota: charge overflows"))?;
+    current
+        .checked_sub(old)
+        .and_then(|d| d.checked_add(new))
+        .ok_or_else(|| Error::io("quota: charge overflows"))
+}
+
+/// Refuse writing `new_size` bytes to the named stream `stream_name` when
+/// the charge it would incur cannot be moved in `$Q`, before any data
+/// lands, as [`check_quota_recharge_io`] does for the unnamed stream.
+fn check_named_stream_quota_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    rec: u64,
+    stream_name: &str,
+    new_size: u64,
+) -> Result<(), Error> {
+    let (params, record) = read_mft_record_io(io, rec)?;
+    let Some((owner, charged)) = quota_charge_of(&record).filter(|&(o, c)| o != 0 && c != 0) else {
+        return Ok(());
+    };
+    let due = quota_charge_due_after_named_stream_io(
+        io,
+        rec,
+        &record,
+        params.file_record_size,
+        params.cluster_size,
+        stream_name,
+        new_size,
+    )?;
+    check_quota_recharge_due(io, owner, charged, due)
+}
+
+/// Refuse deleting `stream_name` when the charge it gives back cannot be
+/// moved in `$Q`, before the stream, its clusters or its file change, as
+/// [`check_quota_recharge_io`] does for writes.
+fn check_named_stream_delete_quota_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    rec: u64,
+    stream_name: &str,
+) -> Result<(), Error> {
+    let (params, record) = read_mft_record_io(io, rec)?;
+    let Some((owner, charged)) = quota_charge_of(&record).filter(|&(o, c)| o != 0 && c != 0) else {
+        return Ok(());
+    };
+    let state = named_stream_charge_io(io, rec, &record, stream_name)?;
+    if !state.exists {
+        return Ok(());
+    }
+    let stream_charge = params
+        .file_record_size
+        .checked_add(state.allocated)
+        .ok_or_else(|| Error::io("quota: charge overflows"))?;
+    let current = quota_charge_due_io(io, rec, &record, params.file_record_size)?;
+    let due = current
+        .checked_sub(stream_charge)
+        .ok_or_else(|| Error::io("quota: charge underflows"))?;
+    check_quota_recharge_due(io, owner, charged, due)
+}
+
+/// Refuse promoting the resident unnamed `$DATA` of the file at `rec` into
+/// `n_clusters` clusters when the charge it would incur cannot be moved in
+/// `$Q`, before any cluster is allocated or written, as
+/// [`check_quota_recharge_io`] does for writes.
+fn check_promote_quota_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    rec: u64,
+    record: &[u8],
+    record_size: u64,
+    cluster_size: u64,
+    n_clusters: u64,
+) -> Result<(), Error> {
+    let Some((owner, charged)) = quota_charge_of(record).filter(|&(o, c)| o != 0 && c != 0) else {
+        return Ok(());
+    };
+    let current = quota_charge_due_io(io, rec, record, record_size)?;
+    let allocated = n_clusters
+        .checked_mul(cluster_size)
+        .ok_or_else(|| Error::io("quota: promoted allocation overflows"))?;
+    let due = current
+        .checked_add(allocated)
+        .ok_or_else(|| Error::io("quota: charge overflows"))?;
+    check_quota_recharge_due(io, owner, charged, due)
+}
+
+/// What [`quota_charge_due_io`] would charge the file at `rec` once its
+/// unnamed stream holds `new_size` bytes, worked out with nothing written.
+fn quota_charge_due_after_unnamed_size_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    rec: u64,
+    record: &[u8],
+    record_size: u64,
+    cluster_size: u64,
+    new_size: u64,
+) -> Result<u64, Error> {
+    let new_allocated = if new_size == 0 {
+        0
+    } else {
+        (new_size - 1)
+            .checked_div(cluster_size)
+            .and_then(|vcn| vcn.checked_add(1))
+            .and_then(|clusters| clusters.checked_mul(cluster_size))
+            .ok_or_else(|| Error::io("quota: new stream allocation overflows"))?
+    };
+    if attr_io::find_attribute(record, AttrType::AttributeList, None).is_some() {
+        // The stream may live in an extension record; follow the list to its
+        // first extent, which is where its resident flag and allocation are.
+        let current = quota_charge_due_io(io, rec, record, record_size)?;
+        let file = crate::attr_list::ListedFile::open(io, rec)?;
+        let extents = file.extents(AttrType::Data, "")?;
+        let Some(found) = extents.first() else {
+            return Ok(current);
+        };
+        let attr = file.attribute_bytes(found);
+        if found.loc.is_resident {
+            // A listed resident stream stays resident while its whole
+            // attribute fits one record, moving to another if it must; only
+            // past that capacity does it promote into clusters.
+            let attr_len = 0x18usize
+                .checked_add(
+                    usize::try_from(new_size)
+                        .map_err(|_| Error::io("quota: resident $DATA length overflows"))?,
+                )
+                .and_then(|n| n.checked_add(7))
+                .map(|n| n & !7)
+                .ok_or_else(|| Error::io("quota: resident $DATA length overflows"))?;
+            if attr_len <= file.max_attribute_len() {
+                return Ok(current);
+            }
+            return current
+                .checked_add(new_allocated)
+                .ok_or_else(|| Error::io("quota: charge overflows"));
+        }
+        let old_allocated = attr
+            .get(NR_ALLOCATED_SIZE..NR_ALLOCATED_SIZE + 8)
+            .and_then(|b| b.try_into().ok())
+            .map(u64::from_le_bytes)
+            .ok_or_else(|| Error::io("quota: non-resident $DATA header is short"))?;
+        return current
+            .checked_sub(old_allocated)
+            .and_then(|d| d.checked_add(new_allocated))
+            .ok_or_else(|| Error::io("quota: charge overflows"));
+    }
+    let current = quota_charge_due(record, record_size);
+    let Some(loc) = attr_io::find_attribute(record, AttrType::Data, None) else {
+        return Ok(current);
+    };
+    if loc.is_resident {
+        let old_len = record
+            .get(
+                loc.attr_offset + attr_io::attr_off::LENGTH
+                    ..loc.attr_offset + attr_io::attr_off::LENGTH + 4,
+            )
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| Error::io("quota: resident $DATA header is short"))?
+            as u64;
+        let value_offset = record
+            .get(
+                loc.attr_offset + attr_io::attr_off::RESIDENT_VALUE_OFFSET
+                    ..loc.attr_offset + attr_io::attr_off::RESIDENT_VALUE_OFFSET + 2,
+            )
+            .and_then(|b| b.try_into().ok())
+            .map(u16::from_le_bytes)
+            .ok_or_else(|| Error::io("quota: resident $DATA header is short"))?
+            as u64;
+        let bytes_used = record
+            .get(0x18..0x1C)
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| Error::io("quota: MFT record header is short"))?
+            as u64;
+        let bytes_allocated = record
+            .get(0x1C..0x20)
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| Error::io("quota: MFT record header is short"))?
+            as u64;
+        let new_attr_len = value_offset
+            .checked_add(new_size)
+            .and_then(|n| n.checked_add(7))
+            .map(|n| n & !7)
+            .ok_or_else(|| Error::io("quota: resident $DATA length overflows"))?;
+        if new_attr_len <= old_len.saturating_add(bytes_allocated.saturating_sub(bytes_used)) {
+            return Ok(current);
+        }
+        return current
+            .checked_add(new_allocated)
+            .ok_or_else(|| Error::io("quota: charge overflows"));
+    }
+    let old_allocated = record
+        .get(loc.attr_offset + NR_ALLOCATED_SIZE..loc.attr_offset + NR_ALLOCATED_SIZE + 8)
+        .and_then(|b| b.try_into().ok())
+        .map(u64::from_le_bytes)
+        .ok_or_else(|| Error::io("quota: non-resident $DATA header is short"))?;
+    current
+        .checked_sub(old_allocated)
+        .and_then(|d| d.checked_add(new_allocated))
+        .ok_or_else(|| Error::io("quota: charge overflows"))
 }
 
 /// The directory `path` names its last component in.
@@ -6841,6 +7736,10 @@ fn write_named_stream_resident_unstamped_io<T: BlockIo + ?Sized>(
     data: &[u8],
 ) -> Result<(), Error> {
     let stream_name = &stored_stream_name_io(io, file_path, stream_name)?;
+    if !stream_name.is_empty() {
+        let rec = resolve_path_to_record_number_io(io, file_path)?;
+        check_named_stream_quota_io(io, rec, stream_name, data.len() as u64)?;
+    }
     write_named_stream_resident_attempt_io(io, file_path, stream_name, data)
         .map_err(ResidentWriteError::into_error)
 }
@@ -6953,10 +7852,18 @@ fn write_named_stream_unstamped_io<T: BlockIo + ?Sized>(
     // file that has a list already is written through it too, so its
     // streams in extension records are found and the list stays true.
     let rec = resolve_path_to_record_number_io(io, file_path)?;
-    if !stream_name.is_empty() && named_stream_takes_list_io(io, rec, stream_name, data)? {
+    let takes_list =
+        !stream_name.is_empty() && named_stream_takes_list_io(io, rec, stream_name, data.len())?;
+    if takes_list {
         validate_stream_name(stream_name)?;
         refuse_metafile_io(io, rec, &format!("write_named_stream {file_path}"))?;
+        check_named_stream_quota_io(io, rec, stream_name, data.len() as u64)?;
         return write_listed_named_stream_io(io, rec, stream_name, data);
+    }
+    if !stream_name.is_empty() {
+        validate_stream_name(stream_name)?;
+        refuse_metafile_io(io, rec, &format!("write_named_stream {file_path}"))?;
+        check_named_stream_quota_io(io, rec, stream_name, data.len() as u64)?;
     }
     match write_named_stream_resident_attempt_io(io, file_path, stream_name, data) {
         Ok(()) => Ok(()),
@@ -7004,7 +7911,7 @@ fn named_stream_takes_list_io<T: BlockIo + ?Sized>(
     io: &mut T,
     rec: u64,
     stream_name: &str,
-    data: &[u8],
+    data_len: usize,
 ) -> Result<bool, Error> {
     let (params, record) = read_mft_record_io(io, rec)?;
     if attr_io::find_attribute(&record, AttrType::AttributeList, None).is_some() {
@@ -7016,11 +7923,11 @@ fn named_stream_takes_list_io<T: BlockIo + ?Sized>(
     let room = allocated.saturating_sub(used) + existing.as_ref().map_or(0, |l| l.attr_length);
     let name_bytes = 2 * stream_name.encode_utf16().count();
     let align8 = crate::record_build::align8;
-    let resident = align8(align8(0x18 + name_bytes) + data.len());
+    let resident = align8(align8(0x18 + name_bytes) + data_len);
     if existing.as_ref().is_none_or(|l| l.is_resident) && room >= resident {
         return Ok(false);
     }
-    let clusters = (data.len() as u64).div_ceil(params.cluster_size).max(1);
+    let clusters = (data_len as u64).div_ceil(params.cluster_size).max(1);
     let bm = bitmap::locate_bitmap_io(io)?;
     let Some(lcn) = bitmap::find_free_run_io(io, &bm, clusters, params.mft_lcn)? else {
         return Ok(false);
@@ -7376,6 +8283,7 @@ fn delete_named_stream_unstamped_io<T: BlockIo + ?Sized>(
     let stream_name = &stored_stream_name_io(io, file_path, stream_name)?;
     let rec = resolve_path_to_record_number_io(io, file_path)?;
     refuse_metafile_io(io, rec, &format!("delete_named_stream {file_path}"))?;
+    check_named_stream_delete_quota_io(io, rec, stream_name)?;
 
     // A NON-RESIDENT STREAM OWNS CLUSTERS, and removing the attribute
     // was the whole of the delete -- so the last reference to those
@@ -7545,6 +8453,14 @@ fn promote_resident_record_data_io<T: BlockIo + ?Sized>(
     // Allocate clusters for the new data.
     let new_size = new_data.len() as u64;
     let n_clusters = new_size.div_ceil(cluster_size).max(1);
+    check_promote_quota_io(
+        io,
+        rec,
+        &record,
+        params.file_record_size,
+        cluster_size,
+        n_clusters,
+    )?;
     let bm = crate::bitmap::locate_bitmap_io(io)?;
     let new_lcn = crate::bitmap::find_free_run_io(io, &bm, n_clusters, params.mft_lcn)?
         .ok_or_else(|| {
@@ -7988,7 +8904,7 @@ pub fn write_file_contents_io<T: BlockIo + ?Sized>(
     new_data: &[u8],
 ) -> Result<u64, Error> {
     let rec = resolve_path_to_record_number_io(io, file_path)?;
-    check_quota_recharge_io(io, rec)?;
+    check_quota_recharge_io(io, rec, Some(new_data.len() as u64))?;
     let written = write_file_contents_unrefreshed_io(io, file_path, new_data)?;
     let rec = resolve_path_to_record_number_io(io, file_path)?;
     finish_data_write_io(io, rec)?;
@@ -10618,6 +11534,65 @@ mod tests {
     // --- create_file_io -------------------------------------------------------
 
     #[test]
+    fn new_children_inherit_their_parents_inheritable_aces_through_secure() {
+        use crate::descriptor_edit::{plan_io, write_io, Edit, ACCESS_ALLOWED};
+        use crate::security_descriptor::{OwnedAcl, SecurityDescriptor};
+
+        const EVERYONE: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        let mut dev = fresh_vol();
+        mkdir_io(&mut dev, "/", "d").unwrap();
+        let plan = plan_io(
+            &mut dev,
+            "/d",
+            &[Edit::InsertDaclAce {
+                index: 0,
+                ace_type: ACCESS_ALLOWED,
+                flags: 0x3,
+                mask: 0x2,
+                sid: EVERYONE.to_vec(),
+            }],
+        )
+        .expect("plan inheritable ACE");
+        write_io(&mut dev, "/d", &plan).expect("write inheritable ACE");
+        let parent_id = read_security_id_io(&mut dev, "/d").unwrap().unwrap();
+        let parent_bytes = crate::sds::file_descriptor_io(&mut dev, "/d").unwrap();
+
+        create_file_io(&mut dev, "/d", "f").expect("create /d/f");
+        mkdir_io(&mut dev, "/d", "sub").expect("mkdir /d/sub");
+        for (path, expected_flags) in [("/d/f", 0x10u8), ("/d/sub", 0x13u8)] {
+            let child_id = read_security_id_io(&mut dev, path).unwrap().unwrap();
+            assert_ne!(
+                child_id, parent_id,
+                "{path} gets its own inherited descriptor"
+            );
+            let bytes = crate::sds::file_descriptor_io(&mut dev, path).unwrap();
+            assert_ne!(
+                bytes, parent_bytes,
+                "{path} does not reuse the parent descriptor"
+            );
+            let sd = SecurityDescriptor::parse(&bytes).expect("child descriptor parses");
+            let aces = OwnedAcl::from_acl(sd.dacl().expect("child DACL")).aces;
+            assert_eq!(
+                aces.len(),
+                1,
+                "{path} inherits only the parent's inheritable ACE"
+            );
+            assert_eq!(
+                aces[0].flags, expected_flags,
+                "{path} propagated inheritance flags"
+            );
+            assert_eq!(
+                match aces[0].body {
+                    crate::security_descriptor::AceBody::Fields { mask, .. } => mask,
+                    crate::security_descriptor::AceBody::Raw(_) => panic!("decoded ACE"),
+                },
+                0x2,
+                "{path} keeps the inherited right"
+            );
+        }
+    }
+
+    #[test]
     fn creation_refuses_an_undefined_parent_security_id_without_writing() {
         let mut dev = fresh_vol();
         update_mft_record_io(&mut dev, 5, |record| {
@@ -10633,6 +11608,882 @@ mod tests {
         let err = mkdir_io(&mut dev, "/", "directory").unwrap_err();
         assert!(err.contains("parent security id 0x200"), "{err}");
         dev.assert_unchanged(&before, "refused mkdir changed the volume");
+    }
+
+    #[test]
+    fn an_unsupported_quota_record_version_is_refused_without_writing() {
+        let mut dev = fresh_vol();
+        let root = u64::from(crate::mkfs::rec::ROOT);
+        update_mft_record_io(&mut dev, root, |record| {
+            let loc = attr_io::find_attribute(record, AttrType::StandardInformation, None)
+                .expect("root $STANDARD_INFORMATION");
+            let start = attr_io::resident_value_start(&loc).expect("resident");
+            record[start + SI_OWNER_ID..start + SI_OWNER_ID + 4]
+                .copy_from_slice(&0x100u32.to_le_bytes());
+            Ok(())
+        })
+        .unwrap();
+        let quota_rec = resolve_path_to_record_number_io(&mut dev, view_index::QUOTA_PATH).unwrap();
+        let key = QUOTA_CONTROL_OWNER.to_le_bytes();
+        let mut control = view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &key)
+            .unwrap()
+            .unwrap();
+        control[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4]
+            .copy_from_slice(&QUOTA_FLAG_TRACKING_ENABLED.to_le_bytes());
+        // A version this crate does not know how to charge and refund under.
+        control[0..4].copy_from_slice(&3u32.to_le_bytes());
+        view_index::put_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &key, &control).unwrap();
+        let before = dev.snapshot();
+        let err = create_file_io(&mut dev, "/", "new-owner.bin")
+            .expect_err("an unsupported $Q record version must be refused");
+        assert!(err.contains("version"), "{err}");
+        dev.assert_unchanged(&before, "refused create changed the volume");
+    }
+
+    #[test]
+    fn an_unsupported_owner_quota_record_version_is_refused_without_writing() {
+        let mut dev = fresh_vol();
+        let root = u64::from(crate::mkfs::rec::ROOT);
+        update_mft_record_io(&mut dev, root, |record| {
+            let loc = attr_io::find_attribute(record, AttrType::StandardInformation, None)
+                .expect("root $STANDARD_INFORMATION");
+            let start = attr_io::resident_value_start(&loc).expect("resident");
+            record[start + SI_OWNER_ID..start + SI_OWNER_ID + 4]
+                .copy_from_slice(&0x100u32.to_le_bytes());
+            Ok(())
+        })
+        .unwrap();
+        let quota_rec = resolve_path_to_record_number_io(&mut dev, view_index::QUOTA_PATH).unwrap();
+        let control_key = QUOTA_CONTROL_OWNER.to_le_bytes();
+        let mut control =
+            view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &control_key)
+                .unwrap()
+                .unwrap();
+        control[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4]
+            .copy_from_slice(&QUOTA_FLAG_TRACKING_ENABLED.to_le_bytes());
+        view_index::put_io(
+            &mut dev,
+            quota_rec,
+            view_index::QUOTA_INDEX,
+            &control_key,
+            &control,
+        )
+        .unwrap();
+        create_file_io(&mut dev, "/", "first.bin").unwrap();
+        let owner_key = 0x100u32.to_le_bytes();
+        let mut q = view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key)
+            .unwrap()
+            .unwrap();
+        // A version this crate does not know how to charge and refund under.
+        q[0..4].copy_from_slice(&3u32.to_le_bytes());
+        view_index::put_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key, &q).unwrap();
+        let before = dev.snapshot();
+        let err = create_file_io(&mut dev, "/", "second.bin")
+            .expect_err("an unsupported owner $Q record version must be refused");
+        assert!(err.contains("version"), "{err}");
+        dev.assert_unchanged(&before, "refused create changed the volume");
+    }
+
+    #[test]
+    fn a_named_stream_growing_past_an_enforced_hard_limit_is_refused_without_writing() {
+        let mut dev = fresh_vol();
+        let quota_rec = resolve_path_to_record_number_io(&mut dev, view_index::QUOTA_PATH).unwrap();
+        let control_key = QUOTA_CONTROL_OWNER.to_le_bytes();
+        let mut control =
+            view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &control_key)
+                .unwrap()
+                .unwrap();
+        control[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4]
+            .copy_from_slice(&(QUOTA_FLAG_TRACKING_ENABLED | 0x20).to_le_bytes());
+        view_index::put_io(
+            &mut dev,
+            quota_rec,
+            view_index::QUOTA_INDEX,
+            &control_key,
+            &control,
+        )
+        .unwrap();
+        create_file_io(&mut dev, "/", "limited.bin").unwrap();
+        let owner_key = 0x100u32.to_le_bytes();
+        let mut q = view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key)
+            .unwrap()
+            .unwrap();
+        let used = u64::from_le_bytes(
+            q[QUOTA_DATA_BYTES_USED..QUOTA_DATA_BYTES_USED + 8]
+                .try_into()
+                .unwrap(),
+        );
+        q[QUOTA_DATA_HARD_LIMIT..QUOTA_DATA_HARD_LIMIT + 8].copy_from_slice(&used.to_le_bytes());
+        view_index::put_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key, &q).unwrap();
+        let before = dev.snapshot();
+        let data = vec![0x33u8; 8192];
+        let err = write_named_stream_io(&mut dev, "/limited.bin", "s1", &data)
+            .expect_err("growing a named stream past the hard limit");
+        assert_eq!(err.kind(), crate::error::Kind::NoSpace, "{err}");
+        assert!(err.contains("hard limit"), "{err}");
+        dev.assert_unchanged(&before, "refused named stream write changed the volume");
+    }
+
+    #[test]
+    fn a_resident_named_stream_past_an_enforced_hard_limit_is_refused_without_writing() {
+        let mut dev = fresh_vol();
+        let quota_rec = resolve_path_to_record_number_io(&mut dev, view_index::QUOTA_PATH).unwrap();
+        let control_key = QUOTA_CONTROL_OWNER.to_le_bytes();
+        let mut control =
+            view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &control_key)
+                .unwrap()
+                .unwrap();
+        control[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4]
+            .copy_from_slice(&(QUOTA_FLAG_TRACKING_ENABLED | 0x20).to_le_bytes());
+        view_index::put_io(
+            &mut dev,
+            quota_rec,
+            view_index::QUOTA_INDEX,
+            &control_key,
+            &control,
+        )
+        .unwrap();
+        create_file_io(&mut dev, "/", "limited.bin").unwrap();
+        let owner_key = 0x100u32.to_le_bytes();
+        let mut q = view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key)
+            .unwrap()
+            .unwrap();
+        let used = u64::from_le_bytes(
+            q[QUOTA_DATA_BYTES_USED..QUOTA_DATA_BYTES_USED + 8]
+                .try_into()
+                .unwrap(),
+        );
+        q[QUOTA_DATA_HARD_LIMIT..QUOTA_DATA_HARD_LIMIT + 8].copy_from_slice(&used.to_le_bytes());
+        view_index::put_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key, &q).unwrap();
+        let before = dev.snapshot();
+        let data = vec![0x33u8; 100];
+        let err = write_named_stream_resident_io(&mut dev, "/limited.bin", "s1", &data)
+            .expect_err("a resident named stream past the hard limit");
+        assert_eq!(err.kind(), crate::error::Kind::NoSpace, "{err}");
+        assert!(err.contains("hard limit"), "{err}");
+        dev.assert_unchanged(
+            &before,
+            "refused resident named stream write changed the volume",
+        );
+    }
+
+    #[test]
+    fn creation_over_an_enforced_hard_limit_is_refused_without_writing() {
+        let mut dev = fresh_vol();
+        let root = u64::from(crate::mkfs::rec::ROOT);
+        update_mft_record_io(&mut dev, root, |record| {
+            let loc = attr_io::find_attribute(record, AttrType::StandardInformation, None)
+                .expect("root $STANDARD_INFORMATION");
+            let start = attr_io::resident_value_start(&loc).expect("resident");
+            record[start + SI_OWNER_ID..start + SI_OWNER_ID + 4]
+                .copy_from_slice(&0x100u32.to_le_bytes());
+            Ok(())
+        })
+        .unwrap();
+        let quota_rec = resolve_path_to_record_number_io(&mut dev, view_index::QUOTA_PATH).unwrap();
+        let set_control_flags = |dev: &mut ScratchVolume, flags: u32| {
+            let key = QUOTA_CONTROL_OWNER.to_le_bytes();
+            let mut data = view_index::data_io(dev, quota_rec, view_index::QUOTA_INDEX, &key)
+                .unwrap()
+                .unwrap();
+            data[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4].copy_from_slice(&flags.to_le_bytes());
+            view_index::put_io(dev, quota_rec, view_index::QUOTA_INDEX, &key, &data).unwrap();
+        };
+        let set_hard_limit = |dev: &mut ScratchVolume, limit: u64| {
+            let key = 0x100u32.to_le_bytes();
+            let mut data = view_index::data_io(dev, quota_rec, view_index::QUOTA_INDEX, &key)
+                .unwrap()
+                .unwrap();
+            data[0x20..0x28].copy_from_slice(&limit.to_le_bytes());
+            view_index::put_io(dev, quota_rec, view_index::QUOTA_INDEX, &key, &data).unwrap();
+        };
+        let owner_usage = |dev: &mut ScratchVolume| {
+            let key = 0x100u32.to_le_bytes();
+            let data = view_index::data_io(dev, quota_rec, view_index::QUOTA_INDEX, &key)
+                .unwrap()
+                .unwrap();
+            u64::from_le_bytes(
+                data[QUOTA_DATA_BYTES_USED..QUOTA_DATA_BYTES_USED + 8]
+                    .try_into()
+                    .unwrap(),
+            )
+        };
+        let (params, _) = read_mft_record_io(&mut dev, root).unwrap();
+        let record_size = params.file_record_size;
+
+        set_control_flags(&mut dev, QUOTA_FLAG_TRACKING_ENABLED | 0x20);
+        set_hard_limit(&mut dev, record_size - 1);
+        let before = dev.snapshot();
+        let err = create_file_io(&mut dev, "/", "over.txt").expect_err("over the hard limit");
+        assert_eq!(err.kind(), crate::error::Kind::NoSpace, "{err}");
+        assert!(err.contains("hard limit"), "{err}");
+        dev.assert_unchanged(&before, "refused create changed the volume");
+        let err = mkdir_io(&mut dev, "/", "over-dir").expect_err("over the hard limit");
+        assert_eq!(err.kind(), crate::error::Kind::NoSpace, "{err}");
+        dev.assert_unchanged(&before, "refused mkdir changed the volume");
+
+        set_hard_limit(&mut dev, 2 * record_size);
+        create_file_io(&mut dev, "/", "at-one").unwrap();
+        mkdir_io(&mut dev, "/", "at-two").unwrap();
+        assert_eq!(owner_usage(&mut dev), 2 * record_size);
+        let before = dev.snapshot();
+        let err = create_file_io(&mut dev, "/", "at-three").expect_err("over the hard limit");
+        assert_eq!(err.kind(), crate::error::Kind::NoSpace, "{err}");
+        assert!(err.contains("hard limit"), "{err}");
+        dev.assert_unchanged(&before, "refused create changed the volume");
+
+        // Tracking without enforcement keeps charging past the limit.
+        set_control_flags(&mut dev, QUOTA_FLAG_TRACKING_ENABLED);
+        set_hard_limit(&mut dev, 0);
+        create_file_io(&mut dev, "/", "tracked-only").unwrap();
+        assert_eq!(owner_usage(&mut dev), 3 * record_size);
+    }
+
+    #[test]
+    fn a_write_that_grows_past_an_enforced_hard_limit_is_refused_without_writing() {
+        let mut dev = fresh_vol();
+        let root = u64::from(crate::mkfs::rec::ROOT);
+        let quota_rec = resolve_path_to_record_number_io(&mut dev, view_index::QUOTA_PATH).unwrap();
+        let control_key = QUOTA_CONTROL_OWNER.to_le_bytes();
+        let mut control =
+            view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &control_key)
+                .unwrap()
+                .unwrap();
+        control[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4]
+            .copy_from_slice(&(QUOTA_FLAG_TRACKING_ENABLED | 0x20).to_le_bytes());
+        view_index::put_io(
+            &mut dev,
+            quota_rec,
+            view_index::QUOTA_INDEX,
+            &control_key,
+            &control,
+        )
+        .unwrap();
+        create_file_io(&mut dev, "/", "limited.bin").unwrap();
+        let first = vec![0x11u8; 4096];
+        write_file_contents_io(&mut dev, "/limited.bin", &first).unwrap();
+        let (params, _) = read_mft_record_io(&mut dev, root).unwrap();
+        let record_size = params.file_record_size;
+        let owner_key = 0x100u32.to_le_bytes();
+        let mut q = view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key)
+            .unwrap()
+            .unwrap();
+        let used = u64::from_le_bytes(
+            q[QUOTA_DATA_BYTES_USED..QUOTA_DATA_BYTES_USED + 8]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(
+            used,
+            record_size + 4096,
+            "first write is charged its allocation"
+        );
+        q[QUOTA_DATA_HARD_LIMIT..QUOTA_DATA_HARD_LIMIT + 8].copy_from_slice(&used.to_le_bytes());
+        view_index::put_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key, &q).unwrap();
+        let before = dev.snapshot();
+        let second = vec![0x22u8; 8192];
+        let err = write_file_contents_io(&mut dev, "/limited.bin", &second)
+            .expect_err("growing past the hard limit");
+        assert_eq!(err.kind(), crate::error::Kind::NoSpace, "{err}");
+        assert!(err.contains("hard limit"), "{err}");
+        dev.assert_unchanged(&before, "refused growth changed the volume");
+    }
+
+    #[test]
+    fn a_listed_file_growing_past_an_enforced_hard_limit_is_refused_without_writing() {
+        let mut dev = fresh_vol();
+        let quota_rec = resolve_path_to_record_number_io(&mut dev, view_index::QUOTA_PATH).unwrap();
+        let control_key = QUOTA_CONTROL_OWNER.to_le_bytes();
+        let mut control =
+            view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &control_key)
+                .unwrap()
+                .unwrap();
+        control[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4]
+            .copy_from_slice(&(QUOTA_FLAG_TRACKING_ENABLED | 0x20).to_le_bytes());
+        view_index::put_io(
+            &mut dev,
+            quota_rec,
+            view_index::QUOTA_INDEX,
+            &control_key,
+            &control,
+        )
+        .unwrap();
+        create_file_io(&mut dev, "/", "limited.bin").unwrap();
+        for i in 0..48 {
+            let name = format!("s{i:02}");
+            write_named_stream_io(&mut dev, "/limited.bin", &name, &[i as u8; 120]).unwrap();
+        }
+        let rec = resolve_path_to_record_number_io(&mut dev, "/limited.bin").unwrap();
+        let (_, base) = read_mft_record_io(&mut dev, rec).unwrap();
+        assert!(
+            attr_io::find_attribute(&base, AttrType::AttributeList, None).is_some(),
+            "the fixture file has an $ATTRIBUTE_LIST"
+        );
+        let first = vec![0x11u8; 4096];
+        write_file_contents_io(&mut dev, "/limited.bin", &first).unwrap();
+        let owner_key = 0x100u32.to_le_bytes();
+        let mut q = view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key)
+            .unwrap()
+            .unwrap();
+        let used = u64::from_le_bytes(
+            q[QUOTA_DATA_BYTES_USED..QUOTA_DATA_BYTES_USED + 8]
+                .try_into()
+                .unwrap(),
+        );
+        q[QUOTA_DATA_HARD_LIMIT..QUOTA_DATA_HARD_LIMIT + 8].copy_from_slice(&used.to_le_bytes());
+        view_index::put_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key, &q).unwrap();
+        let before = dev.snapshot();
+        let second = vec![0x22u8; 8192];
+        let err = write_file_contents_io(&mut dev, "/limited.bin", &second)
+            .expect_err("growing a listed file past the hard limit");
+        assert_eq!(err.kind(), crate::error::Kind::NoSpace, "{err}");
+        assert!(err.contains("hard limit"), "{err}");
+        dev.assert_unchanged(&before, "refused listed growth changed the volume");
+    }
+
+    #[test]
+    fn growing_a_nonresident_file_past_an_enforced_hard_limit_is_refused_without_writing() {
+        let mut dev = fresh_vol();
+        let quota_rec = resolve_path_to_record_number_io(&mut dev, view_index::QUOTA_PATH).unwrap();
+        let control_key = QUOTA_CONTROL_OWNER.to_le_bytes();
+        let mut control =
+            view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &control_key)
+                .unwrap()
+                .unwrap();
+        control[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4]
+            .copy_from_slice(&(QUOTA_FLAG_TRACKING_ENABLED | 0x20).to_le_bytes());
+        view_index::put_io(
+            &mut dev,
+            quota_rec,
+            view_index::QUOTA_INDEX,
+            &control_key,
+            &control,
+        )
+        .unwrap();
+        create_file_io(&mut dev, "/", "limited.bin").unwrap();
+        let first = vec![0x11u8; 4096];
+        write_file_contents_io(&mut dev, "/limited.bin", &first).unwrap();
+        let owner_key = 0x100u32.to_le_bytes();
+        let mut q = view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key)
+            .unwrap()
+            .unwrap();
+        let used = u64::from_le_bytes(
+            q[QUOTA_DATA_BYTES_USED..QUOTA_DATA_BYTES_USED + 8]
+                .try_into()
+                .unwrap(),
+        );
+        q[QUOTA_DATA_HARD_LIMIT..QUOTA_DATA_HARD_LIMIT + 8].copy_from_slice(&used.to_le_bytes());
+        view_index::put_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key, &q).unwrap();
+        let before = dev.snapshot();
+        let err = grow_nonresident_io(&mut dev, "/limited.bin", 8192)
+            .expect_err("growing past the hard limit");
+        assert_eq!(err.kind(), crate::error::Kind::NoSpace, "{err}");
+        assert!(err.contains("hard limit"), "{err}");
+        dev.assert_unchanged(&before, "refused grow changed the volume");
+    }
+
+    #[test]
+    fn promoting_a_resident_file_past_an_enforced_hard_limit_is_refused_without_writing() {
+        let mut dev = fresh_vol();
+        let quota_rec = resolve_path_to_record_number_io(&mut dev, view_index::QUOTA_PATH).unwrap();
+        let control_key = QUOTA_CONTROL_OWNER.to_le_bytes();
+        let mut control =
+            view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &control_key)
+                .unwrap()
+                .unwrap();
+        control[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4]
+            .copy_from_slice(&(QUOTA_FLAG_TRACKING_ENABLED | 0x20).to_le_bytes());
+        view_index::put_io(
+            &mut dev,
+            quota_rec,
+            view_index::QUOTA_INDEX,
+            &control_key,
+            &control,
+        )
+        .unwrap();
+        create_file_io(&mut dev, "/", "limited.bin").unwrap();
+        let owner_key = 0x100u32.to_le_bytes();
+        let mut q = view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key)
+            .unwrap()
+            .unwrap();
+        let used = u64::from_le_bytes(
+            q[QUOTA_DATA_BYTES_USED..QUOTA_DATA_BYTES_USED + 8]
+                .try_into()
+                .unwrap(),
+        );
+        q[QUOTA_DATA_HARD_LIMIT..QUOTA_DATA_HARD_LIMIT + 8].copy_from_slice(&used.to_le_bytes());
+        view_index::put_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key, &q).unwrap();
+        let before = dev.snapshot();
+        let data = vec![0x33u8; 4096];
+        let err = promote_resident_data_to_nonresident_io(&mut dev, "/limited.bin", &data)
+            .expect_err("promoting past the hard limit");
+        assert_eq!(err.kind(), crate::error::Kind::NoSpace, "{err}");
+        assert!(err.contains("hard limit"), "{err}");
+        dev.assert_unchanged(&before, "refused promotion changed the volume");
+    }
+
+    #[test]
+    fn crossing_the_warning_limit_records_and_clears_the_exceeded_time() {
+        let mut dev = fresh_vol();
+        let quota_rec = resolve_path_to_record_number_io(&mut dev, view_index::QUOTA_PATH).unwrap();
+        let control_key = QUOTA_CONTROL_OWNER.to_le_bytes();
+        let mut control =
+            view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &control_key)
+                .unwrap()
+                .unwrap();
+        control[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4]
+            .copy_from_slice(&QUOTA_FLAG_TRACKING_ENABLED.to_le_bytes());
+        view_index::put_io(
+            &mut dev,
+            quota_rec,
+            view_index::QUOTA_INDEX,
+            &control_key,
+            &control,
+        )
+        .unwrap();
+        create_file_io(&mut dev, "/", "warned.bin").unwrap();
+        let owner_key = 0x100u32.to_le_bytes();
+        let field = |data: &[u8], at: usize| -> u64 {
+            u64::from_le_bytes(data[at..at + 8].try_into().unwrap())
+        };
+        let mut q = view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key)
+            .unwrap()
+            .unwrap();
+        let used = field(&q, QUOTA_DATA_BYTES_USED);
+        q[0x18..0x20].copy_from_slice(&used.to_le_bytes());
+        q[0x28..0x30].copy_from_slice(&0u64.to_le_bytes());
+        view_index::put_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key, &q).unwrap();
+
+        let first = vec![0x11u8; 4096];
+        write_file_contents_io(&mut dev, "/warned.bin", &first).unwrap();
+        let q = view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key)
+            .unwrap()
+            .unwrap();
+        assert!(
+            field(&q, 0x28) != 0,
+            "going past the warning limit records its exceeded time"
+        );
+
+        unlink_io(&mut dev, "/warned.bin").unwrap();
+        let q = view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            field(&q, 0x28),
+            0,
+            "falling back below the warning limit clears its exceeded time"
+        );
+    }
+
+    #[test]
+    fn crossing_the_warning_limit_marks_the_owner_reached_and_clears_it() {
+        let mut dev = fresh_vol();
+        let quota_rec = resolve_path_to_record_number_io(&mut dev, view_index::QUOTA_PATH).unwrap();
+        let control_key = QUOTA_CONTROL_OWNER.to_le_bytes();
+        let mut control =
+            view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &control_key)
+                .unwrap()
+                .unwrap();
+        control[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4]
+            .copy_from_slice(&QUOTA_FLAG_TRACKING_ENABLED.to_le_bytes());
+        view_index::put_io(
+            &mut dev,
+            quota_rec,
+            view_index::QUOTA_INDEX,
+            &control_key,
+            &control,
+        )
+        .unwrap();
+        create_file_io(&mut dev, "/", "warned.bin").unwrap();
+        let owner_key = 0x100u32.to_le_bytes();
+        let field = |data: &[u8], at: usize| -> u64 {
+            u64::from_le_bytes(data[at..at + 8].try_into().unwrap())
+        };
+        let flags = |data: &[u8]| -> u32 {
+            u32::from_le_bytes(
+                data[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4]
+                    .try_into()
+                    .unwrap(),
+            )
+        };
+        let mut q = view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key)
+            .unwrap()
+            .unwrap();
+        let used = field(&q, QUOTA_DATA_BYTES_USED);
+        q[0x18..0x20].copy_from_slice(&used.to_le_bytes());
+        q[0x28..0x30].copy_from_slice(&0u64.to_le_bytes());
+        q[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4].copy_from_slice(&1u32.to_le_bytes());
+        view_index::put_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key, &q).unwrap();
+
+        let first = vec![0x11u8; 4096];
+        write_file_contents_io(&mut dev, "/warned.bin", &first).unwrap();
+        let q = view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            flags(&q) & 0x2,
+            0x2,
+            "going past the warning limit sets the owner's limit-reached flag"
+        );
+
+        unlink_io(&mut dev, "/warned.bin").unwrap();
+        let q = view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            flags(&q) & 0x2,
+            0,
+            "falling back below the warning limit clears the limit-reached flag"
+        );
+        assert_eq!(
+            flags(&q) & 0x1,
+            0x1,
+            "clearing the limit-reached flag keeps the owner's default-limits flag"
+        );
+    }
+
+    #[test]
+    fn deleting_a_named_stream_refuses_an_undercharged_owner_without_writing() {
+        let mut dev = fresh_vol();
+        let quota_rec = resolve_path_to_record_number_io(&mut dev, view_index::QUOTA_PATH).unwrap();
+        let control_key = QUOTA_CONTROL_OWNER.to_le_bytes();
+        let mut control =
+            view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &control_key)
+                .unwrap()
+                .unwrap();
+        control[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4]
+            .copy_from_slice(&QUOTA_FLAG_TRACKING_ENABLED.to_le_bytes());
+        view_index::put_io(
+            &mut dev,
+            quota_rec,
+            view_index::QUOTA_INDEX,
+            &control_key,
+            &control,
+        )
+        .unwrap();
+        create_file_io(&mut dev, "/", "charged.bin").unwrap();
+        write_named_stream_io(&mut dev, "/charged.bin", "s1", &[0x5Au8; 8192]).unwrap();
+        // Leave Administrators (owner 0x100) charged less than the file.
+        let owner_key = 0x100u32.to_le_bytes();
+        let mut q = view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key)
+            .unwrap()
+            .unwrap();
+        q[QUOTA_DATA_BYTES_USED..QUOTA_DATA_BYTES_USED + 8].copy_from_slice(&0u64.to_le_bytes());
+        view_index::put_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key, &q).unwrap();
+        let before = dev.snapshot();
+        let err = delete_named_stream_io(&mut dev, "/charged.bin", "s1")
+            .expect_err("an undercharged owner must refuse the delete");
+        assert!(
+            err.contains("less than"),
+            "an undercharged owner is refused: {err}"
+        );
+        dev.assert_unchanged(&before, "refused named stream delete changed the volume");
+    }
+
+    #[test]
+    fn a_created_file_is_charged_to_its_descriptors_owner_sid_and_new_owners_are_indexed() {
+        use crate::descriptor_edit::{plan_io, write_io, Edit};
+        use crate::quota::{self, QuotaRecord};
+
+        const NETWORK_SERVICE: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 20, 0, 0, 0];
+        const ADMINISTRATORS: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 0x02, 0, 0];
+        let mut dev = fresh_vol();
+        let root = u64::from(crate::mkfs::rec::ROOT);
+        let quota_rec = resolve_path_to_record_number_io(&mut dev, view_index::QUOTA_PATH).unwrap();
+        let mut control = view_index::data_io(
+            &mut dev,
+            quota_rec,
+            view_index::QUOTA_INDEX,
+            &QUOTA_CONTROL_OWNER.to_le_bytes(),
+        )
+        .unwrap()
+        .unwrap();
+        control[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4]
+            .copy_from_slice(&QUOTA_FLAG_TRACKING_ENABLED.to_le_bytes());
+        view_index::put_io(
+            &mut dev,
+            quota_rec,
+            view_index::QUOTA_INDEX,
+            &QUOTA_CONTROL_OWNER.to_le_bytes(),
+            &control,
+        )
+        .unwrap();
+        let (params, _) = read_mft_record_io(&mut dev, root).unwrap();
+        let record_size = params.file_record_size;
+
+        let known = create_file_io(&mut dev, "/", "known.txt").unwrap();
+        let (_, known_record) = read_mft_record_io(&mut dev, known).unwrap();
+        assert_eq!(
+            quota_charge_of(&known_record),
+            Some((0x100, record_size)),
+            "the known owner SID is charged its mapped owner id"
+        );
+
+        let plan = plan_io(&mut dev, "/", &[Edit::SetOwner(NETWORK_SERVICE.to_vec())])
+            .expect("plan setting the root owner to NETWORK SERVICE");
+        write_io(&mut dev, "/", &plan).expect("write the root owner");
+        let plan = plan_io(
+            &mut dev,
+            "/known.txt",
+            &[Edit::SetOwner(NETWORK_SERVICE.to_vec())],
+        )
+        .expect("plan setting the known file owner to NETWORK SERVICE");
+        write_io(&mut dev, "/known.txt", &plan).expect("write the known file owner");
+        let after_owner = quota::tables_io(&mut dev).unwrap();
+        let known_used = after_owner
+            .records
+            .iter()
+            .find(|(id, _)| *id == 0x100)
+            .expect("Administrators keeps its $Q entry")
+            .1
+            .bytes_used;
+        assert_eq!(
+            known_used, 0,
+            "changing the file owner moved its charge off Administrators"
+        );
+        let moved = &after_owner
+            .records
+            .iter()
+            .find(|(id, _)| *id == 0x101)
+            .expect("the new owner gets its $Q entry when the file owner changes")
+            .1;
+        assert_eq!(moved.bytes_used, record_size, "the file's charge moved");
+        assert_eq!(moved.sid.as_deref(), Some(&NETWORK_SERVICE[..]));
+
+        let stranger = create_file_io(&mut dev, "/", "stranger.txt").unwrap();
+        let (_, stranger_record) = read_mft_record_io(&mut dev, stranger).unwrap();
+        assert_eq!(
+            quota_charge_of(&stranger_record),
+            Some((0x101, record_size)),
+            "the new owner SID gets the next owner id and its record charge"
+        );
+
+        let tables = quota::tables_io(&mut dev).unwrap();
+        let mapped = tables
+            .owners
+            .iter()
+            .find(|o| o.sid == NETWORK_SERVICE)
+            .expect("$O maps the new owner SID");
+        assert_eq!(mapped.owner_id, 0x101, "the new owner id");
+        assert!(
+            tables
+                .owners
+                .iter()
+                .any(|o| o.sid == ADMINISTRATORS && o.owner_id == 0x100),
+            "the known owner SID stays mapped"
+        );
+        let (_, q) = tables
+            .records
+            .iter()
+            .find(|(id, _)| *id == 0x101)
+            .expect("$Q holds the new owner id");
+        assert_eq!(q.sid.as_deref(), Some(&NETWORK_SERVICE[..]));
+        assert_eq!(q.bytes_used, 2 * record_size);
+        assert_eq!(q.flags, 1);
+        let control = QuotaRecord::parse(&control).unwrap();
+        assert_eq!(q.version, control.version);
+        assert_eq!(q.warning_limit, control.warning_limit);
+        assert_eq!(q.hard_limit, control.hard_limit);
+    }
+
+    #[test]
+    fn a_new_owners_quota_entry_records_when_it_was_created() {
+        use crate::descriptor_edit::{plan, plan_io, write_io, Edit};
+        use crate::quota;
+
+        const NETWORK_SERVICE: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 20, 0, 0, 0];
+        const SYSTEM: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+        let mut dev = fresh_vol();
+        let quota_rec = resolve_path_to_record_number_io(&mut dev, view_index::QUOTA_PATH).unwrap();
+        let control_key = QUOTA_CONTROL_OWNER.to_le_bytes();
+        let mut control =
+            view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &control_key)
+                .unwrap()
+                .unwrap();
+        control[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4]
+            .copy_from_slice(&QUOTA_FLAG_TRACKING_ENABLED.to_le_bytes());
+        view_index::put_io(
+            &mut dev,
+            quota_rec,
+            view_index::QUOTA_INDEX,
+            &control_key,
+            &control,
+        )
+        .unwrap();
+        create_file_io(&mut dev, "/", "known.txt").unwrap();
+
+        // An owner change to a SID the volume does not map yet adds its
+        // $Q entry, as Windows does when a file's owner changes to a new
+        // SID (quota-new-owner.txt of the Windows run records the new
+        // owner's change time as when the entry was added).
+        let before = crate::record_build::nt_time_now();
+        let edit = plan_io(
+            &mut dev,
+            "/known.txt",
+            &[Edit::SetOwner(NETWORK_SERVICE.to_vec())],
+        )
+        .expect("plan setting the owner to NETWORK SERVICE");
+        write_io(&mut dev, "/known.txt", &edit).expect("write the owner change");
+        let after = crate::record_build::nt_time_now();
+        let tables = quota::tables_io(&mut dev).unwrap();
+        let changed = tables
+            .records
+            .iter()
+            .find(|(id, _)| *id == 0x101)
+            .expect("$Q holds the new owner id")
+            .1
+            .clone();
+        assert!(
+            (before..=after).contains(&changed.change_time),
+            "the new $Q entry's change time {} was not when it was created ({}..={})",
+            changed.change_time,
+            before,
+            after
+        );
+
+        // A create whose descriptor names a SID the volume does not map
+        // yet adds its $O and $Q entries with the same creation time.
+        let bytes = crate::sds::file_descriptor_io(&mut dev, "/").unwrap();
+        let edited = plan(&bytes, &[Edit::SetOwner(SYSTEM.to_vec())]).expect("plan the root owner");
+        let id = crate::sds::add_io(&mut dev, edited.after()).unwrap();
+        set_security_id_io(&mut dev, "/", id).unwrap();
+        let before = crate::record_build::nt_time_now();
+        create_file_io(&mut dev, "/", "new.txt").unwrap();
+        let after = crate::record_build::nt_time_now();
+        let tables = quota::tables_io(&mut dev).unwrap();
+        let created = tables
+            .records
+            .iter()
+            .find(|(id, _)| *id == 0x102)
+            .expect("$Q holds the created file's new owner")
+            .1
+            .clone();
+        assert!(
+            (before..=after).contains(&created.change_time),
+            "the created file's new owner change time {} was not when it was created ({}..={})",
+            created.change_time,
+            before,
+            after
+        );
+    }
+
+    #[test]
+    fn a_refused_create_does_not_add_a_quota_owner_mapping() {
+        use crate::descriptor_edit::{plan, Edit};
+        use crate::quota;
+
+        const NETWORK_SERVICE: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 20, 0, 0, 0];
+        let mut dev = fresh_vol();
+        let quota_rec = resolve_path_to_record_number_io(&mut dev, view_index::QUOTA_PATH).unwrap();
+        let control_key = QUOTA_CONTROL_OWNER.to_le_bytes();
+        let mut control =
+            view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &control_key)
+                .unwrap()
+                .unwrap();
+        control[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4]
+            .copy_from_slice(&QUOTA_FLAG_TRACKING_ENABLED.to_le_bytes());
+        view_index::put_io(
+            &mut dev,
+            quota_rec,
+            view_index::QUOTA_INDEX,
+            &control_key,
+            &control,
+        )
+        .unwrap();
+        create_file_io(&mut dev, "/", "taken").unwrap();
+
+        // Give the root a new owner SID without moving its quota charge, so
+        // NETWORK SERVICE is not mapped in $O yet.
+        let bytes = crate::sds::file_descriptor_io(&mut dev, "/").unwrap();
+        let edited =
+            plan(&bytes, &[Edit::SetOwner(NETWORK_SERVICE.to_vec())]).expect("plan the root owner");
+        let id = crate::sds::add_io(&mut dev, edited.after()).unwrap();
+        set_security_id_io(&mut dev, "/", id).unwrap();
+        let before_tables = quota::tables_io(&mut dev).unwrap();
+        assert!(
+            before_tables
+                .owners
+                .iter()
+                .all(|o| o.sid != NETWORK_SERVICE),
+            "NETWORK SERVICE is not mapped before the refused create"
+        );
+        let before = dev.snapshot();
+        let err = create_file_io(&mut dev, "/", "taken").expect_err("taken exists");
+        assert!(err.contains("already exists"), "{err}");
+        dev.assert_unchanged(&before, "refused create changed the volume");
+        let err = mkdir_io(&mut dev, "/", "taken").expect_err("taken exists");
+        assert!(err.contains("already exists"), "{err}");
+        dev.assert_unchanged(&before, "refused mkdir changed the volume");
+
+        let tables = quota::tables_io(&mut dev).unwrap();
+        assert!(
+            tables.owners.iter().all(|o| o.sid != NETWORK_SERVICE),
+            "a refused create mapped NETWORK SERVICE in $O"
+        );
+        assert_eq!(
+            tables.records.len(),
+            2,
+            "a refused create added a $Q record: {:?}",
+            tables.records.iter().map(|(id, _)| *id).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            tables
+                .records
+                .iter()
+                .find(|(id, _)| *id == 0x100)
+                .expect("Administrators keeps its $Q entry")
+                .1
+                .bytes_used,
+            before_tables
+                .records
+                .iter()
+                .find(|(id, _)| *id == 0x100)
+                .expect("Administrators had a $Q entry")
+                .1
+                .bytes_used,
+            "the known owner's usage changed"
+        );
+    }
+
+    #[test]
+    fn an_owner_change_refuses_an_undercharged_old_owner_without_writing() {
+        const NETWORK_SERVICE: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 20, 0, 0, 0];
+        let mut dev = fresh_vol();
+        let quota_rec = resolve_path_to_record_number_io(&mut dev, view_index::QUOTA_PATH).unwrap();
+        let control_key = QUOTA_CONTROL_OWNER.to_le_bytes();
+        let mut control =
+            view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &control_key)
+                .unwrap()
+                .unwrap();
+        control[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4]
+            .copy_from_slice(&QUOTA_FLAG_TRACKING_ENABLED.to_le_bytes());
+        view_index::put_io(
+            &mut dev,
+            quota_rec,
+            view_index::QUOTA_INDEX,
+            &control_key,
+            &control,
+        )
+        .unwrap();
+        create_file_io(&mut dev, "/", "undercharged.bin").unwrap();
+        // Leave Administrators (owner 0x100) charged less than the file.
+        let owner_key = 0x100u32.to_le_bytes();
+        let mut q = view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key)
+            .unwrap()
+            .unwrap();
+        q[QUOTA_DATA_BYTES_USED..QUOTA_DATA_BYTES_USED + 8].copy_from_slice(&0u64.to_le_bytes());
+        view_index::put_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key, &q).unwrap();
+        let before = dev.snapshot();
+        let err = match plan_quota_owner_change_io(&mut dev, "/undercharged.bin", &NETWORK_SERVICE)
+        {
+            Ok(_) => panic!("an undercharged old owner was not refused"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("less than"),
+            "an undercharged old owner is refused: {err}"
+        );
+        dev.assert_unchanged(&before, "refused owner change changed the volume");
     }
 
     #[test]
@@ -13014,7 +14865,7 @@ mod tests {
         assert!(attr_io::find_attribute(&record, AttrType::AttributeList, None).is_none());
 
         let mut streams = BTreeMap::new();
-        for i in 0..24 {
+        for i in 0..48 {
             let name = format!("s{i:02}");
             let value = vec![i as u8; 120];
             write_named_stream_io(&mut dev, "/d", &name, &value)

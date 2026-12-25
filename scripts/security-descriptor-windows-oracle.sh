@@ -51,12 +51,29 @@ echo "descriptor evidence verified: $hash"
 
 # ACCESS-03 (#1586): Windows' AccessCheckByType grades fs_ntfs::access_check for
 # an explicit token read from this process's token, over every case and mask.
-# One test at a time: with --nocapture the three tests' summary lines are
-# grepped whole, and parallel output interleaves them with libtest's `ok`.
+# One test at a time: with --nocapture a test's printed evidence lands between
+# libtest's `test ... ` header and its `ok`, so the named-test check reads past
+# that output to the verdict, and the summary lines are grepped whole.
 bash ../rust-fs-core/scripts/tier.sh --refuse-skips --refuse-ignored access-check access-check 400 60000 -- \
   cargo test --locked --test main -- access_check_windows_oracle:: --nocapture --test-threads=1
-grep -Eq '^test result: ok\. 3 passed; 0 failed; 0 ignored;' tmp/logs/access-check.log
+grep -Eq '^test result: ok\. 6 passed; 0 failed; 0 ignored;' tmp/logs/access-check.log
+for name in an_edited_descriptors_volume_write_survives_close_reopen_and_windows_agrees \
+  labelled_descriptors_match_windows_access_check \
+  inherited_descriptors_match_windows_access_check; do
+  awk -v name="$name" '
+    $0 ~ "^test access_check_windows_oracle::" name " \\.\\.\\. " {
+      if ($0 ~ / ok$/) { found = 1; exit }
+      while ((getline line) > 0) {
+        if (line == "ok") { found = 1; exit }
+        if (line ~ /^(ok|FAILED)/) exit
+      }
+    }
+    END { exit found ? 0 : 1 }
+  ' tmp/logs/access-check.log || { echo "not observed: $name"; exit 1; }
+done
 grep -Eq '^access decisions compared with Windows: 130$' tmp/logs/access-check.log || { echo "not observed: 130 compared decisions"; exit 1; }
+grep -Eq '^labelled access decisions compared with Windows: 60$' tmp/logs/access-check.log || { echo "not observed: 60 labelled decisions"; exit 1; }
+grep -Eq '^inherited access decisions compared with Windows: 48$' tmp/logs/access-check.log || { echo "not observed: 48 inherited decisions"; exit 1; }
 grep -Eq '^edit authorizations compared with Windows: 28$' tmp/logs/access-check.log || { echo "not observed: 28 compared edit authorizations"; exit 1; }
 grep -Eq '^effective policy explanations compared with Windows: 112$' tmp/logs/access-check.log || { echo "not observed: 112 explained rights"; exit 1; }
 echo "access decisions verified against Windows AccessCheckByType"

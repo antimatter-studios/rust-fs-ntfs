@@ -1732,6 +1732,75 @@
       "image": "nfs-mac-format-rename-win-chkdsk.img",
       "_notes": "Validates the mac-side rename write path end-to-end: rename before.txt -> after.txt (same-length path patches the $INDEX_ROOT entry + the file's own $FILE_NAME). chkdsk must report Clean \u2014 a duplicate/stale $I30 key or mismatched $FILE_NAME would flag."
     },
+    "win-format-mac-edit-security-win-verify-chkdsk": {
+      "status": "pending",
+      "volume_params": {
+        "size_mib": 256,
+        "label": "SDEDITW",
+        "alloc_unit_size": 4096
+      },
+      "recipe": [
+        {
+          "op": "init-image"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/{scenario.image}",
+          "dest": "{vm.workdir}/{scenario.image}"
+        },
+        {
+          "op": "win-format",
+          "label": "{scenario.volume_params.label}",
+          "keep_image": "true"
+        },
+        {
+          "op": "win-write-content",
+          "path": "/f",
+          "content": "kept",
+          "keep_image": "true"
+        },
+        {
+          "op": "ship-to-host",
+          "src": "{vm.workdir}/{scenario.image}",
+          "dest": "{image_dir}/{run_id}/{scenario.image}"
+        },
+        {
+          "op": "mac-edit-security",
+          "path": "/f"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/{scenario.image}",
+          "dest": "{vm.workdir}/{scenario.image}"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/{scenario.image}.manifest",
+          "dest": "{vm.workdir}/{scenario.image}.manifest"
+        },
+        {
+          "op": "win-cli-verify",
+          "keep_image": "true"
+        },
+        {
+          "op": "win-repeat-mount",
+          "cycles": "1",
+          "keep_image": "true"
+        },
+        {
+          "op": "win-cli-verify",
+          "keep_image": "true"
+        },
+        {
+          "op": "win-chkdsk",
+          "modes": "readonly,/scan",
+          "verdict_shape": "Clean",
+          "keep_image": "false"
+        }
+      ],
+      "image": "nfs-win-format-mac-edit-security-win-verify-chkdsk.img",
+      "_notes": "Windows formats the volume and writes /f with data; this crate then edits its security descriptor through descriptor_edit::plan_io/write_io: DACL protected, group LOCAL SYSTEM, and a deny-Everyone write-data ACE at index 0, added to $Secure and the file's security id. Windows checks the edited descriptor with GetFileSecurityW and the file data, across a remount, and chkdsk grades the volume Clean in readonly and /scan (#1586, ACCESS-04)."
+    },
     "mac-format-mac-add-security-win-chkdsk": {
       "status": "pending",
       "volume_params": {
@@ -3271,6 +3340,10 @@
           "bytes": "70000"
         },
         {
+          "op": "mac-security-edit-owner",
+          "path": "/owned/created.txt"
+        },
+        {
           "op": "ship-to-vm",
           "src": "{image_dir}/{run_id}/{scenario.image}",
           "dest": "{vm.workdir}/{scenario.image}"
@@ -3287,7 +3360,7 @@
         }
       ],
       "image": "nfs-win-format-win-quota-mac-create-win-chkdsk.img",
-      "_notes": "Windows makes a directory and a file in it, then turns quota tracking on, charging each to its owner in $Extend\\$Quota:$Q. This crate creates a file, a directory and a file inside that directory in the charged directory, a file in the root, and then grows the created file out of its record. Each new record has to be charged to its owner, as Windows charges the files it creates. chkdsk grades the volume, and Windows then counts every file again from scratch: each owner's usage as the volume held it must be what that count gives (#848, part of #676)."
+      "_notes": "Windows makes a directory and a file in it, then turns quota tracking on, charging each to its owner in $Extend\\$Quota:$Q. This crate creates a file, a directory and a file inside that directory in the charged directory, a file in the root, and then grows the created file out of its record. Each new record has to be charged to its owner, as Windows charges the files it creates. The created file is then given NETWORK SERVICE (S-1-5-20) as its owner through security-edit: its charge moves to a new $O/$Q owner mapping. chkdsk grades the volume, and Windows then counts every file again from scratch: each owner's usage as the volume held it must be what that count gives (#848, #1586 ACCESS-06, part of #676)."
     },
     "win-format-win-quota-new-owner-mac-quota-dump-win-chkdsk": {
       "status": "pending",
@@ -4760,7 +4833,7 @@
         }
       ],
       "image": "nfs-cli-windows-1-security-id.img",
-      "_notes": "What Windows recovered from test-disks/windows-interrupted-1, where Windows gave its directories one security descriptor and its files another; this crate's mkfs.ntfs writes only one, so there is nothing to choose between on its volumes. rust-ntfs security-id points /d000/f0000064.bin at /d001's security id and /d002 at /d001/f0000001.bin's; fs.ntfs acl show reads each pair differently before and alike after, and fsck.ntfs finds the volume clean. Windows grades the result: Get-Acl reads the same SDDL for each pair, every file Windows listed reads back with its size and SHA-256 (Get-FileHash), and chkdsk finds the volume clean. The Slate tier captures the image before Windows mounts it (#1065, part of #688). Not yet run: it runs in CI's Windows `cli` group, and its first outcome is recorded here."
+      "_notes": "What Windows recovered from test-disks/windows-interrupted-1, where Windows gave its directories one security descriptor and its files another; this crate's mkfs.ntfs writes only one, so there is nothing to choose between on its volumes. rust-ntfs security-id points /d000/f0000064.bin at /d001's security id and /d002 at /d001/f0000001.bin's; fs.ntfs acl show reads each pair differently before and alike after, and fsck.ntfs finds the volume clean. Windows grades the result: GetFileSecurityW reads the same raw descriptor SDDL for each pair, every file Windows listed reads back with its size and SHA-256 (Get-FileHash), and both chkdsk modes find the volume clean. The Slate tier captures the image before Windows mounts it (#1065, part of #688). The Windows cli group passed the scenario in run 50580142879 and the scheduled Slate run 50611823903 graded the captured image Clean."
     },
     "cli-mkdir-parents-win-verify-chkdsk": {
       "status": "pending",
