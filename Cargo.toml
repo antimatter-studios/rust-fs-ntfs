@@ -160,6 +160,8 @@ sha2 = "0.10"
 same-file = { version = "1.0.6", optional = true }
 
 [dev-dependencies]
+# Borrow a file-backed test image as a slice without allocating a volume-sized Vec.
+memmap2 = "0.9"
 # YAML parser for tests/ci_profile.rs, which reads .github/workflows/ci.yml
 # and refuses if the debug run that lets the PR gate see an arithmetic
 # overflow has been removed or disabled. It PARSES the file rather than

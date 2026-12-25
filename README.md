@@ -659,6 +659,12 @@ reach for a separate parser). Note that the Rust facade re-parses
 the boot sector and MFT per call (it's stateless by design); for hot
 paths, go through the C ABI which keeps the parsed volume in memory.
 
+If you already hold an image as a byte slice (for example, from a read-only
+memory mapping), `fs_ntfs::layers::NtfsVolume::open_slice(bytes)` opens the
+normal read-only volume without cloning the image. Low-level readers such as
+`read::read_stat` take `&mut block_io::SliceDevice::new(bytes)` instead of a
+file-backed handle. An attempted write through that device returns an error.
+
 ## Credits
 
 This crate originally built on [Colin Finck](https://github.com/ColinFinck)'s

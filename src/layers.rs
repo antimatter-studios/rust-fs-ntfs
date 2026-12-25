@@ -14,6 +14,7 @@
 //! Nothing here writes. The source is a [`BlockRead`].
 
 use crate::attr_io::{attr_flags, AttrType};
+use crate::block_io::SliceDevice;
 use crate::compression;
 use crate::error::Error as NtfsError;
 use crate::mft_io::{self, BootParams};
@@ -244,6 +245,28 @@ pub struct NtfsVolume<D: BlockRead> {
     files: bool,
     /// Opened from the backup boot sector.
     from_backup: bool,
+}
+
+impl<'a> NtfsVolume<SliceDevice<'a>> {
+    /// Open an image held in borrowed memory with the same checks as
+    /// [`OpenVolume::open`]. The image is neither copied nor opened writable.
+    /// The volume cannot outlive the borrowed bytes:
+    ///
+    /// ```compile_fail,E0597
+    /// use fs_ntfs::layers::NtfsVolume;
+    ///
+    /// let volume = {
+    ///     let image = vec![0u8; 512];
+    ///     NtfsVolume::open_slice(&image).unwrap()
+    /// };
+    /// drop(volume);
+    /// ```
+    ///
+    /// If the slice comes from a memory-mapped file, the caller must obey
+    /// the mapping's safety requirements for as long as it is borrowed.
+    pub fn open_slice(bytes: &'a [u8]) -> Result<Self, LayerError> {
+        Self::open(SliceDevice::new(bytes))
+    }
 }
 
 impl<D: BlockRead> NtfsVolume<D> {
