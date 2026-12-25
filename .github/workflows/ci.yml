@@ -554,6 +554,9 @@ jobs:
           restore-keys: cargo-deps-${{ runner.os }}-${{ runner.arch }}-
       - run: cargo fmt --check
 
+      - name: Fetch the independent decoder's dependencies, trying again
+        timeout-minutes: 5
+        run: bash scripts/fetch-logfile-oracle.sh
       - name: Retain independent physical positions in the immutable Windows log
         timeout-minutes: 8
         env:
@@ -2323,6 +2326,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/restore-native-fixtures.sh
+      - name: Fetch the independent decoder's dependencies, trying again
+        timeout-minutes: 5
+        run: bash scripts/fetch-logfile-oracle.sh
       # The Windows checkpoint captures these two steps read are pinned
       # (test-disks/logfile-checkpoint-captures.json): snapshots of a volume
       # Windows is writing hold whatever the timing gave them, so a live

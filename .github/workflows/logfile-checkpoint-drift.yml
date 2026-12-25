@@ -119,6 +119,9 @@ jobs:
         with:
           name: logfile-checkpoint-captures
           path: test-disks
+      - name: Fetch the independent decoder's dependencies, trying again
+        timeout-minutes: 5
+        run: bash scripts/fetch-logfile-oracle.sh
       - name: Compare checkpoint headers and current-record length with the independent decoder
         timeout-minutes: 10
         env:
