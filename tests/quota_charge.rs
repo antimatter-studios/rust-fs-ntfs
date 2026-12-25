@@ -779,6 +779,68 @@ fn first_extent_listed(vol: &Vol, n: u64, name: &str) -> bool {
         })
 }
 
+/// Set owner `want`'s usage in `$Extend\$Quota:$Q` to `usage` bytes.
+fn set_owner_usage(img: &str, want: u32, usage: u64) {
+    let mut io = PathIo::open_rw(Path::new(img)).expect("open_rw");
+    let rec = fs_ntfs::write::resolve_path_to_record_number_io(&mut io, "/$Extend/$Quota")
+        .expect("/$Extend/$Quota");
+    let mut edited = false;
+    fs_ntfs::mft_io::update_mft_record_io(&mut io, rec, |r| {
+        let mut a = le(r, 0x14, 2) as usize;
+        while le(r, a, 4) as u32 != 0xFFFF_FFFF {
+            let name_len = r[a + 9] as usize;
+            let name_at = a + le(r, a + 10, 2) as usize;
+            let name: Vec<u16> = (0..name_len)
+                .map(|i| le(r, name_at + 2 * i, 2) as u16)
+                .collect();
+            if le(r, a, 4) as u32 == INDEX_ROOT && String::from_utf16_lossy(&name) == "$Q" {
+                let h = a + le(r, a + 0x14, 2) as usize + 0x10;
+                let (mut at, end) = (h + le(r, h, 4) as usize, h + le(r, h + 4, 4) as usize);
+                while at < end && le(r, at + 12, 2) & 2 == 0 {
+                    if le(r, at + 16, 4) as u32 == want {
+                        let used = at + le(r, at, 2) as usize + 8;
+                        r[used..used + 8].copy_from_slice(&usage.to_le_bytes());
+                        edited = true;
+                        return Ok(());
+                    }
+                    at += le(r, at + 8, 2) as usize;
+                }
+            }
+            a += le(r, a + 4, 4) as usize;
+        }
+        Ok(())
+    })
+    .expect("rewrite $Quota's record");
+    assert!(edited, "owner {want} has a $Q entry");
+}
+
+#[test]
+fn deleting_a_named_stream_with_an_undercharged_owner_changes_nothing() {
+    let img = unpack(TRACKED, "undercharged_delete");
+    let parent = "/junction-target";
+    let path = "/junction-target/stream-delete.txt";
+    fs_ntfs::write::create_file(Path::new(&img), parent, "stream-delete.txt").unwrap();
+    fs_ntfs::write::write_named_stream_resident(Path::new(&img), path, "s1", &[0x5A; 100]).unwrap();
+    let vol = Vol::read(&img);
+    let rec = record_of(&img, path);
+    let (owner, _) = charge(&vol.record(rec).unwrap());
+    assert_ne!(owner, 0, "{path} is charged to no owner");
+    set_owner_usage(&img, owner, 0);
+    let before = common::snapshot_image(&img).unwrap();
+
+    let err = fs_ntfs::write::delete_named_stream(Path::new(&img), path, "s1")
+        .expect_err("an undercharged owner must refuse the delete");
+    assert!(
+        err.message().contains("less than"),
+        "an undercharged owner is refused: {err}"
+    );
+    common::assert_image_unchanged(
+        &img,
+        &before,
+        "refused named stream delete changed the volume",
+    );
+}
+
 #[test]
 fn a_listed_files_charge_follows_a_stream_in_its_extension_record() {
     let img = unpack(TRACKED, "listed");
