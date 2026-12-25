@@ -233,14 +233,16 @@ fn command() -> Cmd {
                     "Examples:\n  fs.ntfs disk.img xattr /notes.txt\n  \
                      fs.ntfs disk.img xattr --text /notes.txt\n  \
                      fs.ntfs disk.img xattr /notes.txt user.comment -o comment.bin\n\n\
-                     Without NAME, list native $EA names, value sizes and ntfs.need_ea. \
-                     Names retain their stored spelling and namespace prefix; invalid UTF-8 \
-                     is shown lossily with the original bytes in name_hex. These are NTFS \
-                     EAs, separate from POSIX xattrs and named data streams. NAME selects \
-                     one value, ignoring ASCII case; its raw bytes are written even with \
-                     --text. A missing name exits 1 before producing output. Directories \
-                     and links are inspected themselves; links are never followed. The \
-                     source is opened read-only, and -o uses FILE.partial then renames it.",
+                     Without NAME, list native $EA names, value sizes and ntfs.need_ea, \
+                     and each named data stream as a POSIX user.* xattr with its size. \
+                     Native EA names retain their stored spelling and namespace prefix; \
+                     invalid UTF-8 is shown lossily with the original bytes in name_hex. \
+                     A user.* NAME selects the named data stream, as ntfs-3g presents it, \
+                     or else a native EA with that name; other names select a native EA. \
+                     Selection ignores ASCII case; raw bytes are written even with --text. \
+                     A missing name exits 1 before producing output. Directories and \
+                     links are inspected themselves; links are never followed. The source \
+                     is opened read-only, and -o uses FILE.partial then renames it.",
                 ),
         )
         .subcommand(
@@ -1496,6 +1498,21 @@ fn stat(dev: &mut Device, path: &str, record: u64) -> Result<Outcome, Error> {
     Ok(Outcome::report(Json::object(fields)))
 }
 
+/// A named data stream is presented as a POSIX `user.*` xattr, as ntfs-3g does.
+fn stream_xattr_entry(stream: &NamedStream) -> Json {
+    Json::object([
+        ("name", Json::from(format!("user.{}", stream.name))),
+        ("size", Json::from(stream.size)),
+        (
+            "ntfs",
+            Json::object([
+                ("need_ea", Json::from(false)),
+                ("stream", Json::from(stream.name.clone())),
+            ]),
+        ),
+    ])
+}
+
 /// Native EA names are bytes, not POSIX namespace translations or stream names.
 fn xattr_entry(ea: &fs_ntfs::ea_io::Ea) -> Json {
     let mut fields = vec![
@@ -1534,10 +1551,12 @@ fn xattr(
 ) -> Result<Outcome, CliError> {
     // Resolved first, so a missing path is `not_found` and a missing EA
     // keeps its own error below.
-    read::resolve_path(dev, path).map_err(|e| read_error(path, e))?;
+    let record = read::resolve_path(dev, path).map_err(|e| read_error(path, e))?;
     let eas = fs_ntfs::write::list_eas_io(dev, path).map_err(|e| ntfs_error(path, e))?;
+    let streams = named_streams(dev, record).map_err(|e| ntfs_error(path, e))?;
     let Some(name) = name else {
-        let rows: Vec<_> = eas.iter().map(xattr_entry).collect();
+        let mut rows: Vec<_> = eas.iter().map(xattr_entry).collect();
+        rows.extend(streams.iter().map(stream_xattr_entry));
         let text = rows
             .iter()
             .map(|row| {
@@ -1552,6 +1571,75 @@ fn xattr(
             .join("\n");
         return Ok(Outcome::report(Json::Arr(rows)).with_text(text));
     };
+    // POSIX `user.*` names select a named data stream. Without one, the
+    // same name still selects a native NTFS EA, as it always has.
+    if let Some(wanted) = name.as_encoded_bytes().strip_prefix(b"user.") {
+        if let Ok(wanted) = std::str::from_utf8(wanted) {
+            let selected = streams.iter().find(|s| s.name == wanted).or_else(|| {
+                let upcase = fs_ntfs::upcase::UpcaseTable::load_io(dev).ok()?;
+                let wanted: Vec<u16> = wanted.encode_utf16().collect();
+                streams.iter().find(|s| {
+                    upcase
+                        .cmp_names(&s.name.encode_utf16().collect::<Vec<_>>(), &wanted)
+                        .is_eq()
+                })
+            });
+            if let Some(stream) = selected {
+                let context = format!("{path}: stream {:?}", stream.name);
+                let mut copy = |sink: &mut dyn Write| -> Result<(), CliError> {
+                    const CHUNK: usize = 1 << 20;
+                    let mut offset = 0u64;
+                    while offset < stream.size {
+                        let want = CHUNK.min((stream.size - offset) as usize);
+                        let got = read::read_attribute_range(
+                            dev,
+                            record,
+                            AttrType::Data,
+                            Some(&stream.name),
+                            offset,
+                            want,
+                        )
+                        .map_err(|e| ntfs_error(&context, e))?;
+                        if got.is_empty() {
+                            return Err(CliError::failed(format!(
+                                "{context}: short read at byte {offset} of {}",
+                                stream.size
+                            )));
+                        }
+                        sink.write_all(&got)
+                            .map_err(|e| CliError::failed(format!("write: {e}")))?;
+                        offset += got.len() as u64;
+                    }
+                    sink.flush()
+                        .map_err(|e| CliError::failed(format!("write: {e}")))
+                };
+                return match output {
+                    None => {
+                        copy(&mut std::io::stdout().lock())?;
+                        Ok(Outcome::done())
+                    }
+                    Some(file) => {
+                        let dest = std::path::Path::new(file);
+                        let mut partial = dest.as_os_str().to_owned();
+                        partial.push(".partial");
+                        let partial = std::path::PathBuf::from(partial);
+                        let mut f = std::fs::File::create(&partial).map_err(|e| {
+                            CliError::failed(format!("create {}: {e}", partial.display()))
+                        })?;
+                        if let Err(e) = copy(&mut f) {
+                            drop(f);
+                            let _ = std::fs::remove_file(&partial);
+                            return Err(e);
+                        }
+                        std::fs::rename(&partial, dest).map_err(|e| {
+                            CliError::failed(format!("rename to {}: {e}", dest.display()))
+                        })?;
+                        Ok(Outcome::done())
+                    }
+                };
+            }
+        }
+    }
     let ea = eas
         .iter()
         .find(|ea| ea.name.eq_ignore_ascii_case(name.as_encoded_bytes()))
