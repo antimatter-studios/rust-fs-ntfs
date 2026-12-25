@@ -20,6 +20,7 @@
 //!
 //! [WSL file permissions]: https://learn.microsoft.com/en-us/windows/wsl/file-permissions
 
+use crate::access_check::Token;
 use crate::ea_io::Ea;
 use crate::error::Error;
 
@@ -131,6 +132,101 @@ pub fn apply(meta: &UnixMetadata, eas: &mut Vec<Ea>) {
     }
 }
 
+/// `S-1-1-0`, Everyone: the one group every Windows access token holds.
+const EVERYONE_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+
+/// An explicit mapping from Linux user and group IDs to Windows SIDs.
+///
+/// A token is never guessed from an unmapped ID: every owner and group ID the
+/// token must carry has to be named here, and one that is not is refused
+/// rather than dropped or replaced by World.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SidMapping {
+    users: Vec<(u32, Vec<u8>)>,
+    groups: Vec<(u32, Vec<u8>)>,
+}
+
+impl SidMapping {
+    /// An empty mapping.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Map `uid` to `sid`, in its binary form.
+    pub fn with_user(mut self, uid: u32, sid: Vec<u8>) -> Self {
+        self.users.push((uid, sid));
+        self
+    }
+
+    /// Map `gid` to `sid`, in its binary form.
+    pub fn with_group(mut self, gid: u32, sid: Vec<u8>) -> Self {
+        self.groups.push((gid, sid));
+        self
+    }
+
+    fn user_sid(&self, uid: u32) -> Option<&[u8]> {
+        self.users
+            .iter()
+            .find(|(mapped, _)| *mapped == uid)
+            .map(|(_, sid)| sid.as_slice())
+    }
+
+    fn group_sid(&self, gid: u32) -> Option<&[u8]> {
+        self.groups
+            .iter()
+            .find(|(mapped, _)| *mapped == gid)
+            .map(|(_, sid)| sid.as_slice())
+    }
+}
+
+/// The explicit access token for a file whose Linux metadata is `meta`.
+///
+/// The file's `$LXUID` becomes the token's user, and its `$LXGID` plus every
+/// ID in `supplementary_gids` become its enabled group SIDs. Any ID with no
+/// entry in `mapping` is refused instead of producing a token that bypasses
+/// the policy a deny ACE states.
+pub fn token_for(
+    meta: &UnixMetadata,
+    mapping: &SidMapping,
+    supplementary_gids: &[u32],
+) -> Result<Token, Error> {
+    use crate::access_check::SE_GROUP_ENABLED;
+
+    let uid = meta.uid.ok_or_else(|| {
+        Error::refused("the file has no $LXUID, so no explicit token user can be mapped")
+    })?;
+    let user = mapping
+        .user_sid(uid)
+        .ok_or_else(|| Error::refused(format!("UID {uid} has no SID in the explicit mapping")))?
+        .to_vec();
+
+    let gid = meta.gid.ok_or_else(|| {
+        Error::refused("the file has no $LXGID, so no explicit token group can be mapped")
+    })?;
+    let mut groups = Vec::with_capacity(2 + supplementary_gids.len());
+    let mut seen_gids = Vec::with_capacity(1 + supplementary_gids.len());
+    for gid in std::iter::once(gid).chain(supplementary_gids.iter().copied()) {
+        if seen_gids.contains(&gid) {
+            continue;
+        }
+        let sid = mapping
+            .group_sid(gid)
+            .ok_or_else(|| Error::refused(format!("GID {gid} has no SID in the explicit mapping")))?
+            .to_vec();
+        seen_gids.push(gid);
+        groups.push((sid, SE_GROUP_ENABLED));
+    }
+    if !groups.iter().any(|(sid, _)| sid == &EVERYONE_SID) {
+        groups.push((EVERYONE_SID.to_vec(), SE_GROUP_ENABLED));
+    }
+
+    Ok(Token {
+        user,
+        groups,
+        privileges: crate::access_check::Privileges::default(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,5 +319,118 @@ mod tests {
             );
         }
         assert!(checked_mode(0o1_000_644, false).is_err());
+    }
+
+    fn sid(sub: &[u32], authority: u8) -> Vec<u8> {
+        let mut b = vec![1, sub.len() as u8, 0, 0, 0, 0, 0, authority];
+        for s in sub {
+            b.extend_from_slice(&s.to_le_bytes());
+        }
+        b
+    }
+
+    fn ace(ace_type: u8, mask: u32, sid: &[u8]) -> Vec<u8> {
+        let size = 8 + sid.len();
+        let mut a = vec![ace_type, 0];
+        a.extend_from_slice(&(size as u16).to_le_bytes());
+        a.extend_from_slice(&mask.to_le_bytes());
+        a.extend_from_slice(sid);
+        a
+    }
+
+    /// A self-relative descriptor: owner `owner`, group `group`, and one DACL.
+    fn descriptor(owner: &[u8], group: &[u8], aces: &[Vec<u8>]) -> Vec<u8> {
+        let mut b = vec![0u8; 20];
+        b[0] = 1;
+        let owner_at = b.len() as u32;
+        b.extend_from_slice(owner);
+        let group_at = b.len() as u32;
+        b.extend_from_slice(group);
+        let dacl_at = b.len() as u32;
+        let size: usize = 8 + aces.iter().map(Vec::len).sum::<usize>();
+        b.extend_from_slice(&[2, 0]);
+        b.extend_from_slice(&(size as u16).to_le_bytes());
+        b.extend_from_slice(&(aces.len() as u16).to_le_bytes());
+        b.extend_from_slice(&[0, 0]);
+        for a in aces {
+            b.extend_from_slice(a);
+        }
+        b[2..4].copy_from_slice(&(0x8000u16 | 0x4).to_le_bytes());
+        b[4..8].copy_from_slice(&owner_at.to_le_bytes());
+        b[8..12].copy_from_slice(&group_at.to_le_bytes());
+        b[16..20].copy_from_slice(&dacl_at.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn an_explicit_id_mapping_builds_a_token_that_respects_deny_aces_on_supplementary_groups() {
+        use crate::access_check::{access_check, Decision, GenericMapping};
+        use crate::security_descriptor::SecurityDescriptor;
+
+        let owner_sid = sid(&[21, 1, 2, 3, 1001], 5);
+        let primary_sid = sid(&[21, 1, 2, 3, 513], 5);
+        let supplementary_sid = sid(&[21, 1, 2, 3, 520], 5);
+        let world = sid(&[0], 1);
+        let mapping = SidMapping::new()
+            .with_user(1000, owner_sid.clone())
+            .with_group(100, primary_sid.clone())
+            .with_group(200, supplementary_sid.clone());
+        let meta = UnixMetadata {
+            uid: Some(1000),
+            gid: Some(100),
+            mode: None,
+        };
+        let token = token_for(&meta, &mapping, &[200]).expect("every ID is mapped");
+        assert_eq!(token.user, owner_sid);
+        assert!(token.groups.iter().any(|(s, _)| *s == primary_sid));
+        assert!(token.groups.iter().any(|(s, _)| *s == supplementary_sid));
+
+        let sd = descriptor(
+            &owner_sid,
+            &primary_sid,
+            &[ace(1, 0x2, &supplementary_sid), ace(0, 0x1f01ff, &world)],
+        );
+        let sd = SecurityDescriptor::parse(&sd).expect("descriptor parses");
+        let decision = access_check(&sd, &token, 0x2, &GenericMapping::FILE).unwrap();
+        assert_eq!(
+            decision,
+            Decision {
+                granted: 0,
+                allowed: false,
+            },
+            "the supplementary group's deny ACE must apply"
+        );
+        assert!(
+            access_check(&sd, &token, 0x1, &GenericMapping::FILE)
+                .unwrap()
+                .allowed
+        );
+    }
+
+    #[test]
+    fn unmapped_ids_are_refused_instead_of_bypassing_policy() {
+        let mapping = SidMapping::new().with_user(1000, vec![1, 1, 0, 0, 0, 0, 0, 5]);
+        assert!(token_for(
+            &UnixMetadata {
+                uid: Some(1000),
+                gid: Some(100),
+                mode: None,
+            },
+            &mapping,
+            &[],
+        )
+        .is_err());
+        assert!(token_for(
+            &UnixMetadata {
+                uid: Some(1001),
+                gid: Some(100),
+                mode: None,
+            },
+            &SidMapping::new()
+                .with_user(1000, vec![1, 1, 0, 0, 0, 0, 0, 5])
+                .with_group(100, vec![1, 1, 0, 0, 0, 0, 0, 5]),
+            &[],
+        )
+        .is_err());
     }
 }
