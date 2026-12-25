@@ -75,6 +75,88 @@ impl<T: BlockIo + ?Sized> BlockIo for &mut T {
     }
 }
 
+/// A read-only view of a caller-owned image, such as a memory mapping.
+/// Construction borrows the bytes; reads copy only the range requested.
+/// The slice starts at volume offset zero, even when it is a subslice.
+/// As with fs-core's slice readers, a read outside the slice returns
+/// [`fs_core::Error::ShortRead`] with `got: 0` and leaves the buffer
+/// unchanged. Writes are always refused, including empty writes.
+///
+/// ```
+/// use fs_core::BlockRead;
+/// use fs_ntfs::block_io::SliceDevice;
+///
+/// let bytes = [10, 20, 30];
+/// let device = SliceDevice::new(&bytes[1..]);
+/// let mut output = [0; 2];
+/// device.read_at(0, &mut output).unwrap();
+/// assert_eq!(output, [20, 30]);
+/// ```
+#[derive(Clone, Copy)]
+pub struct SliceDevice<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> SliceDevice<'a> {
+    /// Borrow the volume bytes without allocating or taking ownership.
+    pub fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes }
+    }
+}
+
+impl fs_core::BlockRead for SliceDevice<'_> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> fs_core::Result<()> {
+        let source = usize::try_from(offset)
+            .ok()
+            .and_then(|start| self.bytes.get(start..))
+            .and_then(|tail| tail.get(..buf.len()))
+            .ok_or(fs_core::Error::ShortRead {
+                offset,
+                want: buf.len(),
+                got: 0,
+            })?;
+        buf.copy_from_slice(source);
+        Ok(())
+    }
+
+    fn size_bytes(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+}
+
+impl BlockIo for SliceDevice<'_> {
+    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
+        fs_core::BlockRead::read_at(self, offset, buf).map_err(|error| error.to_string())
+    }
+
+    fn write_all_at(&mut self, _offset: u64, _buf: &[u8]) -> Result<(), String> {
+        Err(fs_core::Error::ReadOnly.to_string())
+    }
+
+    fn size(&self) -> u64 {
+        fs_core::BlockRead::size_bytes(self)
+    }
+
+    fn can_sync(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(test)]
+mod slice_tests {
+    use super::SliceDevice;
+
+    #[test]
+    fn constructor_and_copy_keep_the_original_borrow() {
+        let bytes = [1, 2, 3];
+        let slice = &bytes[1..];
+        let device = SliceDevice::new(slice);
+        let copied = device;
+        assert!(std::ptr::eq(device.bytes, slice));
+        assert!(std::ptr::eq(copied.bytes, slice));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Path-backed impl
 // ---------------------------------------------------------------------------

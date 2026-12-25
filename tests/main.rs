@@ -256,6 +256,7 @@ mod security_id;
 mod security_id_must_exist;
 #[cfg(feature = "ffi")]
 mod set_object_id_extended_h;
+mod slice_device;
 mod small_records_4kn_windows;
 mod sparse;
 mod sparse_write;
