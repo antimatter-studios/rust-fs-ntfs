@@ -109,6 +109,8 @@ vars:
   # of forcing the guest down and refusing the profile.
   # v0.12.0: runner setup refreshes only the Ubuntu and HashiCorp package
   # indexes, so another vendor's outage cannot block installing the VM host.
+  # v0.17.0: QEMU is the only engine; FLTH_ENGINE defaults to qemu and
+  # refuses any other value.
   # latest: follow the harness's moving tag (v0.13.0 at the switch), never a
   # per-release pin. Keep the install-virtiofsd action refs in
   # .github/workflows in sync. A cache keyed on the harness must use the
