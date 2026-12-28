@@ -1101,24 +1101,28 @@ pub(crate) fn read_value_from_record<T: BlockIo + ?Sized>(
         "non-resident",
         io.size(),
     )?;
-    let init_size = u64::from_le_bytes(
+    check_full_value_cap(data_size, "non-resident", MAX_FULL_VALUE_BYTES)?;
+    let init_size_raw = u64::from_le_bytes(
         record[loc.attr_offset + attr_off::NONRES_INITIALIZED_LENGTH
             ..loc.attr_offset + attr_off::NONRES_INITIALIZED_LENGTH + 8]
             .try_into()
             .map_err(|_| "short record reading initialized_size")?,
-    ) as usize;
+    );
+    let init_size = usize::try_from(init_size_raw.min(data_size as u64))
+        .map_err(|_| Error::io("initialized size does not fit the address space"))?;
     let mpo = loc
         .non_resident_mapping_pairs_offset
         .ok_or(Error::io("non-resident attr has no mapping-pairs offset"))? as usize;
     let runs =
         data_runs::decode_runs(&record[loc.attr_offset + mpo..loc.attr_offset + loc.attr_length])?;
 
-    let cluster_size = params.cluster_size as usize;
+    let cluster_size = usize::try_from(params.cluster_size)
+        .map_err(|_| Error::io("cluster size does not fit the address space"))?;
     // Zero-initialised: holes and the [initialized_size, data_size) tail are
     // both zero, so we only have to fill in allocated, initialised clusters.
-    let mut out = vec![0u8; data_size];
+    let mut out = try_zeroed_vec(data_size, "non-resident attribute")?;
     let readable = data_size.min(init_size);
-    let cluster_count = data_size.div_ceil(cluster_size);
+    let cluster_count = (data_size as u64).div_ceil(params.cluster_size);
 
     if holes == Holes::AreAnError {
         // The caller is going to parse this value, so a zero it did not
@@ -1128,16 +1132,21 @@ pub(crate) fn read_value_from_record<T: BlockIo + ?Sized>(
                 "a value of {data_size} bytes is initialized to only {init_size}; the rest would                  read as zeros and parse as the end of it"
             )));
         }
-        if let Some(vcn) =
-            (0..cluster_count as u64).find(|&v| data_runs::vcn_to_lcn(&runs, v).is_none())
-        {
+        if let Some(vcn) = (0..cluster_count).find(|&v| data_runs::vcn_to_lcn(&runs, v).is_none()) {
             return Err(Error::io(format!(
                 "a value of {data_size} bytes has no run behind VCN {vcn}; the hole would read as                  zeros and parse as the end of it"
             )));
         }
     }
-    for vcn in 0..cluster_count as u64 {
-        let file_off = vcn as usize * cluster_size;
+    for vcn in 0..cluster_count {
+        let byte_off = vcn
+            .checked_mul(params.cluster_size)
+            .ok_or_else(|| Error::io(format!("VCN {vcn} byte offset overflows")))?;
+        let file_off = usize::try_from(byte_off).map_err(|_| {
+            Error::io(format!(
+                "VCN {vcn} byte offset does not fit the address space"
+            ))
+        })?;
         if file_off >= readable {
             break; // rest is uninitialised → stays zero
         }
@@ -1146,7 +1155,7 @@ pub(crate) fn read_value_from_record<T: BlockIo + ?Sized>(
             // only that it is not negative. See `mft_io::cluster_span`.
             let at =
                 crate::mft_io::cluster_span(params, lcn, 0, 0, params.cluster_size, io.size())?;
-            let mut cluster = vec![0u8; cluster_size];
+            let mut cluster = try_zeroed_vec(cluster_size, "cluster")?;
             io.read_exact_at(at, &mut cluster)?;
             let copy_len = (file_off + cluster_size).min(readable) - file_off;
             out[file_off..file_off + copy_len].copy_from_slice(&cluster[..copy_len]);
@@ -1201,7 +1210,7 @@ pub fn read_attribute_range<T: BlockIo + ?Sized>(
             record[loc.attr_offset + attr_off::FLAGS + 1],
         ]);
         if flags & ATTR_FLAG_ENCRYPTED == 0 && flags & ATTR_FLAG_COMPRESSED != 0 {
-            return read_compressed_window(io, &params, &record, &loc, offset, len);
+            return read_compressed_window(io, &params, &record, &loc, offset, len, None);
         }
     }
 
@@ -1279,6 +1288,7 @@ fn read_nonresident_range<T: BlockIo + ?Sized>(
     let data_size = loc
         .non_resident_value_length
         .ok_or(Error::io("non-resident attr has no data size"))?;
+    bounded_value_length(params, &Some(data_size), "non-resident", io.size())?;
     if len == 0 || offset >= data_size {
         return Ok(Vec::new());
     }
@@ -1295,12 +1305,18 @@ fn read_nonresident_range<T: BlockIo + ?Sized>(
         data_runs::decode_runs(&record[loc.attr_offset + mpo..loc.attr_offset + loc.attr_length])?;
 
     let cs = params.cluster_size; // u64
+    let cluster_len = usize::try_from(cs)
+        .map_err(|_| Error::io("cluster size does not fit the address space"))?;
     let end = offset.saturating_add(len as u64).min(data_size); // exclusive byte
     let readable = data_size.min(init_size); // bytes past this read as zero
-    let mut out = vec![0u8; (end - offset) as usize];
+    let out_len = usize::try_from(end - offset)
+        .map_err(|_| Error::io("attribute range does not fit the address space"))?;
+    let mut out = try_zeroed_vec(out_len, "attribute range")?;
 
     for vcn in (offset / cs)..=((end - 1) / cs) {
-        let cluster_byte = vcn * cs;
+        let cluster_byte = vcn
+            .checked_mul(cs)
+            .ok_or_else(|| Error::io(format!("VCN {vcn} byte offset overflows")))?;
         let win_start = offset.max(cluster_byte);
         let win_end = end.min(cluster_byte + cs).min(readable);
         if win_end <= win_start {
@@ -1310,7 +1326,7 @@ fn read_nonresident_range<T: BlockIo + ?Sized>(
             // Checked and bounded by the volume; see
             // `mft_io::cluster_span`.
             let at = crate::mft_io::cluster_span(params, lcn, 0, 0, cs, io.size())?;
-            let mut cluster = vec![0u8; cs as usize];
+            let mut cluster = try_zeroed_vec(cluster_len, "cluster")?;
             io.read_exact_at(at, &mut cluster)?;
             let in_cluster = (win_start - cluster_byte) as usize;
             let n = (win_end - win_start) as usize;
@@ -1376,7 +1392,38 @@ fn bounded_value_length(
              volume's own size and the device's is {volume}"
         )));
     }
-    Ok(declared as usize)
+    usize::try_from(declared).map_err(|_| {
+        Error::io(format!(
+            "{what} attribute value of {declared} bytes does not fit the address space"
+        ))
+    })
+}
+
+/// The largest attribute value a full-value read will materialise. A sparse
+/// device can legitimately report terabytes while occupying a few kilobytes
+/// on disk, so bounding only against the volume and device still lets a
+/// crafted attribute claim gigabytes before a byte is read (#1693). Ranged
+/// reads (`read_attribute_range`) remain available for larger values.
+const MAX_FULL_VALUE_BYTES: usize = 256 * 1024 * 1024;
+
+fn check_full_value_cap(len: usize, what: &str, cap: usize) -> Result<(), Error> {
+    if len > cap {
+        return Err(Error::io(format!(
+            "{what} attribute value is {len} bytes, over the {cap}-byte cap \
+             on a full materialised read"
+        )));
+    }
+    Ok(())
+}
+
+/// Zero a length-sized buffer using fallible allocation, so a hostile length
+/// returns an error instead of aborting on allocation failure.
+fn try_zeroed_vec(len: usize, what: &str) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|e| Error::io(format!("cannot allocate {len} bytes for {what}: {e}")))?;
+    out.resize(len, 0);
+    Ok(out)
 }
 
 const NONRES_COMPRESSION_UNIT: usize = 0x22;
@@ -1395,7 +1442,15 @@ fn read_compressed_nonresident<T: BlockIo + ?Sized>(
     record: &[u8],
     loc: &attr_io::AttrLocation,
 ) -> Result<Vec<u8>, Error> {
-    read_compressed_window(io, params, record, loc, 0, usize::MAX)
+    read_compressed_window(
+        io,
+        params,
+        record,
+        loc,
+        0,
+        usize::MAX,
+        Some(MAX_FULL_VALUE_BYTES),
+    )
 }
 
 /// The bytes `[offset, offset+len)` of a compressed non-resident attribute,
@@ -1413,6 +1468,7 @@ fn read_compressed_window<T: BlockIo + ?Sized>(
     loc: &attr_io::AttrLocation,
     offset: u64,
     len: usize,
+    full_cap: Option<usize>,
 ) -> Result<Vec<u8>, Error> {
     let data_size = bounded_value_length(
         params,
@@ -1420,6 +1476,9 @@ fn read_compressed_window<T: BlockIo + ?Sized>(
         "compressed",
         io.size(),
     )?;
+    if let Some(cap) = full_cap {
+        check_full_value_cap(data_size, "compressed", cap)?;
+    }
     let cu_exp = u16::from_le_bytes([
         record[loc.attr_offset + NONRES_COMPRESSION_UNIT],
         record[loc.attr_offset + NONRES_COMPRESSION_UNIT + 1],
@@ -1449,16 +1508,22 @@ fn read_compressed_window<T: BlockIo + ?Sized>(
     let runs =
         data_runs::decode_runs(&record[loc.attr_offset + mpo..loc.attr_offset + loc.attr_length])?;
 
-    let cluster_size = params.cluster_size as usize;
-    let unit_size = unit_clusters * cluster_size;
+    let cluster_size = usize::try_from(params.cluster_size)
+        .map_err(|_| Error::io("cluster size does not fit the address space"))?;
+    let unit_size = unit_clusters
+        .checked_mul(cluster_size)
+        .ok_or_else(|| Error::io("compression unit size overflows"))?;
     let start = offset.min(data_size as u64) as usize;
     let end = start.saturating_add(len).min(data_size);
-    let mut out = vec![0u8; end - start];
+    let mut out = try_zeroed_vec(end - start, "compressed attribute")?;
     // Bytes past this read as zero.
     let readable = end.min(init_size.min(data_size as u64) as usize);
 
     let mut unit_first_vcn = (start / unit_size) * unit_clusters;
-    while unit_first_vcn * cluster_size < readable {
+    while unit_first_vcn
+        .checked_mul(cluster_size)
+        .is_some_and(|at| at < readable)
+    {
         let unit_off = unit_first_vcn * cluster_size;
         let unit_out_len = unit_size.min(data_size - unit_off);
 
@@ -1480,7 +1545,16 @@ fn read_compressed_window<T: BlockIo + ?Sized>(
         if allocated_lcns.is_empty() {
             // Whole-unit hole → zeros (already zero-initialised).
         } else {
-            let mut raw = Vec::with_capacity(allocated_lcns.len() * cluster_size);
+            let raw_len = allocated_lcns
+                .len()
+                .checked_mul(cluster_size)
+                .ok_or_else(|| Error::io("compression unit buffer length overflows"))?;
+            let mut raw = Vec::new();
+            raw.try_reserve_exact(raw_len).map_err(|e| {
+                Error::io(format!(
+                    "cannot allocate {raw_len} bytes for a compression unit: {e}"
+                ))
+            })?;
             for lcn in &allocated_lcns {
                 // Checked and bounded by the volume; see
                 // `mft_io::cluster_span`.
@@ -3008,6 +3082,106 @@ mod tests {
 
         // And a value that fits the device is still read.
         assert!(bounded_value_length(&params, &Some(device - 1), "$Test", device).is_ok());
+    }
+
+    /// A crafted compressed value that claims 300 MiB on a 512 MiB sparse
+    /// volume (tiny on disk) is refused by the hard cap on full-value
+    /// materialisation instead of allocating 300 MiB (#1693).
+    #[test]
+    fn an_oversized_compressed_value_is_refused_before_allocation() {
+        const CLUSTER: u64 = 4096;
+        const DEVICE_BYTES: u64 = 512 * 1024 * 1024;
+        const DECLARED: u64 = 300 * 1024 * 1024; // over the 256 MiB full-read cap
+
+        let params = crate::mft_io::BootParams {
+            bytes_per_sector: 512,
+            sectors_per_cluster: 8,
+            cluster_size: CLUSTER,
+            mft_lcn: 4,
+            mft_mirror_lcn: 2,
+            file_record_size: 1024,
+            total_sectors: DEVICE_BYTES / 512,
+            serial_number: 0,
+            index_block_size: 4096,
+            oem_id: *b"NTFS    ",
+        };
+        let last_vcn = (DECLARED / CLUSTER) as i64 - 1;
+        let mut attr = crate::record_build::build_nonresident_attribute(
+            AttrType::Data as u32,
+            None,
+            1,
+            DECLARED,
+            DECLARED,
+            DECLARED,
+            last_vcn,
+            &[0], // no runs: every compression unit is a sparse hole
+        )
+        .expect("compressed attribute bytes");
+        attr[attr_off::FLAGS..attr_off::FLAGS + 2]
+            .copy_from_slice(&ATTR_FLAG_COMPRESSED.to_le_bytes());
+        attr[NONRES_COMPRESSION_UNIT..NONRES_COMPRESSION_UNIT + 2]
+            .copy_from_slice(&4u16.to_le_bytes());
+        let record = record_with_attribute(&attr);
+        let loc =
+            attr_io::find_attribute(&record, AttrType::Data, None).expect("attribute present");
+        let mut dev = ScratchVolume::new("read-compressed-cap", DEVICE_BYTES);
+
+        let result = read_value_from_record(&mut dev, &params, &record, &loc, Holes::AreZeros);
+        match result {
+            Ok(value) => panic!(
+                "oversized compressed value was materialised ({} bytes) instead of refused",
+                value.len()
+            ),
+            Err(err) => assert!(
+                err.contains("cap") || err.contains("bound"),
+                "the refusal names why it was bounded, got: {err}"
+            ),
+        }
+    }
+
+    /// A ranged read must reject a declared value larger than the smaller of
+    /// the volume and the device before touching it, rather than reading a
+    /// window past the end of the device (#1693).
+    #[test]
+    fn a_ranged_read_validates_the_declared_length_against_the_device() {
+        const CLUSTER: u64 = 4096;
+        let params = crate::mft_io::BootParams {
+            bytes_per_sector: 512,
+            sectors_per_cluster: 8,
+            cluster_size: CLUSTER,
+            mft_lcn: 4,
+            mft_mirror_lcn: 2,
+            file_record_size: 1024,
+            total_sectors: 131072, // 64 MiB claimed volume
+            serial_number: 0,
+            index_block_size: 4096,
+            oem_id: *b"NTFS    ",
+        };
+        const DECLARED: u64 = 48 * 1024 * 1024; // inside the claim, past device
+        let mapping_pairs = [0x11u8, 0x01, 0x20, 0x00]; // one run at LCN 0x20
+        let attr = crate::record_build::build_nonresident_attribute(
+            AttrType::Data as u32,
+            None,
+            1,
+            DECLARED,
+            DECLARED,
+            DECLARED,
+            (DECLARED / CLUSTER) as i64 - 1,
+            &mapping_pairs,
+        )
+        .expect("attribute bytes");
+        let record = record_with_attribute(&attr);
+        let loc =
+            attr_io::find_attribute(&record, AttrType::Data, None).expect("attribute present");
+        let device = 32 * 1024 * 1024u64;
+        let mut dev = ScratchVolume::new("read-range-bound", device);
+
+        let err = read_nonresident_range(&mut dev, &params, &record, &loc, 0, 16)
+            .expect_err("declared length past the device must be refused");
+        assert!(
+            err.contains(&format!("{device}")) || err.contains("device"),
+            "the refusal names the device bound, got: {err}"
+        );
     }
 
     /// A `$ATTRIBUTE_LIST` IS NEVER LEGITIMATELY SPARSE, and this is the
