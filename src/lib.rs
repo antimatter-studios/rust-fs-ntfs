@@ -85,6 +85,7 @@ pub mod mft_bitmap;
 pub mod mft_inventory;
 pub mod mft_io;
 pub mod mkfs;
+pub mod posix_mode;
 pub mod primitives;
 pub mod quota;
 pub mod read;

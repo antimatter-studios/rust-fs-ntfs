@@ -188,8 +188,9 @@ fn command() -> Cmd {
                      fs.ntfs disk.img stat --text /link\n\n\
                      A symlink or junction is reported, not followed. Times are seconds since \
                      the epoch plus nanoseconds, from $STANDARD_INFORMATION: ctime is the MFT \
-                     change and btime the creation. NTFS keeps no POSIX owner or permissions: \
-                     uid and gid are null, and mode is the one ls reports for the type.",
+                     change and btime the creation. NTFS keeps no POSIX owner, so uid and \
+                     gid are null; mode is derived from the file's security descriptor or \
+                     WSL's $LXMOD.",
                 ),
         )
         .subcommand(
@@ -834,14 +835,11 @@ fn type_char(kind: &str) -> char {
     }
 }
 
-/// The mode the family reports for each kind, as the C ABI's stat does:
-/// NTFS keeps no POSIX permissions.
-fn mode(kind: &str) -> &'static str {
-    match kind {
-        "dir" => "0755",
-        "symlink" | "junction" => "0777",
-        _ => "0644",
-    }
+/// The mode the family reports for each kind, as the C ABI's stat does: the
+/// mode derived from the file's security descriptor or WSL's `$LXMOD`, with a
+/// link keeping the conventional 0777 permission bits.
+fn mode(st_mode: u16, kind: &str) -> String {
+    fs_ntfs::posix_mode::cli_mode(st_mode, kind)
 }
 
 /// One `ls` entry: the fields every `fs.<fs>` reports, typed the same way
@@ -866,7 +864,7 @@ fn entry_info(dev: &mut Device, name: &str, record: u64) -> Result<(Json, bool),
         ("name", Json::from(name)),
         ("type", Json::from(kind)),
         ("size", Json::from(st.size)),
-        ("mode", Json::from(mode(kind))),
+        ("mode", Json::from(mode(st.mode, kind))),
         ("mtime", Json::from(read::nt_to_unix(st.modified_nt))),
         ("record", Json::from(record)),
         ("attributes", Json::from(st.file_attributes)),
@@ -1402,8 +1400,9 @@ fn named_streams(dev: &mut Device, record: u64) -> Result<Vec<NamedStream>, Erro
 /// the shared keys first and NTFS's own under `ntfs`. A symlink or
 /// junction is reported, not followed.
 ///
-/// NTFS keeps no POSIX owner or permissions, so `uid` and `gid` are null
-/// and `mode` is the one `ls` reports for the type. `nlink` counts the
+/// NTFS keeps no POSIX owner, so `uid` and `gid` are null; `mode` is
+/// derived from the security descriptor or WSL's `$LXMOD`, as the C ABI's
+/// stat reports it. `nlink` counts the
 /// file's names, a DOS 8.3 alias not being a link of its own. The times
 /// are `$STANDARD_INFORMATION`'s, `ctime` its MFT change and `btime` its
 /// creation; each `$FILE_NAME` keeps its own four under `ntfs.file_names`.
@@ -1456,7 +1455,7 @@ fn stat(dev: &mut Device, path: &str, record: u64) -> Result<Outcome, Error> {
         ("path", Json::from(path)),
         ("inode", Json::from(record)),
         ("type", Json::from(kind)),
-        ("mode", Json::from(mode(kind))),
+        ("mode", Json::from(mode(st.mode, kind))),
         ("uid", Json::Null),
         ("gid", Json::Null),
         ("nlink", Json::from(links)),

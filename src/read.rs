@@ -1546,6 +1546,9 @@ pub struct Stat {
     pub file_attributes: u32,
     /// Hard-link count from the FILE record header (+0x12).
     pub link_count: u16,
+    /// Synthesized POSIX mode (type plus permission bits), derived from WSL's
+    /// `$LXMOD` or the file's Windows security descriptor (`posix_mode`).
+    pub mode: u16,
     pub created_nt: u64,
     pub modified_nt: u64,
     pub mft_modified_nt: u64,
@@ -1596,11 +1599,15 @@ pub fn read_stat<T: BlockIo + ?Sized>(io: &mut T, record_number: u64) -> Result<
         None => 0,
     };
 
+    let mode =
+        crate::posix_mode::mode_for_record_io(io, record_number, &record, is_dir, file_attributes);
+
     Ok(Stat {
         size,
         is_dir,
         file_attributes,
         link_count,
+        mode,
         created_nt,
         modified_nt,
         mft_modified_nt,
