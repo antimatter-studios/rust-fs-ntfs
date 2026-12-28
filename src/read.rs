@@ -3010,6 +3010,106 @@ mod tests {
         assert!(bounded_value_length(&params, &Some(device - 1), "$Test", device).is_ok());
     }
 
+    /// A crafted compressed value that claims 300 MiB on a 512 MiB sparse
+    /// volume (tiny on disk) is refused by the hard cap on full-value
+    /// materialisation instead of allocating 300 MiB (#1693).
+    #[test]
+    fn an_oversized_compressed_value_is_refused_before_allocation() {
+        const CLUSTER: u64 = 4096;
+        const DEVICE_BYTES: u64 = 512 * 1024 * 1024;
+        const DECLARED: u64 = 300 * 1024 * 1024; // over the 256 MiB full-read cap
+
+        let params = crate::mft_io::BootParams {
+            bytes_per_sector: 512,
+            sectors_per_cluster: 8,
+            cluster_size: CLUSTER,
+            mft_lcn: 4,
+            mft_mirror_lcn: 2,
+            file_record_size: 1024,
+            total_sectors: DEVICE_BYTES / 512,
+            serial_number: 0,
+            index_block_size: 4096,
+            oem_id: *b"NTFS    ",
+        };
+        let last_vcn = (DECLARED / CLUSTER) as i64 - 1;
+        let mut attr = crate::record_build::build_nonresident_attribute(
+            AttrType::Data as u32,
+            None,
+            1,
+            DECLARED,
+            DECLARED,
+            DECLARED,
+            last_vcn,
+            &[0], // no runs: every compression unit is a sparse hole
+        )
+        .expect("compressed attribute bytes");
+        attr[attr_off::FLAGS..attr_off::FLAGS + 2]
+            .copy_from_slice(&ATTR_FLAG_COMPRESSED.to_le_bytes());
+        attr[NONRES_COMPRESSION_UNIT..NONRES_COMPRESSION_UNIT + 2]
+            .copy_from_slice(&4u16.to_le_bytes());
+        let record = record_with_attribute(&attr);
+        let loc =
+            attr_io::find_attribute(&record, AttrType::Data, None).expect("attribute present");
+        let mut dev = ScratchVolume::new("read-compressed-cap", DEVICE_BYTES);
+
+        let result = read_value_from_record(&mut dev, &params, &record, &loc, Holes::AreZeros);
+        match result {
+            Ok(value) => panic!(
+                "oversized compressed value was materialised ({} bytes) instead of refused",
+                value.len()
+            ),
+            Err(err) => assert!(
+                err.contains("cap") || err.contains("bound"),
+                "the refusal names why it was bounded, got: {err}"
+            ),
+        }
+    }
+
+    /// A ranged read must reject a declared value larger than the smaller of
+    /// the volume and the device before touching it, rather than reading a
+    /// window past the end of the device (#1693).
+    #[test]
+    fn a_ranged_read_validates_the_declared_length_against_the_device() {
+        const CLUSTER: u64 = 4096;
+        let params = crate::mft_io::BootParams {
+            bytes_per_sector: 512,
+            sectors_per_cluster: 8,
+            cluster_size: CLUSTER,
+            mft_lcn: 4,
+            mft_mirror_lcn: 2,
+            file_record_size: 1024,
+            total_sectors: 131072, // 64 MiB claimed volume
+            serial_number: 0,
+            index_block_size: 4096,
+            oem_id: *b"NTFS    ",
+        };
+        const DECLARED: u64 = 48 * 1024 * 1024; // inside the claim, past device
+        let mapping_pairs = [0x11u8, 0x01, 0x20, 0x00]; // one run at LCN 0x20
+        let attr = crate::record_build::build_nonresident_attribute(
+            AttrType::Data as u32,
+            None,
+            1,
+            DECLARED,
+            DECLARED,
+            DECLARED,
+            (DECLARED / CLUSTER) as i64 - 1,
+            &mapping_pairs,
+        )
+        .expect("attribute bytes");
+        let record = record_with_attribute(&attr);
+        let loc =
+            attr_io::find_attribute(&record, AttrType::Data, None).expect("attribute present");
+        let device = 32 * 1024 * 1024u64;
+        let mut dev = ScratchVolume::new("read-range-bound", device);
+
+        let err = read_nonresident_range(&mut dev, &params, &record, &loc, 0, 16)
+            .expect_err("declared length past the device must be refused");
+        assert!(
+            err.contains(&format!("{device}")) || err.contains("device"),
+            "the refusal names the device bound, got: {err}"
+        );
+    }
+
     /// A `$ATTRIBUTE_LIST` IS NEVER LEGITIMATELY SPARSE, and this is the
     /// route by which a short one used to be read as a complete one
     /// (#220): `read_value_from_record` zero-fills a hole and the tail

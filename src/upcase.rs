@@ -295,4 +295,97 @@ mod tests {
             std::cmp::Ordering::Equal
         );
     }
+
+    struct CountingIo {
+        inner: crate::test_image::ScratchVolume,
+        bytes_read: u64,
+    }
+
+    impl crate::block_io::BlockIo for CountingIo {
+        fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
+            self.bytes_read += buf.len() as u64;
+            self.inner.read_exact_at(offset, buf)
+        }
+        fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), String> {
+            self.inner.write_all_at(offset, buf)
+        }
+        fn size(&self) -> u64 {
+            self.inner.size()
+        }
+    }
+
+    /// A crafted `$UpCase` declares a 32 MiB non-resident value on a volume
+    /// whose table begins with the canonical 128 KiB and whose run covers the
+    /// whole declared size. Loading the table needs only its 128 KiB, so it
+    /// must not allocate or read the declared 32 MiB (#1693).
+    #[test]
+    fn load_io_reads_only_the_128_kib_table_from_an_oversized_value() {
+        use crate::attr_io;
+
+        let mut dev = formatted_dev();
+        let params = crate::mft_io::read_boot_params_io(&mut dev).unwrap();
+        let (_, record) =
+            crate::mft_io::read_mft_record_io(&mut dev, UPCASE_RECORD_NUMBER).unwrap();
+        let loc = attr_io::find_attribute(&record, AttrType::Data, None)
+            .expect("formatted volume has $UpCase $DATA");
+        assert!(
+            !loc.is_resident,
+            "test fixture expects non-resident $UpCase"
+        );
+        let mpo = loc.non_resident_mapping_pairs_offset.unwrap() as usize;
+        let original_runs = crate::data_runs::decode_runs(
+            &record[loc.attr_offset + mpo..loc.attr_offset + loc.attr_length],
+        )
+        .expect("decode $UpCase runs");
+        let lcn = original_runs[0].lcn.expect("$UpCase has an allocated run");
+
+        let declared_clusters: u64 = 8192; // 32 MiB at 4 KiB clusters
+        let declared_bytes = declared_clusters * params.cluster_size;
+        let mp = crate::data_runs::encode_runs(&[crate::data_runs::DataRun {
+            starting_vcn: 0,
+            length: declared_clusters,
+            lcn: Some(lcn),
+        }])
+        .expect("encode oversized run");
+
+        crate::mft_io::update_mft_record_io(&mut dev, UPCASE_RECORD_NUMBER, |rec| {
+            let loc = attr_io::find_attribute(rec, AttrType::Data, None).unwrap();
+            let mpo = loc.non_resident_mapping_pairs_offset.unwrap() as usize;
+            assert!(
+                mp.len() <= loc.attr_length - mpo,
+                "encoded run {} bytes does not fit the {} bytes of mapping-pair space",
+                mp.len(),
+                loc.attr_length - mpo
+            );
+            rec[loc.attr_offset + mpo..loc.attr_offset + loc.attr_length].fill(0);
+            rec[loc.attr_offset + mpo..loc.attr_offset + mpo + mp.len()].copy_from_slice(&mp);
+            let at = loc.attr_offset;
+            rec[at + attr_io::attr_off::NONRES_LAST_VCN
+                ..at + attr_io::attr_off::NONRES_LAST_VCN + 8]
+                .copy_from_slice(&(declared_clusters as i64 - 1).to_le_bytes());
+            rec[at + attr_io::attr_off::NONRES_ALLOCATED_LENGTH
+                ..at + attr_io::attr_off::NONRES_ALLOCATED_LENGTH + 8]
+                .copy_from_slice(&declared_bytes.to_le_bytes());
+            rec[at + attr_io::attr_off::NONRES_DATA_LENGTH
+                ..at + attr_io::attr_off::NONRES_DATA_LENGTH + 8]
+                .copy_from_slice(&declared_bytes.to_le_bytes());
+            rec[at + attr_io::attr_off::NONRES_INITIALIZED_LENGTH
+                ..at + attr_io::attr_off::NONRES_INITIALIZED_LENGTH + 8]
+                .copy_from_slice(&declared_bytes.to_le_bytes());
+            Ok(())
+        })
+        .expect("patch $UpCase size");
+
+        let mut io = CountingIo {
+            inner: dev,
+            bytes_read: 0,
+        };
+        let table = UpcaseTable::load_io(&mut io).expect("load crafted $UpCase");
+        assert_eq!(table.upcase(b'a' as u16), b'A' as u16);
+        assert!(
+            io.bytes_read <= UPCASE_BYTES as u64 + 64 * 1024,
+            "$UpCase load read {} bytes for a {UPCASE_BYTES}-byte table",
+            io.bytes_read
+        );
+    }
 }
