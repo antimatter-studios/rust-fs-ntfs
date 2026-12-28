@@ -36,11 +36,13 @@
 //! the facade) carry mode bits only, while WSL's `$LXUID`/`$LXGID` remain
 //! available through `write::read_unix_metadata` / `Facade::unix_metadata`.
 
-use crate::access_check::{access_check, Privileges, Token, SE_GROUP_ENABLED};
+use crate::access_check::{access_check, Decision, Privileges, Token, SE_GROUP_ENABLED};
 use crate::attr_io::AttrType;
 use crate::block_io::BlockIo;
+use crate::error::Error;
 use crate::read;
 use crate::security_descriptor::SecurityDescriptor;
+use crate::unix_metadata::SidMapping;
 
 /// `S-1-1-0`, Everyone: the identity every Windows token carries.
 const EVERYONE_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
@@ -50,7 +52,10 @@ const S_IFDIR: u16 = 0o040_000;
 
 const FILE_WRITE_DATA: u32 = 0x2;
 const FILE_APPEND_DATA: u32 = 0x4;
-const FILE_READ_DATA: u32 = 0x1;
+/// `FILE_READ_DATA`: the right a caller needs to read a file's `$DATA`.
+pub const FILE_READ_DATA: u32 = 0x1;
+/// `FILE_READ_ATTRIBUTES`: the right a caller needs to stat a file.
+pub const FILE_READ_ATTRIBUTES: u32 = 0x80;
 const FILE_EXECUTE: u32 = 0x20;
 
 const MODE_READ: u16 = 0o444;
@@ -59,14 +64,48 @@ const MODE_WRITE: u16 = 0o222;
 /// `$SECURE` is MFT record 9 on every NTFS 3.x volume.
 const SECURE_RECORD: u64 = 9;
 
+/// Optional identity configuration for an operation (#1695).
+///
+/// With neither field set the operation keeps the secure default from #1691:
+/// the descriptor's owner, group and Everyone SIDs are the POSIX classes and
+/// no per-caller access decision is enforced. Supplying `mapping` derives the
+/// owner and group classes from the file's `$LXUID` and `$LXGID` through that
+/// mapping; supplying `token` enforces the stored DACL for that authenticated
+/// token.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AccessConfig {
+    pub mapping: Option<SidMapping>,
+    pub token: Option<Token>,
+}
+
+impl AccessConfig {
+    /// Configure the explicit UID/GID-to-SID mapping.
+    pub fn with_mapping(mut self, mapping: SidMapping) -> Self {
+        self.mapping = Some(mapping);
+        self
+    }
+
+    /// Configure the authenticated caller token.
+    pub fn with_token(mut self, token: Token) -> Self {
+        self.token = Some(token);
+        self
+    }
+}
+
 /// The POSIX mode for a record whose `$STANDARD_INFORMATION` attributes are
-/// `file_attributes` and whose directory flag is `is_dir`.
-pub(crate) fn mode_for_record_io<T: BlockIo + ?Sized>(
+/// `file_attributes` and its directory flag is `is_dir`, with an optional
+/// explicit UID/GID-to-SID mapping.
+///
+/// When `mapping` is supplied the file's `$LXUID` and `$LXGID` must both map
+/// to SIDs or no permission bits are reported (fail closed); without it the
+/// descriptor's owner and group SIDs remain the classes.
+pub(crate) fn mode_for_record_io_configured<T: BlockIo + ?Sized>(
     io: &mut T,
     record_number: u64,
     record: &[u8],
     is_dir: bool,
     file_attributes: u32,
+    mapping: Option<&SidMapping>,
 ) -> u16 {
     if let Some(mode) = wsl_mode_io(io, record_number, is_dir) {
         return mode;
@@ -74,7 +113,16 @@ pub(crate) fn mode_for_record_io<T: BlockIo + ?Sized>(
     let mut perms = 0u16;
     if let Some(descriptor) = descriptor_io(io, record_number, record) {
         if let Ok(sd) = SecurityDescriptor::parse(&descriptor) {
-            if let Ok(bits) = descriptor_permissions(&sd) {
+            let mapped = match mapping {
+                Some(mapping) => mapped_owner_group(io, record_number, mapping),
+                None => None,
+            };
+            let mapped = match (mapping.is_some(), mapped) {
+                (true, None) => Some(None),
+                (false, _) => None,
+                (true, Some(pair)) => Some(Some(pair)),
+            };
+            if let Ok(bits) = descriptor_permissions(&sd, mapped) {
                 perms = bits;
             }
         }
@@ -101,7 +149,7 @@ fn wsl_mode_io<T: BlockIo + ?Sized>(io: &mut T, record_number: u64, is_dir: bool
 
 /// The file's security descriptor: its own attribute, else the `$SDS` entry
 /// its security id names through `$SII`.
-fn descriptor_io<T: BlockIo + ?Sized>(
+pub(crate) fn descriptor_io<T: BlockIo + ?Sized>(
     io: &mut T,
     record_number: u64,
     record: &[u8],
@@ -144,20 +192,88 @@ fn security_id_from_record(record: &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes(bytes.try_into().ok()?))
 }
 
+/// The mapped owner and group SIDs from the file's `$LXUID` and `$LXGID`.
+fn mapped_owner_group<T: BlockIo + ?Sized>(
+    io: &mut T,
+    record_number: u64,
+    mapping: &SidMapping,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let raw =
+        read::read_attribute_value_if_present(io, record_number, AttrType::ExtendedAttribute, None)
+            .ok()
+            .flatten()?;
+    let eas = crate::ea_io::decode(&raw).ok()?;
+    let meta = crate::unix_metadata::from_eas(&eas).ok()?;
+    let user = mapping.user_sid(meta.uid?)?.to_vec();
+    let group = mapping.group_sid(meta.gid?)?.to_vec();
+    Some((user, group))
+}
+
+/// Enforce the DACL decision for `token` against the record's stored
+/// descriptor. A missing, malformed or unsupported descriptor refuses access.
+pub fn check_access_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    record_number: u64,
+    record: &[u8],
+    token: &Token,
+    desired: u32,
+) -> Result<Decision, Error> {
+    let bytes = descriptor_io(io, record_number, record)
+        .ok_or_else(|| Error::refused("access denied: the file has no security descriptor"))?;
+    let sd = SecurityDescriptor::parse(&bytes).map_err(|e| {
+        Error::refused(format!(
+            "access denied: the security descriptor does not parse: {e}"
+        ))
+    })?;
+    let decision = access_check(
+        &sd,
+        token,
+        desired,
+        &crate::access_check::GenericMapping::FILE,
+    )
+    .map_err(|e| Error::refused(format!("access denied: {e}")))?;
+    if !decision.allowed {
+        return Err(Error::refused(format!(
+            "access denied: desired rights {desired:#x} not granted by the DACL"
+        )));
+    }
+    Ok(decision)
+}
+
+/// [`check_access_io`] for a record number, reading its MFT record first.
+pub fn check_access_record_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    record_number: u64,
+    token: &Token,
+    desired: u32,
+) -> Result<Decision, Error> {
+    let (_, record) = crate::mft_io::read_mft_record_io(io, record_number)?;
+    check_access_io(io, record_number, &record, token, desired)
+}
+
 /// Permission bits for the descriptor's owner, group and Everyone classes.
+///
+/// `mapped` replaces the descriptor owner and group SIDs with the mapped
+/// POSIX IDs; `Some(None)` means a mapping was configured but the file's
+/// `$LXUID`/`$LXGID` did not resolve, so the permissions fail closed to 000.
 fn descriptor_permissions(
     sd: &SecurityDescriptor<'_>,
+    mapped: Option<Option<(Vec<u8>, Vec<u8>)>>,
 ) -> Result<u16, crate::access_check::AccessError> {
-    let owner = sd
-        .owner
-        .ok_or(crate::access_check::AccessError::MissingOwnerOrGroup)?
-        .as_bytes()
-        .to_vec();
-    let group = sd
-        .group
-        .ok_or(crate::access_check::AccessError::MissingOwnerOrGroup)?
-        .as_bytes()
-        .to_vec();
+    let (owner, group) = match mapped {
+        Some(Some(pair)) => pair,
+        Some(None) => return Ok(0),
+        None => (
+            sd.owner
+                .ok_or(crate::access_check::AccessError::MissingOwnerOrGroup)?
+                .as_bytes()
+                .to_vec(),
+            sd.group
+                .ok_or(crate::access_check::AccessError::MissingOwnerOrGroup)?
+                .as_bytes()
+                .to_vec(),
+        ),
+    };
     let everyone = EVERYONE_SID.to_vec();
     let owner_token = Token {
         user: owner,

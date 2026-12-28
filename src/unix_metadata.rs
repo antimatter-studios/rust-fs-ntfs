@@ -164,14 +164,14 @@ impl SidMapping {
         self
     }
 
-    fn user_sid(&self, uid: u32) -> Option<&[u8]> {
+    pub(crate) fn user_sid(&self, uid: u32) -> Option<&[u8]> {
         self.users
             .iter()
             .find(|(mapped, _)| *mapped == uid)
             .map(|(_, sid)| sid.as_slice())
     }
 
-    fn group_sid(&self, gid: u32) -> Option<&[u8]> {
+    pub(crate) fn group_sid(&self, gid: u32) -> Option<&[u8]> {
         self.groups
             .iter()
             .find(|(mapped, _)| *mapped == gid)

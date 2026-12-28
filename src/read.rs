@@ -1632,7 +1632,34 @@ pub struct Stat {
 /// Read a record's metadata: directory flag, `$STANDARD_INFORMATION`
 /// timestamps + attributes, and the unnamed `$DATA` size.
 pub fn read_stat<T: BlockIo + ?Sized>(io: &mut T, record_number: u64) -> Result<Stat, Error> {
+    read_stat_with(
+        io,
+        record_number,
+        &crate::posix_mode::AccessConfig::default(),
+    )
+}
+
+/// Read a record's metadata under an optional UID/GID mapping or caller token.
+///
+/// With a token the stored DACL must grant `FILE_READ_ATTRIBUTES` to that
+/// caller or the operation is refused; with a mapping the POSIX mode's owner
+/// and group classes come from the mapped `$LXUID` and `$LXGID`. With neither
+/// the default descriptor-SID policy and no per-caller enforcement apply.
+pub fn read_stat_with<T: BlockIo + ?Sized>(
+    io: &mut T,
+    record_number: u64,
+    config: &crate::posix_mode::AccessConfig,
+) -> Result<Stat, Error> {
     let (_, record) = read_mft_record_io(io, record_number)?;
+    if let Some(token) = &config.token {
+        crate::posix_mode::check_access_io(
+            io,
+            record_number,
+            &record,
+            token,
+            crate::posix_mode::FILE_READ_ATTRIBUTES,
+        )?;
+    }
     let is_dir = record_flags(&record) & MFT_FLAG_DIRECTORY != 0;
     let link_count = u16::from_le_bytes([record[0x12], record[0x13]]);
 
@@ -1673,8 +1700,14 @@ pub fn read_stat<T: BlockIo + ?Sized>(io: &mut T, record_number: u64) -> Result<
         None => 0,
     };
 
-    let mode =
-        crate::posix_mode::mode_for_record_io(io, record_number, &record, is_dir, file_attributes);
+    let mode = crate::posix_mode::mode_for_record_io_configured(
+        io,
+        record_number,
+        &record,
+        is_dir,
+        file_attributes,
+        config.mapping.as_ref(),
+    );
 
     Ok(Stat {
         size,
