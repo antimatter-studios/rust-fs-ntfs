@@ -1,0 +1,249 @@
+//! Configurable POSIX UID/GID-to-SID mapping and per-caller token enforcement
+//! (#1695). The default path, with no mapping or token supplied, stays the
+//! descriptor-SID policy from #1691.
+
+use crate::common;
+
+use std::path::Path;
+
+use fs_ntfs::access_check::{Privileges, Token, SE_GROUP_ENABLED};
+use fs_ntfs::block_io::PathIo;
+use fs_ntfs::error::Kind;
+use fs_ntfs::facade::Filesystem;
+use fs_ntfs::posix_mode::AccessConfig;
+use fs_ntfs::unix_metadata::{SidMapping, UnixMetadata};
+use fs_ntfs::{mkfs, sds, write};
+
+const VOLUME_BYTES: u64 = 16 << 20;
+
+fn sid(sub: &[u32], authority: u8) -> Vec<u8> {
+    let mut b = vec![1, sub.len() as u8, 0, 0, 0, 0, 0, authority];
+    for s in sub {
+        b.extend_from_slice(&s.to_le_bytes());
+    }
+    b
+}
+
+fn descriptor_owner() -> Vec<u8> {
+    sid(&[21, 1, 2, 3, 1001], 5)
+}
+
+fn descriptor_group() -> Vec<u8> {
+    sid(&[21, 1, 2, 3, 513], 5)
+}
+
+fn mapped_user() -> Vec<u8> {
+    sid(&[21, 1, 2, 3, 2001], 5)
+}
+
+fn mapped_group() -> Vec<u8> {
+    sid(&[21, 1, 2, 3, 2002], 5)
+}
+
+fn other_user() -> Vec<u8> {
+    sid(&[21, 1, 2, 3, 3001], 5)
+}
+
+fn everyone_sid() -> Vec<u8> {
+    sid(&[0], 1)
+}
+
+fn ace(ace_type: u8, flags: u8, mask: u32, sid: &[u8]) -> Vec<u8> {
+    let size = 8 + sid.len();
+    let mut a = vec![ace_type, flags];
+    a.extend_from_slice(&(size as u16).to_le_bytes());
+    a.extend_from_slice(&mask.to_le_bytes());
+    a.extend_from_slice(sid);
+    a
+}
+
+/// A self-relative descriptor: owner, group and a DACL of `aces`.
+fn descriptor(owner: &[u8], group: &[u8], aces: &[Vec<u8>]) -> Vec<u8> {
+    let mut b = vec![0u8; 20];
+    b[0] = 1;
+    let owner_at = b.len() as u32;
+    b.extend_from_slice(owner);
+    let group_at = b.len() as u32;
+    b.extend_from_slice(group);
+    let dacl_at = b.len() as u32;
+    let size: usize = 8 + aces.iter().map(Vec::len).sum::<usize>();
+    b.extend_from_slice(&[2, 0]);
+    b.extend_from_slice(&(size as u16).to_le_bytes());
+    b.extend_from_slice(&(aces.len() as u16).to_le_bytes());
+    b.extend_from_slice(&[0, 0]);
+    for a in aces {
+        b.extend_from_slice(a);
+    }
+    b[2..4].copy_from_slice(&(0x8000u16 | 0x4).to_le_bytes());
+    b[4..8].copy_from_slice(&owner_at.to_le_bytes());
+    b[8..12].copy_from_slice(&group_at.to_le_bytes());
+    b[16..20].copy_from_slice(&dacl_at.to_le_bytes());
+    b
+}
+
+fn volume(name: &str) -> String {
+    let img = common::temp_image_path(format!("caller_access_{name}"));
+    std::fs::File::create(&img)
+        .and_then(|f| f.set_len(VOLUME_BYTES))
+        .expect("create image");
+    let mut io = PathIo::open_rw(Path::new(&img)).expect("open");
+    mkfs::format_filesystem(&mut io, VOLUME_BYTES, 4096, 1024, None, Some(1)).expect("mkfs");
+    write::create_file_io(&mut io, "/", "file").expect("create");
+    write::write_resident_contents_io(&mut io, "/file", b"payload").expect("write");
+    img
+}
+
+fn attach_descriptor(img: &str, path: &str, sd: &[u8]) -> u32 {
+    let mut io = PathIo::open_rw(Path::new(img)).expect("open");
+    let id = sds::add_io(&mut io, sd).expect("add descriptor to $Secure");
+    write::set_security_id_io(&mut io, path, id).expect("set security id");
+    id
+}
+
+fn token_for_user(user: Vec<u8>) -> Token {
+    Token {
+        user,
+        groups: vec![(everyone_sid(), SE_GROUP_ENABLED)],
+        privileges: Privileges::default(),
+    }
+}
+
+const FILE_WRITE_DATA: u32 = 0x2;
+const FILE_GENERIC_READ: u32 = 0x0012_0089;
+const FILE_GENERIC_WRITE: u32 = 0x0012_0116;
+
+#[test]
+fn configured_uid_gid_mapping_derives_stat_mode_from_mapped_sids() {
+    let img = volume("mapping");
+    {
+        let mut io = PathIo::open_rw(Path::new(&img)).expect("open");
+        write::set_unix_metadata_io(
+            &mut io,
+            "/file",
+            &UnixMetadata {
+                uid: Some(1000),
+                gid: Some(100),
+                mode: None,
+            },
+        )
+        .expect("set unix metadata");
+    }
+    let sd = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[
+            ace(0, 0, FILE_GENERIC_READ, &mapped_user()),
+            ace(0, 0, FILE_GENERIC_WRITE, &mapped_group()),
+        ],
+    );
+    attach_descriptor(&img, "/file", &sd);
+
+    let fs = Filesystem::mount(&img).unwrap();
+    // Secure default before any mapping is configured: descriptor owner/group
+    // have no ACE and Everyone has none, so the mode has no permission bits.
+    assert_eq!(
+        fs.stat("/file").unwrap().mode,
+        0o100000,
+        "the default path must still evaluate the descriptor's SIDs"
+    );
+
+    let mapping = SidMapping::new()
+        .with_user(1000, mapped_user())
+        .with_group(100, mapped_group());
+    let config = AccessConfig::default().with_mapping(mapping);
+    let mode = fs.stat_with("/file", &config).unwrap().mode;
+    assert_eq!(
+        mode, 0o100420,
+        "owner read comes from the mapped UID SID and group write from the mapped GID SID"
+    );
+}
+
+#[test]
+fn supplied_token_allows_and_denies_per_caller_operations() {
+    let img = volume("token");
+    let denied_user = mapped_user();
+    let allowed_user = other_user();
+    let sd = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[
+            ace(1, 0, FILE_GENERIC_READ, &denied_user),
+            ace(0, 0, 0x001f_01ff, &everyone_sid()),
+            ace(0, 0, FILE_WRITE_DATA, &denied_user),
+        ],
+    );
+    attach_descriptor(&img, "/file", &sd);
+
+    let fs = Filesystem::mount(&img).unwrap();
+
+    let denied = AccessConfig::default().with_token(token_for_user(denied_user));
+    assert_eq!(
+        fs.stat_with("/file", &denied).unwrap_err().kind(),
+        Kind::Refused,
+        "a deny ACE for the token's user must refuse stat"
+    );
+    let mut buf = [0u8; 7];
+    assert_eq!(
+        fs.read_file_with("/file", 0, &mut buf, &denied)
+            .unwrap_err()
+            .kind(),
+        Kind::Refused,
+        "a deny ACE for the token's user must refuse read_file"
+    );
+
+    let allowed = AccessConfig::default().with_token(token_for_user(allowed_user.clone()));
+    assert_eq!(fs.stat_with("/file", &allowed).unwrap().size, 7);
+    let mut buf = [0u8; 7];
+    assert_eq!(
+        fs.read_file_with("/file", 0, &mut buf, &allowed).unwrap(),
+        7,
+        "an allow ACE for Everyone grants read to another caller"
+    );
+    assert_eq!(&buf, b"payload");
+}
+
+#[test]
+fn the_default_path_without_mapping_or_token_is_unchanged() {
+    let img = volume("default");
+    {
+        let mut io = PathIo::open_rw(Path::new(&img)).expect("open");
+        write::set_unix_metadata_io(
+            &mut io,
+            "/file",
+            &UnixMetadata {
+                uid: Some(1000),
+                gid: Some(100),
+                mode: None,
+            },
+        )
+        .expect("set unix metadata");
+    }
+    let sd = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[
+            ace(0, 0, FILE_GENERIC_READ, &descriptor_owner()),
+            ace(1, 0, FILE_GENERIC_READ, &everyone_sid()),
+        ],
+    );
+    attach_descriptor(&img, "/file", &sd);
+
+    let fs = Filesystem::mount(&img).unwrap();
+    assert_eq!(
+        fs.stat("/file").unwrap().mode,
+        0o100400,
+        "without configuration the descriptor owner SID is the owning class"
+    );
+    let mut buf = [0u8; 7];
+    assert_eq!(
+        fs.read_file("/file", 0, &mut buf).unwrap(),
+        7,
+        "without a supplied token no DACL decision is enforced on the default path"
+    );
+    assert_eq!(
+        fs.read_file_with("/file", 0, &mut buf, &AccessConfig::default())
+            .unwrap(),
+        7,
+        "an empty configuration is the default path"
+    );
+}

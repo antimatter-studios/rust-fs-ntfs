@@ -34,6 +34,7 @@ mod attrlist_name_order_windows;
 mod bitmap;
 mod boot_sector_geometry;
 mod boundary_sizes;
+mod caller_access;
 #[cfg(feature = "ffi")]
 mod c_errno_transport;
 #[cfg(feature = "ffi")]
