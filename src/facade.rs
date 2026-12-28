@@ -276,7 +276,7 @@ impl Filesystem {
             mtime_nsec,
             ctime_nsec,
             crtime_nsec,
-            mode: if st.is_dir { 0o40755 } else { 0o100644 },
+            mode: st.mode,
             link_count: st.link_count,
             file_type: if st.is_dir {
                 FileType::Directory

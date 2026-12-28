@@ -43,11 +43,11 @@ jq_check "stat / is the root directory, record 5, named . in itself" \
     "$SANDBOX/root.json"
 fs.ntfs "$img" stat /d >"$SANDBOX/d.json" 2>/dev/null
 jq_check "stat /d is a directory with one name, in the root" \
-    '.type == "dir" and .mode == "0755" and .nlink == 1 and .size == 0 and ([.ntfs.file_names[] | select(.namespace != "dos") | [.name, .parent]] == [["d", 5]])' \
+    '.type == "dir" and .mode == "0660" and .nlink == 1 and .size == 0 and ([.ntfs.file_names[] | select(.namespace != "dos") | [.name, .parent]] == [["d", 5]])' \
     "$SANDBOX/d.json"
 fs.ntfs "$img" stat /f >"$SANDBOX/f.json" 2>/dev/null
 jq_check "stat /f is a 5000-byte file with one name, in the root" \
-    '.type == "file" and .mode == "0644" and .size == 5000 and .nlink == 1 and .allocated_bytes >= 5000 and ([.ntfs.file_names[] | select(.namespace != "dos") | [.name, .parent]] == [["f", 5]])' \
+    '.type == "file" and .mode == "0660" and .size == 5000 and .nlink == 1 and .allocated_bytes >= 5000 and ([.ntfs.file_names[] | select(.namespace != "dos") | [.name, .parent]] == [["f", 5]])' \
     "$SANDBOX/f.json"
 jq_check "stat /f: no reparse point, object ID, named stream or EA, and no target" \
     '.ntfs.reparse_tag == null and .ntfs.object_id == null and .ntfs.named_streams == 0 and .ntfs.ea_count == 0 and (has("target") | not)' \

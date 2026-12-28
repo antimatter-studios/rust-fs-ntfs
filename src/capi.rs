@@ -1284,11 +1284,10 @@ pub extern "C" fn fs_ntfs_stat(
         out.attributes = st.file_attributes;
         // file_type / mode per the C ABI (`fs_ntfs_file_type_t`): 1=REG_FILE,
         // 2=DIR; a symlink/junction reparse tag overrides below.
+        out.mode = st.mode;
         if st.is_dir {
-            out.mode = 0o040755;
             out.file_type = 2; // FS_NTFS_FT_DIR
         } else {
-            out.mode = 0o100644;
             out.file_type = 1; // FS_NTFS_FT_REG_FILE
         }
 

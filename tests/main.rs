@@ -201,6 +201,7 @@ mod op_sequence_reference_model;
 mod path_dots;
 #[cfg(feature = "ffi")]
 mod positional_writes;
+mod posix_mode;
 mod quota_charge;
 mod quota_limits_windows_capture;
 mod quota_tables;
