@@ -71,21 +71,34 @@ impl UpcaseTable {
     /// needs no name collation (and thus no upcase table) — safe even though
     /// collation itself depends on this table.
     pub fn load_io<T: BlockIo + ?Sized>(io: &mut T) -> Result<Self, Error> {
-        let bytes =
-            crate::read::read_attribute_value(io, UPCASE_RECORD_NUMBER, AttrType::Data, None)
-                .map_err(|e| e.context("read $UpCase"))?;
+        // Only the fixed 128 KiB table is needed, so read that window rather
+        // than materialising a possibly oversized declared value (#1693).
+        let bytes = crate::read::read_attribute_range(
+            io,
+            UPCASE_RECORD_NUMBER,
+            AttrType::Data,
+            None,
+            0,
+            UPCASE_BYTES,
+        )
+        .map_err(|e| e.context("read $UpCase"))?;
         if bytes.len() < UPCASE_BYTES {
             return Err(Error::io(format!(
                 "$UpCase value length {} < expected {UPCASE_BYTES}",
                 bytes.len()
             )));
         }
-        let table = bytes[..UPCASE_BYTES]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
+        let mut table = Vec::new();
+        table
+            .try_reserve_exact(UPCASE_LEN)
+            .map_err(|e| Error::io(format!("cannot allocate $UpCase table: {e}")))?;
+        table.extend(
+            bytes[..UPCASE_BYTES]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes([c[0], c[1]])),
+        );
         Ok(Self { table })
     }
 
