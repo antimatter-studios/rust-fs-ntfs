@@ -439,7 +439,13 @@ impl Filesystem {
         self.unlink_with(path, &AccessConfig::default())
     }
 
-    pub fn unlink_with(&self, path: &str, _config: &AccessConfig) -> Result<(), Error> {
+    /// Unlink `path` with an optional authenticated caller token; see
+    /// [`AccessConfig`]. Without configuration this is [`unlink`]. A token
+    /// must satisfy the entry's native DACL for `DELETE`; with a mapping
+    /// configured as well, an explicit `$LXMOD` on the parent directory must
+    /// also grant its class write and execute.
+    pub fn unlink_with(&self, path: &str, config: &AccessConfig) -> Result<(), Error> {
+        self.authorize_delete(path, config)?;
         write::unlink(&self.image, path).map_err(Error::from)
     }
 
@@ -447,7 +453,13 @@ impl Filesystem {
         self.rmdir_with(path, &AccessConfig::default())
     }
 
-    pub fn rmdir_with(&self, path: &str, _config: &AccessConfig) -> Result<(), Error> {
+    /// Remove the directory at `path` with an optional authenticated caller
+    /// token; see [`AccessConfig`]. Without configuration this is [`rmdir`].
+    /// A token must satisfy the directory's native DACL for `DELETE`; with a
+    /// mapping configured as well, an explicit `$LXMOD` on the parent
+    /// directory must also grant its class write and execute.
+    pub fn rmdir_with(&self, path: &str, config: &AccessConfig) -> Result<(), Error> {
+        self.authorize_delete(path, config)?;
         write::rmdir(&self.image, path).map_err(Error::from)
     }
 
@@ -457,8 +469,44 @@ impl Filesystem {
         self.remove_with(path, &AccessConfig::default())
     }
 
-    pub fn remove_with(&self, path: &str, _config: &AccessConfig) -> Result<(), Error> {
+    /// Remove the file or directory at `path` with an optional authenticated
+    /// caller token; see [`AccessConfig`]. Without configuration this is
+    /// [`remove`], and the configured checks are those of [`unlink_with`] and
+    /// [`rmdir_with`].
+    pub fn remove_with(&self, path: &str, config: &AccessConfig) -> Result<(), Error> {
+        self.authorize_delete(path, config)?;
         write::remove(&self.image, path).map_err(Error::from)
+    }
+
+    /// Enforce `config` on deleting an existing entry: a supplied token must
+    /// be granted `DELETE` by the entry's native DACL, and with a mapping
+    /// supplied as well the parent directory's explicit `$LXMOD` must grant
+    /// the caller's class write and execute. Without a token the default path
+    /// enforces neither.
+    fn authorize_delete(&self, path: &str, config: &AccessConfig) -> Result<(), Error> {
+        let Some(token) = &config.token else {
+            return Ok(());
+        };
+        let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
+        let rec = read::resolve_path(&mut io, path).map_err(Error::from)?;
+        crate::posix_mode::check_access_record_io(
+            &mut io,
+            rec,
+            token,
+            crate::access_check::DELETE,
+        )?;
+        if let Some(mapping) = &config.mapping {
+            let parent = parent_path_of(path);
+            let parent_rec = read::resolve_path(&mut io, &parent).map_err(Error::from)?;
+            crate::posix_mode::check_unix_permission_record_io(
+                &mut io,
+                parent_rec,
+                mapping,
+                token,
+                crate::posix_mode::CLASS_WRITE | crate::posix_mode::CLASS_EXECUTE,
+            )?;
+        }
+        Ok(())
     }
 
     pub fn rename(&self, old_path: &str, new_basename: &str) -> Result<(), Error> {
@@ -650,6 +698,15 @@ impl Filesystem {
         relative: bool,
     ) -> Result<u64, Error> {
         write::create_symlink(&self.image, parent, basename, target, relative).map_err(Error::from)
+    }
+}
+
+/// The parent directory of a POSIX path, as NTFS paths are spelled here.
+fn parent_path_of(path: &str) -> String {
+    let p = path.trim_end_matches('/');
+    match p.rfind('/') {
+        Some(0) | None => "/".to_string(),
+        Some(i) => p[..i].to_string(),
     }
 }
 
