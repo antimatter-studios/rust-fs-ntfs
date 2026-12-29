@@ -247,3 +247,103 @@ fn the_default_path_without_mapping_or_token_is_unchanged() {
         "an empty configuration is the default path"
     );
 }
+
+#[test]
+fn an_explicit_unix_mode_is_enforced_with_the_native_dacl() {
+    let img = volume("unix_mode_together");
+    {
+        let mut io = PathIo::open_rw(Path::new(&img)).expect("open");
+        write::set_unix_metadata_io(
+            &mut io,
+            "/file",
+            &UnixMetadata {
+                uid: Some(1000),
+                gid: Some(100),
+                mode: Some(0o100_600),
+            },
+        )
+        .expect("set unix metadata");
+    }
+    let sd = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(0, 0, FILE_GENERIC_READ, &everyone_sid())],
+    );
+    attach_descriptor(&img, "/file", &sd);
+
+    let mapping = SidMapping::new()
+        .with_user(1000, mapped_user())
+        .with_group(100, mapped_group());
+    let owner = AccessConfig::default()
+        .with_mapping(mapping.clone())
+        .with_token(token_for_user(mapped_user()));
+    let group_member = AccessConfig::default()
+        .with_mapping(mapping.clone())
+        .with_token(Token {
+            user: other_user(),
+            groups: vec![
+                (mapped_group(), SE_GROUP_ENABLED),
+                (everyone_sid(), SE_GROUP_ENABLED),
+            ],
+            privileges: Privileges::default(),
+        });
+    let other = AccessConfig::default()
+        .with_mapping(mapping.clone())
+        .with_token(token_for_user(other_user()));
+
+    let fs = Filesystem::mount(&img).unwrap();
+    let mut buf = [0u8; 7];
+    assert_eq!(
+        fs.read_file_with("/file", 0, &mut buf, &owner).unwrap(),
+        7,
+        "the mapped owner's read bit allows the read"
+    );
+    assert_eq!(
+        fs.read_file_with("/file", 0, &mut buf, &group_member)
+            .unwrap_err()
+            .kind(),
+        Kind::Refused,
+        "the mapped group's mode bits are 0, so the native DACL's Everyone allow is not enough"
+    );
+    assert_eq!(
+        fs.read_file_with("/file", 0, &mut buf, &other)
+            .unwrap_err()
+            .kind(),
+        Kind::Refused,
+        "the other class's mode bits are 0, so the native DACL's Everyone allow is not enough"
+    );
+
+    write::set_unix_metadata(
+        Path::new(&img),
+        "/file",
+        &UnixMetadata {
+            uid: None,
+            gid: None,
+            mode: Some(0o100_640),
+        },
+    )
+    .expect("set group-readable mode");
+    assert_eq!(
+        fs.read_file_with("/file", 0, &mut buf, &owner).unwrap(),
+        7,
+        "the owner's read bit still allows the read"
+    );
+    assert_eq!(
+        fs.read_file_with("/file", 0, &mut buf, &group_member)
+            .unwrap(),
+        7,
+        "the mapped group's read bit allows the read"
+    );
+    assert_eq!(
+        fs.read_file_with("/file", 0, &mut buf, &other)
+            .unwrap_err()
+            .kind(),
+        Kind::Refused,
+        "the other class still has no read bit"
+    );
+    assert_eq!(
+        fs.read_file("/file", 0, &mut buf).unwrap(),
+        7,
+        "without a mapping and token the default path enforces no POSIX mode"
+    );
+}

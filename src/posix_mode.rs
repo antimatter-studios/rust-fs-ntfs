@@ -60,6 +60,8 @@ const FILE_EXECUTE: u32 = 0x20;
 
 const MODE_READ: u16 = 0o444;
 const MODE_WRITE: u16 = 0o222;
+/// The read bit within one permission class (`r`).
+pub const CLASS_READ: u16 = 0o4;
 
 /// `$SECURE` is MFT record 9 on every NTFS 3.x volume.
 const SECURE_RECORD: u64 = 9;
@@ -71,7 +73,9 @@ const SECURE_RECORD: u64 = 9;
 /// no per-caller access decision is enforced. Supplying `mapping` derives the
 /// owner and group classes from the file's `$LXUID` and `$LXGID` through that
 /// mapping; supplying `token` enforces the stored DACL for that authenticated
-/// token.
+/// token. When both are supplied, a read also requires the caller's class to
+/// hold the explicit `$LXMOD` read bit, so POSIX permissions and native rights
+/// are enforced together.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AccessConfig {
     pub mapping: Option<SidMapping>,
@@ -249,6 +253,65 @@ pub fn check_access_record_io<T: BlockIo + ?Sized>(
 ) -> Result<Decision, Error> {
     let (_, record) = crate::mft_io::read_mft_record_io(io, record_number)?;
     check_access_io(io, record_number, &record, token, desired)
+}
+
+/// Enforce the file's explicit POSIX mode (`$LXMOD`) for `token` under
+/// `mapping`, requiring the caller's class to hold `desired` permission bits.
+///
+/// Only an explicit `$LXMOD` is a POSIX policy: without one, the mode is a
+/// synthesized display value and the native DACL alone decides. The caller is
+/// the owner when its user SID equals the SID `mapping` gives the file's
+/// `$LXUID`, a group member when an enabled token group equals the SID for
+/// `$LXGID`, and otherwise other. A file with an explicit mode whose
+/// `$LXUID` or `$LXGID` does not map is refused rather than allowed.
+pub fn check_unix_permission_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    record_number: u64,
+    is_dir: bool,
+    mapping: &SidMapping,
+    token: &Token,
+    desired: u16,
+) -> Result<(), Error> {
+    let Some(mode) = wsl_mode_io(io, record_number, is_dir) else {
+        return Ok(());
+    };
+    let Some((owner, group)) = mapped_owner_group(io, record_number, mapping) else {
+        return Err(Error::refused(
+            "access denied: the file's $LXUID and $LXGID do not map to SIDs",
+        ));
+    };
+    let class_bits = if token.user == owner {
+        (mode >> 6) & 7
+    } else if token
+        .groups
+        .iter()
+        .any(|(sid, flags)| *sid == group && flags & SE_GROUP_ENABLED != 0)
+    {
+        (mode >> 3) & 7
+    } else {
+        mode & 7
+    };
+    if class_bits & desired != desired {
+        return Err(Error::refused(format!(
+            "access denied: the file's $LXMOD mode {:04o} does not grant the required permission bits {desired:o}",
+            mode & 0o7777
+        )));
+    }
+    Ok(())
+}
+
+/// [`check_unix_permission_io`] for a record number, reading its MFT record
+/// first.
+pub fn check_unix_permission_record_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    record_number: u64,
+    mapping: &SidMapping,
+    token: &Token,
+    desired: u16,
+) -> Result<(), Error> {
+    let (_, record) = crate::mft_io::read_mft_record_io(io, record_number)?;
+    let is_dir = crate::mft_io::record_flags(&record) & crate::mft_io::MFT_FLAG_DIRECTORY != 0;
+    check_unix_permission_io(io, record_number, is_dir, mapping, token, desired)
 }
 
 /// Permission bits for the descriptor's owner, group and Everyone classes.

@@ -383,7 +383,9 @@ impl Filesystem {
     }
 
     /// Read from `path` with an optional authenticated caller token; see
-    /// [`AccessConfig`]. Without configuration this is [`read_file`].
+    /// [`AccessConfig`]. Without configuration this is [`read_file`]. A token
+    /// must satisfy the native DACL; with a mapping configured as well, an
+    /// explicit `$LXMOD` must also grant its class the read bit.
     pub fn read_file_with(
         &self,
         path: &str,
@@ -399,6 +401,16 @@ impl Filesystem {
                 rec,
                 token,
                 crate::posix_mode::FILE_READ_DATA,
+            )
+            .map_err(Error::from)?;
+        }
+        if let (Some(mapping), Some(token)) = (&config.mapping, &config.token) {
+            crate::posix_mode::check_unix_permission_record_io(
+                &mut io,
+                rec,
+                mapping,
+                token,
+                crate::posix_mode::CLASS_READ,
             )
             .map_err(Error::from)?;
         }
