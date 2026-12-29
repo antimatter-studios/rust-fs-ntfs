@@ -7,12 +7,13 @@ use crate::common;
 use std::path::Path;
 
 use fs_ntfs::access_check::{Privileges, Token, SE_GROUP_ENABLED};
+use fs_ntfs::attr_io::AttrType;
 use fs_ntfs::block_io::PathIo;
 use fs_ntfs::error::Kind;
 use fs_ntfs::facade::Filesystem;
 use fs_ntfs::posix_mode::AccessConfig;
 use fs_ntfs::unix_metadata::{SidMapping, UnixMetadata};
-use fs_ntfs::{mkfs, sds, write};
+use fs_ntfs::{mkfs, read, sds, write};
 
 const VOLUME_BYTES: u64 = 16 << 20;
 
@@ -246,6 +247,81 @@ fn the_default_path_without_mapping_or_token_is_unchanged() {
         7,
         "an empty configuration is the default path"
     );
+}
+
+#[test]
+fn configured_named_stream_writes_enforce_the_explicit_unix_mode_with_the_native_dacl() {
+    let img = volume("stream_write_mode_together");
+    {
+        let mut io = PathIo::open_rw(Path::new(&img)).expect("open");
+        write::set_unix_metadata_io(
+            &mut io,
+            "/file",
+            &UnixMetadata {
+                uid: Some(1000),
+                gid: Some(100),
+                mode: Some(0o100_600),
+            },
+        )
+        .expect("set unix metadata");
+    }
+    let write_ace = ace(
+        0,
+        0,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+        &everyone_sid(),
+    );
+    let sd = descriptor(&descriptor_owner(), &descriptor_group(), &[write_ace]);
+    attach_descriptor(&img, "/file", &sd);
+
+    let mapping = SidMapping::new()
+        .with_user(1000, mapped_user())
+        .with_group(100, mapped_group());
+    let owner = AccessConfig::default()
+        .with_mapping(mapping.clone())
+        .with_token(token_for_user(mapped_user()));
+    let other = AccessConfig::default()
+        .with_mapping(mapping)
+        .with_token(token_for_user(other_user()));
+
+    let fs = Filesystem::mount(&img).unwrap();
+    let stream = |name: &str| {
+        let mut io = PathIo::open_ro(Path::new(&img)).expect("open");
+        let rec = read::resolve_path(&mut io, "/file").expect("resolve");
+        read::read_attribute_value_if_present(&mut io, rec, AttrType::Data, Some(name))
+            .expect("read stream")
+    };
+    assert_eq!(stream("s"), None);
+
+    fs.write_named_stream_with("/file", "s", b"denied", &other)
+        .expect_err("the other class has no mode write bit");
+    assert_eq!(
+        stream("s"),
+        None,
+        "a refused named-stream write leaves no stream"
+    );
+
+    fs.write_named_stream_with("/file", "s", b"owner", &owner)
+        .expect("the mapped owner's write bit and the native DACL both allow the write");
+    assert_eq!(stream("s").as_deref(), Some(&b"owner"[..]));
+
+    let read_only = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(0, 0, FILE_GENERIC_READ, &everyone_sid())],
+    );
+    attach_descriptor(&img, "/file", &read_only);
+    fs.write_named_stream_with("/file", "s", b"denied", &owner)
+        .expect_err("the mode grants write to the owner, but the native DACL does not");
+    assert_eq!(
+        stream("s").as_deref(),
+        Some(&b"owner"[..]),
+        "a refused named-stream write leaves the stream unchanged"
+    );
+
+    fs.write_named_stream("/file", "s", b"default")
+        .expect("without a mapping and token the default path enforces no POSIX mode or DACL");
+    assert_eq!(stream("s").as_deref(), Some(&b"default"[..]));
 }
 
 #[test]

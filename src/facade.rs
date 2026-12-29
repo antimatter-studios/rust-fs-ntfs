@@ -557,6 +557,31 @@ impl Filesystem {
         stream_name: &str,
         data: &[u8],
     ) -> Result<(), Error> {
+        self.write_named_stream_with(path, stream_name, data, &AccessConfig::default())
+    }
+
+    /// Write a named `$DATA` stream with an optional authenticated caller
+    /// token; see [`AccessConfig`]. Without configuration this is
+    /// [`write_named_stream`]. A token must satisfy the native DACL for
+    /// `FILE_WRITE_DATA`; with a mapping configured as well, an explicit
+    /// `$LXMOD` must also grant its class the write bit.
+    pub fn write_named_stream_with(
+        &self,
+        path: &str,
+        stream_name: &str,
+        data: &[u8],
+        config: &AccessConfig,
+    ) -> Result<(), Error> {
+        if let Some(token) = &config.token {
+            let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
+            let rec = read::resolve_path(&mut io, path).map_err(Error::from)?;
+            crate::posix_mode::check_access_record_io(&mut io, rec, token, 0x2)?;
+            if let Some(mapping) = &config.mapping {
+                crate::posix_mode::check_unix_permission_record_io(
+                    &mut io, rec, mapping, token, 0o2,
+                )?;
+            }
+        }
         write::write_named_stream(&self.image, path, stream_name, data).map_err(Error::from)
     }
 
