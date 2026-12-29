@@ -20,13 +20,26 @@ use std::path::{Path, PathBuf};
 // volume_info, and the per-path read methods all use the native read layer.
 use crate::attr_io::AttrType;
 use crate::block_io::PathIo;
+pub use crate::posix_mode::AccessConfig;
 pub use crate::unix_metadata::UnixMetadata;
 use crate::{fsck, read, write};
 
-/// Generic facade error. Wraps the underlying string error from the
-/// lower-level APIs.
+/// Generic facade error. Wraps the lower-level error's message and keeps
+/// its [`crate::error::Kind`] so callers can dispatch on a refusal.
 #[derive(Debug, Clone)]
-pub struct Error(pub String);
+pub struct Error(pub String, crate::error::Kind);
+
+impl Error {
+    /// The kind of the underlying failure.
+    pub fn kind(&self) -> crate::error::Kind {
+        self.1
+    }
+
+    /// The failure message.
+    pub fn message(&self) -> &str {
+        &self.0
+    }
+}
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -38,20 +51,26 @@ impl std::error::Error for Error {}
 
 impl From<String> for Error {
     fn from(s: String) -> Self {
-        Error(s)
+        Error(s, crate::error::Kind::Io)
     }
 }
 
-/// The kind is dropped: the facade reports a message only.
 impl From<crate::error::Error> for Error {
     fn from(e: crate::error::Error) -> Self {
-        Error(e.into())
+        let kind = e.kind();
+        Error(e.into(), kind)
     }
 }
 
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
-        Error(e.to_string())
+        Error(e.to_string(), crate::error::Kind::Io)
+    }
+}
+
+impl From<Error> for String {
+    fn from(e: Error) -> Self {
+        e.0
     }
 }
 
@@ -170,7 +189,7 @@ impl Filesystem {
 
     fn mount_rw_as(path: impl AsRef<Path>, replay: bool) -> Result<Self, Error> {
         let fs = Self::mount(path)?;
-        crate::prepare_rw_mount_path(&fs.image, replay).map_err(|e| Error(e.to_string()))?;
+        crate::prepare_rw_mount_path(&fs.image, replay).map_err(|e| Error::from(e.to_string()))?;
         match fs.upgrade_volume_version() {
             Ok(true) => log::info!(
                 target: "fs_ntfs::facade",
@@ -258,9 +277,15 @@ impl Filesystem {
     }
 
     pub fn stat(&self, path: &str) -> Result<Attr, Error> {
+        self.stat_with(path, &AccessConfig::default())
+    }
+
+    /// Stat `path` with an optional UID/GID mapping or authenticated caller
+    /// token; see [`AccessConfig`]. Without configuration this is [`stat`].
+    pub fn stat_with(&self, path: &str, config: &AccessConfig) -> Result<Attr, Error> {
         let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
         let rec = read::resolve_path(&mut io, path).map_err(Error::from)?;
-        let st = read::read_stat(&mut io, rec).map_err(Error::from)?;
+        let st = read::read_stat_with(&mut io, rec, config).map_err(Error::from)?;
         let (crtime_sec, crtime_nsec) = nt_parts(st.created_nt);
         let (mtime_sec, mtime_nsec) = nt_parts(st.modified_nt);
         let (atime_sec, atime_nsec) = nt_parts(st.accessed_nt);
@@ -354,8 +379,29 @@ impl Filesystem {
     /// `offset`. Returns the number of bytes actually read (may be less
     /// than `buf.len()` if EOF is hit).
     pub fn read_file(&self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, Error> {
+        self.read_file_with(path, offset, buf, &AccessConfig::default())
+    }
+
+    /// Read from `path` with an optional authenticated caller token; see
+    /// [`AccessConfig`]. Without configuration this is [`read_file`].
+    pub fn read_file_with(
+        &self,
+        path: &str,
+        offset: u64,
+        buf: &mut [u8],
+        config: &AccessConfig,
+    ) -> Result<usize, Error> {
         let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
         let rec = read::resolve_path(&mut io, path).map_err(Error::from)?;
+        if let Some(token) = &config.token {
+            crate::posix_mode::check_access_record_io(
+                &mut io,
+                rec,
+                token,
+                crate::posix_mode::FILE_READ_DATA,
+            )
+            .map_err(Error::from)?;
+        }
         // Ranged native read of the unnamed $DATA (resident / non-resident /
         // sparse / LZNT1) — reads only the clusters overlapping the window, so
         // a small read of a huge file doesn't materialise the whole file.

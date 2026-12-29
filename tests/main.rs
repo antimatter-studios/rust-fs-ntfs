@@ -36,6 +36,7 @@ mod boot_sector_geometry;
 mod boundary_sizes;
 #[cfg(feature = "ffi")]
 mod c_errno_transport;
+mod caller_access;
 #[cfg(feature = "ffi")]
 mod capi_ads;
 #[cfg(feature = "ffi")]
