@@ -295,7 +295,11 @@ fn configured_named_stream_writes_enforce_the_explicit_unix_mode_with_the_native
 
     fs.write_named_stream_with("/file", "s", b"denied", &other)
         .expect_err("the other class has no mode write bit");
-    assert_eq!(stream("s"), None, "a refused named-stream write leaves no stream");
+    assert_eq!(
+        stream("s"),
+        None,
+        "a refused named-stream write leaves no stream"
+    );
 
     fs.write_named_stream_with("/file", "s", b"owner", &owner)
         .expect("the mapped owner's write bit and the native DACL both allow the write");
