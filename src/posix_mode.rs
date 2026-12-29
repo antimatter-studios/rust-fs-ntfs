@@ -50,7 +50,8 @@ const EVERYONE_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
 const S_IFREG: u16 = 0o100_000;
 const S_IFDIR: u16 = 0o040_000;
 
-const FILE_WRITE_DATA: u32 = 0x2;
+/// `FILE_WRITE_DATA`: the right a caller needs to write or truncate a file's `$DATA`.
+pub const FILE_WRITE_DATA: u32 = 0x2;
 const FILE_APPEND_DATA: u32 = 0x4;
 /// `FILE_READ_DATA`: the right a caller needs to read a file's `$DATA`.
 pub const FILE_READ_DATA: u32 = 0x1;
@@ -62,6 +63,8 @@ const MODE_READ: u16 = 0o444;
 const MODE_WRITE: u16 = 0o222;
 /// The read bit within one permission class (`r`).
 pub const CLASS_READ: u16 = 0o4;
+/// The write bit within one permission class (`w`).
+pub const CLASS_WRITE: u16 = 0o2;
 
 /// `$SECURE` is MFT record 9 on every NTFS 3.x volume.
 const SECURE_RECORD: u64 = 9;

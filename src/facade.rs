@@ -469,6 +469,26 @@ impl Filesystem {
     }
 
     pub fn truncate(&self, path: &str, new_size: u64) -> Result<u64, Error> {
+        self.truncate_with(path, new_size, &AccessConfig::default())
+    }
+
+    /// Truncate `path` with an optional authenticated caller token; see
+    /// [`AccessConfig`]. Without configuration this is [`truncate`]. A token
+    /// must satisfy the native DACL for `FILE_WRITE_DATA`; with a mapping
+    /// configured as well, an explicit `$LXMOD` must also grant its class the
+    /// write bit.
+    pub fn truncate_with(
+        &self,
+        path: &str,
+        new_size: u64,
+        config: &AccessConfig,
+    ) -> Result<u64, Error> {
+        self.authorize_data_write(
+            path,
+            config,
+            crate::posix_mode::FILE_WRITE_DATA,
+            crate::posix_mode::CLASS_WRITE,
+        )?;
         write::truncate(&self.image, path, new_size).map_err(Error::from)
     }
 
@@ -477,7 +497,54 @@ impl Filesystem {
     }
 
     pub fn write_file_contents(&self, path: &str, data: &[u8]) -> Result<u64, Error> {
+        self.write_file_contents_with(path, data, &AccessConfig::default())
+    }
+
+    /// Replace the contents of `path` with `data` under an optional
+    /// authenticated caller token; see [`AccessConfig`]. Without configuration
+    /// this is [`write_file_contents`]. A token must satisfy the native DACL
+    /// for `FILE_WRITE_DATA`; with a mapping configured as well, an explicit
+    /// `$LXMOD` must also grant its class the write bit.
+    pub fn write_file_contents_with(
+        &self,
+        path: &str,
+        data: &[u8],
+        config: &AccessConfig,
+    ) -> Result<u64, Error> {
+        self.authorize_data_write(
+            path,
+            config,
+            crate::posix_mode::FILE_WRITE_DATA,
+            crate::posix_mode::CLASS_WRITE,
+        )?;
         write::write_file_contents(&self.image, path, data).map_err(Error::from)
+    }
+
+    /// Enforce `config` on an existing file's `$DATA` write: a supplied token
+    /// must be granted `desired`, and with a mapping supplied as well an
+    /// explicit `$LXMOD` must grant the caller's class `posix`. Without a token
+    /// the default path enforces neither.
+    fn authorize_data_write(
+        &self,
+        path: &str,
+        config: &AccessConfig,
+        desired: u32,
+        posix: u16,
+    ) -> Result<(), Error> {
+        if config.token.is_none() {
+            return Ok(());
+        }
+        let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
+        let rec = read::resolve_path(&mut io, path).map_err(Error::from)?;
+        if let Some(token) = &config.token {
+            crate::posix_mode::check_access_record_io(&mut io, rec, token, desired)?;
+        }
+        if let (Some(mapping), Some(token)) = (&config.mapping, &config.token) {
+            crate::posix_mode::check_unix_permission_record_io(
+                &mut io, rec, mapping, token, posix,
+            )?;
+        }
+        Ok(())
     }
 
     pub fn write_resident_contents(&self, path: &str, data: &[u8]) -> Result<u64, Error> {
