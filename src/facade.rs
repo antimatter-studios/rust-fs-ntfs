@@ -436,16 +436,28 @@ impl Filesystem {
     }
 
     pub fn unlink(&self, path: &str) -> Result<(), Error> {
+        self.unlink_with(path, &AccessConfig::default())
+    }
+
+    pub fn unlink_with(&self, path: &str, _config: &AccessConfig) -> Result<(), Error> {
         write::unlink(&self.image, path).map_err(Error::from)
     }
 
     pub fn rmdir(&self, path: &str) -> Result<(), Error> {
+        self.rmdir_with(path, &AccessConfig::default())
+    }
+
+    pub fn rmdir_with(&self, path: &str, _config: &AccessConfig) -> Result<(), Error> {
         write::rmdir(&self.image, path).map_err(Error::from)
     }
 
     /// POSIX-style remove: dispatches to `rmdir` for directories and
     /// `unlink` for regular files.
     pub fn remove(&self, path: &str) -> Result<(), Error> {
+        self.remove_with(path, &AccessConfig::default())
+    }
+
+    pub fn remove_with(&self, path: &str, _config: &AccessConfig) -> Result<(), Error> {
         write::remove(&self.image, path).map_err(Error::from)
     }
 
