@@ -55,7 +55,7 @@ jobs:
         run: pwsh -File test-disks/build-windows-logfile-checkpoints.ps1
       - name: Upload the captures
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: logfile-checkpoint-captures
           path: |
@@ -137,7 +137,7 @@ jobs:
         run: bash scripts/compare-logfile-native-metadata.sh
       - name: Retain the evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: logfile-checkpoint-drift-evidence
           path: |

@@ -36,7 +36,7 @@ def violations(document):
             errors.append("shell tests must run tier.sh --refuse-skips scripts -- scripts/run-script-tests.sh tests/scripts")
     uploads = [
         step for step in steps
-        if step.get("uses", "").split("@")[0] == "actions/upload-artifact"
+        if step.get("uses", "").split("@")[0] == "antimatter-studios/rust-fs-core/.github/actions/upload-artifact"
         and step.get("if") in ("always()", "${{ always() }}")
         and any(
             path.strip() in ("tmp/logs/", "tmp/logs", "tmp/logs/scripts.log")
@@ -68,7 +68,7 @@ jobs:
     steps:
       - name: shell tests
         run: bash ../rust-fs-core/scripts/tier.sh --refuse-skips scripts -- scripts/run-script-tests.sh tests/scripts
-      - uses: actions/upload-artifact@v4
+      - uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         if: always()
         with:
           path: tmp/logs/

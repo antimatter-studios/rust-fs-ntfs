@@ -114,7 +114,7 @@ jobs:
           bash scripts/slate-lab-source.sh \
             tmp/slate-writer/images/cli-write-at-win-verify-chkdsk.img \
             tmp/slate-writer/lab-source/slate-write-lab-source.img
-      - uses: actions/upload-artifact@v4
+      - uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         if: always()
         with:
           name: slate-writer-cases-${{ github.sha }}
@@ -280,13 +280,13 @@ jobs:
       # cases artifact's root up to tmp/.
       - name: Retain Slate case watchdog diagnostics
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: slate-case-fixture-watchdog-${{ github.sha }}-${{ matrix.shard }}
           path: tmp/slate-fixture-process/
           if-no-files-found: warn
           retention-days: 7
-      - uses: actions/upload-artifact@v4
+      - uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         if: always()
         with:
           name: slate-oracle-cases-${{ github.sha }}-${{ matrix.shard }}
@@ -396,7 +396,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: >-
           bash scripts/slate-oracle.sh families tests/slate-writer-families.tsv tmp/slate-oracle/out/verdicts.tsv
-      - uses: actions/upload-artifact@v4
+      - uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         if: always()
         with:
           name: slate-oracle-verdicts-${{ github.sha }}
@@ -426,14 +426,14 @@ jobs:
       # Two artifacts: the Windows job below downloads only the written copies,
       # so it does not unpack two 256 MiB sources it never reads. The sources
       # are kept beside them as evidence.
-      - uses: actions/upload-artifact@v4
+      - uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         if: always()
         with:
           name: slate-oracle-writes-${{ github.sha }}
           path: tmp/slate-oracle/writes/
           if-no-files-found: error
           retention-days: 14
-      - uses: actions/upload-artifact@v4
+      - uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         if: always()
         with:
           name: slate-oracle-write-sources-${{ github.sha }}
@@ -539,13 +539,13 @@ jobs:
           -MoveWriterInputs
       - name: Retain Slate write-grading watchdog diagnostics
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: slate-write-fixture-watchdog-${{ github.sha }}
           path: tmp/slate-write-fixture-process/
           if-no-files-found: warn
           retention-days: 14
-      - uses: actions/upload-artifact@v4
+      - uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         if: always()
         with:
           name: slate-oracle-write-grades-${{ github.sha }}

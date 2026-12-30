@@ -71,7 +71,7 @@ jobs:
           }
       - name: Retain native measurements and provenance, including partial failures
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: format-geometry-${{ github.sha }}
           path: |

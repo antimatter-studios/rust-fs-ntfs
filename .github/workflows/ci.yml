@@ -468,7 +468,7 @@ jobs:
           sha256sum --check tmp/logs/readonly-test.sha256
       - name: Retain focused verdict and exact-head evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: readonly-file-name-${{ github.event.pull_request.head.sha || github.sha }}
           path: |
@@ -576,7 +576,7 @@ jobs:
         run: nice -n 10 cargo test --locked --manifest-path scripts/logfile-record-oracle/Cargo.toml --test native_writer -- --nocapture
       - name: Upload raw Windows record-position evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: logfile-physical-position
           path: tmp/logfile-physical-position/
@@ -854,7 +854,7 @@ jobs:
         timeout-minutes: 10
         run: chore test:single-directory-growth
       - name: Keep the images and expected file hashes for Windows
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: directory-growth
           path: tmp/directory-growth/
@@ -867,7 +867,7 @@ jobs:
 
       - name: Keep operation sequence reproducers and refusal statistics
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: op-sequence-model
           path: |
@@ -913,7 +913,7 @@ jobs:
       # is when somebody wants it.
       - name: upload test logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: test-logs-ubuntu-latest
           path: tmp/logs/
@@ -1116,7 +1116,7 @@ jobs:
       # is when somebody wants it.
       - name: upload test logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: test-logs-ubuntu-24.04-arm
           path: tmp/logs/
@@ -1257,14 +1257,14 @@ jobs:
         run: ./tests/scripts/directory-growth-windows-oracle.ps1 -Capture tmp/directory-growth
       - name: Keep Windows directory listings and chkdsk reports
         if: ${{ !cancelled() && steps.directory-growth-oracle.outcome != 'skipped' }}
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: directory-growth-windows
           path: tmp/directory-growth/*/
           if-no-files-found: error
       - name: Keep chkdsk's reports beside each sample's ntfs-3g report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: op-sequence-chkdsk
           path: |
@@ -1356,7 +1356,7 @@ jobs:
         run: bash scripts/security-descriptor-windows-oracle.sh
       - name: Keep Windows descriptor evidence on every outcome
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: security-descriptor-windows-full-${{ github.sha }}
           path: |
@@ -1395,7 +1395,7 @@ jobs:
           -- pwsh -NoProfile -File test-disks/build-windows-native-read-fixtures.ps1
       - name: Retain native fixture watchdog diagnostics
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: ntfs-native-fixture-watchdog
           path: tmp/native-fixture-process/
@@ -1439,7 +1439,7 @@ jobs:
         run: python3 scripts/check-attrlist-records-chkdsk.py
       - name: Retain attribute-list extension-record disagreements and raw verdicts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: attribute-list-record-checks
           path: |
@@ -1472,7 +1472,7 @@ jobs:
         run: python3 scripts/check-attrlist-records-chkdsk.py --entries
       - name: Retain both checkers' attribute-list findings
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: attribute-list-entry-checks
           path: |
@@ -1498,7 +1498,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'chkdsk did not grade the untouched name-order list clean' }
       - name: Retain Windows' attribute-list name order
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: attribute-list-name-order
           path: |
@@ -1520,7 +1520,7 @@ jobs:
           exit $LASTEXITCODE
       - name: Retain the rescue scan Windows evidence
         if: ${{ !cancelled() && steps.rescue-scan.outcome != 'skipped' }}
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: rescue-scan-windows-evidence
           path: |
@@ -1549,7 +1549,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'a file on the exported image is not the one Windows recorded; see tmp/rescue-export/verify/cli-verify.txt' }
       - name: Retain the rescued export's Windows verdicts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: rescue-export-windows-verdicts
           path: |
@@ -1580,7 +1580,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'an undamaged file on the incomplete export is not the one Windows recorded; see tmp/rescue-export-incomplete/verify/cli-verify.txt' }
       - name: Retain the incomplete export's Windows verdicts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: rescue-export-incomplete-windows-verdicts
           path: |
@@ -1607,7 +1607,7 @@ jobs:
           if (Test-Path -LiteralPath tmp/mv-short-name/mv-short-name.vhd) { throw 'the oracle image survived' }
       - name: Retain the short-name rename verdicts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: mv-short-name-windows-${{ github.sha }}
           path: |
@@ -1629,7 +1629,7 @@ jobs:
           if (Test-Path -LiteralPath tmp/mv-across-directories/mv-across-directories.vhd) { throw 'the oracle image survived' }
       - name: Retain the cross-directory move verdicts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: mv-across-directories-windows-${{ github.sha }}
           path: |
@@ -1681,7 +1681,7 @@ jobs:
           $lines | ForEach-Object { Write-Output $_ }
       - name: Upload the USN_RECORD_V2 capture diagnostics
         if: always() && steps.usn_v2_capture.outcome != 'skipped'
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: ntfs-usn-v2-capture-diagnostics
           path: |
@@ -1712,7 +1712,7 @@ jobs:
       # already makes the job red, and this upload must not replace its error.
       - name: Upload $I30 capture diagnostics
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: ntfs-i30-slack-diagnostics
           path: |
@@ -1749,7 +1749,7 @@ jobs:
       # fsutil's output, as printed and as parsed, kept on every outcome.
       - name: Upload the quota limits capture
         if: always() && steps.quota_limits_capture.outcome != 'skipped'
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: ntfs-quota-limits-capture
           path: |
@@ -1761,7 +1761,7 @@ jobs:
       # the control's failure reason, kept on every outcome.
       - name: Upload the USN journal identity controls
         if: always() && steps.usn_journal_capture.outcome != 'skipped'
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: ntfs-usn-journal-identity-controls
           path: |
@@ -1819,7 +1819,7 @@ jobs:
         shell: pwsh
         run: python scripts/fixture-manifest.py write test-disks/ntfs-windows-native-read-fixtures.sha256.tsv --paths-from-env NATIVE_READ_FIXTURES --github-output paths
       - name: Upload Windows-authored fixtures
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: ntfs-windows-native-read-fixtures
           path: ${{ steps.native-fixture-manifest.outputs.paths }}
@@ -1827,7 +1827,7 @@ jobs:
           retention-days: 1
       - name: Upload the change journal measurements
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: ntfs-usn-journal-measurements
           path: |
@@ -2023,7 +2023,7 @@ jobs:
           -- pwsh -NoProfile -File test-disks/build-windows-4kn-fixture.ps1 -Phase cleanup
       - name: Retain the 4Kn fixture lifecycle
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: ntfs-4kn-fixture-lifecycle
           path: |
@@ -2179,7 +2179,7 @@ jobs:
       # that differ can be read.
       - name: Retain the 4Kn images Windows refused
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: ntfs-4kn-write-images
           path: |
@@ -2189,7 +2189,7 @@ jobs:
           retention-days: 3
       - name: Retain the 4Kn write grading evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: ntfs-4kn-write-grading
           path: |
@@ -2202,7 +2202,7 @@ jobs:
             tmp/4kn-write-control/
           if-no-files-found: warn
       - name: Upload the 4096-byte sector fixture
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: ntfs-4kn-read-fixture
           path: |
@@ -2351,7 +2351,7 @@ jobs:
         run: bash scripts/compare-logfile-native-metadata.sh
       - name: Retain independent checkpoint header evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: logfile-record-type-oracle
           path: |
@@ -2461,7 +2461,7 @@ jobs:
       - run: bash ../rust-fs-core/scripts/tier.sh --refuse-skips clippy -- cargo clippy --locked --all-targets --features cli,ffi,harness -- -D warnings
       - name: upload test logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: test-logs-integration
           path: tmp/logs/
@@ -2643,7 +2643,7 @@ jobs:
           fi
       - name: upload test logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: test-logs-asan
           path: tmp/logs/
@@ -3050,7 +3050,7 @@ jobs:
         # Always upload — successful runs also benefit from having the
         # baseline metadata captured for cross-commit comparison.
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: ntfs-windows-diag-${{ github.run_id }}-matrix
           path: &windows_chkdsk_diagnostic_paths |
@@ -3061,6 +3061,13 @@ jobs:
             !**/*.vhd*
           if-no-files-found: warn
           retention-days: 90
+      - name: Keep the tier log
+        if: always()
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
+        with:
+          name: tier-logs-matrix-windows
+          path: tmp/logs/
+          if-no-files-found: ignore
       - name: Fail the job if the diagnostics seal failed
         if: steps.seal.outcome != 'success'
         shell: bash
@@ -3446,7 +3453,7 @@ jobs:
         # Always upload — successful runs also benefit from having the
         # baseline metadata captured for cross-commit comparison.
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: ntfs-windows-diag-${{ github.run_id }}
           path: *windows_chkdsk_diagnostic_paths
@@ -3631,7 +3638,7 @@ jobs:
         # Not before the tier ran: there is no log then, and this step's red
         # would hide the real one.
         if: always() && steps.tier.outcome != 'skipped'
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: test-logs-cli
           path: tmp/logs/*.log
@@ -3773,7 +3780,7 @@ jobs:
         # Not before the tier ran: there is no log then, and this step's red
         # would hide the real one.
         if: always() && steps.tier.outcome != 'skipped'
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: tier-logs-cli-windows-x86_64
           path: tmp/logs/*.log
@@ -3911,7 +3918,7 @@ jobs:
         # Not before the tier ran: there is no log then, and this step's red
         # would hide the real one.
         if: always() && steps.tier.outcome != 'skipped'
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: tier-logs-cli-windows-arm64
           path: tmp/logs/*.log
@@ -3998,7 +4005,7 @@ jobs:
         run: chore linux:down
       - name: Keep the tier log
         if: always() && steps.tier.outcome != 'skipped'
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: test-logs-kernel
           path: tmp/logs/*.log

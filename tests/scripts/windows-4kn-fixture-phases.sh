@@ -60,7 +60,7 @@ assert any('tests/python/test_fixture_process.py' in str(step.get('run', '')) fo
     'the process watchdog is proven on this Windows runner before it guards the build'
 retain = steps[last + 1]
 assert retain.get('if') == 'always()', '4Kn diagnostics must survive a failed or timed-out build'
-assert retain.get('uses', '').startswith('actions/upload-artifact@'), '4Kn diagnostics are uploaded right after cleanup'
+assert retain.get('uses', '').startswith('antimatter-studios/rust-fs-core/.github/actions/upload-artifact@'), '4Kn diagnostics are uploaded right after cleanup'
 for path in (LIFECYCLE, 'tmp/4kn-fixture-process/', 'tmp/4kn-fixture/'):
     assert path in retain['with']['path'], f'4Kn diagnostics must retain {path}'
 assert retain['with'].get('if-no-files-found') == 'error', 'missing 4Kn diagnostics must fail'
