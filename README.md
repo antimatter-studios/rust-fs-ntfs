@@ -185,6 +185,20 @@ are documented there.
 Release highlights in reverse chronological order. See [CHANGELOG.md](CHANGELOG.md)
 for the complete release history.
 
+### 2026-12-30 — 0.14.0
+
+- **A borrowed in-memory NTFS image opens without copying it**, through
+  `NtfsVolume::open_slice` or `block_io::SliceDevice` (#1687). Thank you to
+  @manysuq for contributing this.
+- **Unix permissions are enforced against the native DACL**: `stat` derives
+  its POSIX mode from the stored security descriptor, and configured reads,
+  writes, creates, deletes and named-stream writes check both `$LXMOD` and
+  the native DACL for the caller's mapped token. An explicit UID/GID-to-SID
+  mapping builds an access token.
+- `$LogFile` appends reserve room and refuse a full log; hostile metadata
+  lengths are bounded; quota preflight precedes a named-stream delete.
+- **Breaking:** `read::Stat` has a new public field, `mode`.
+
 ### 2026-12-22 — 0.13.0
 
 - The release attaches the command-line tools for Windows, on x86_64 and
@@ -273,24 +287,6 @@ for the complete release history.
   shutdown with the dirty flag clear. A read-only mount is still allowed.
 - Pull requests are refused when they break the public API without the
   version saying so.
-
-### 2026-09-30 — 0.6.0
-
-- The command-line tools are one multi-call binary, `rust-fs-ntfs`,
-  behind a new `cli` cargo feature: `mkfs.ntfs`, `fsck.ntfs` and
-  `fs.ntfs` are names it answers to, and `rust-fs-ntfs doctor` says
-  whether each name on PATH is ours.
-- `fs.ntfs` lists, reads and reports a volume without mounting it, and
-  writes files from stdin, makes directories and sets the label and the
-  dirty flag; Windows reads every write back and finds the volume clean.
-- `fsck.ntfs` checks the dirty flag, `$LogFile`, `$MFTMirr` and every
-  in-use MFT record, with fsck(8)'s exit statuses, and clears the dirty
-  flag only over an empty log.
-- The tools write their own man pages and shell completions, and a
-  release attaches them as attested install-prefix tarballs for macOS
-  (arm64) and Linux (x86_64).
-- The `mkfs_ntfs` cargo target is gone; the formatter is the `mkfs`
-  tool of `rust-fs-ntfs`.
 
 ## License
 

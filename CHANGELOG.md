@@ -5,6 +5,59 @@ pull request; a release gathers them into a section here.
 
 ## [Unreleased]
 
+## [0.14.0] — 2026-12-30
+
+### Added
+
+- **An explicit UID/GID-to-SID mapping builds an access token.** `SidMapping` and `token_for` map the file's `$LXUID` to the token user and its `$LXGID` plus every supplementary GID to enabled group SIDs, adding Everyone, so deny ACEs on supplementary groups apply and an unmapped ID is refused rather than bypassing the descriptor's policy.
+
+- **A configured named-stream write enforces the explicit `$LXMOD` mode together with the native DACL.** With both a `SidMapping` and a `Token` in `posix_mode::AccessConfig`, `facade::Filesystem::write_named_stream_with` requires the caller's mapped owner, group or other class to hold the write bit in `$LXMOD` as well as the native DACL's `FILE_WRITE_DATA` right, refusing a refused class and leaving the stream unchanged. Without both fields the default `write_named_stream` path is unchanged.
+
+- **A configured delete enforces the explicit `$LXMOD` mode together with the native DACL.** With both a `SidMapping` and a `Token` in `posix_mode::AccessConfig`, `facade::Filesystem::unlink_with`, `remove_with` and `rmdir_with` require the caller's token to satisfy the entry's native DACL for `DELETE` and the caller's mapped owner, group or other class to hold write and execute on the parent directory's explicit `$LXMOD`, refusing a refused class and leaving the entry in place. Without both fields the default `unlink`, `remove` and `rmdir` paths are unchanged.
+
+- **A configured write or truncate enforces the explicit `$LXMOD` mode together with the native DACL.** With both a `SidMapping` and a `Token` in `posix_mode::AccessConfig`, `facade::Filesystem::write_file_contents_with` and `truncate_with` require the caller's mapped owner, group or other class to hold the write bit in `$LXMOD` as well as the native DACL's `FILE_WRITE_DATA` right, refusing a refused class or an explicit mode whose `$LXUID`/`$LXGID` cannot map and leaving the file unchanged. Without both fields the default `write_file_contents` and `truncate` paths are unchanged.
+
+- **A configured UID/GID-to-SID mapping derives the stat mode's owner and group classes, and a supplied token enforces the DACL per caller.** `posix_mode::AccessConfig` carries an optional `SidMapping` and `Token`, `facade::Filesystem::stat_with` and `read_file_with` apply them, and `read::read_stat_with` is the underlying stat entry point. A token must be granted `FILE_READ_ATTRIBUTES` for stat or `FILE_READ_DATA` for a read, and a missing, malformed or unsupported descriptor refuses access. With no configuration the default remains the descriptor-SID mode from #1691 and no caller enforcement.
+
+- **A configured create enforces the explicit `$LXMOD` mode together with the native DACL.** With both a `SidMapping` and a `Token` in `posix_mode::AccessConfig`, `facade::Filesystem::create_file_with` and `mkdir_with` require the caller's token to satisfy the parent directory's native DACL for `FILE_ADD_FILE` or `FILE_ADD_SUBDIRECTORY` and the caller's mapped owner, group or other class to hold write and execute on the parent directory's explicit `$LXMOD`, refusing a refused class and leaving the parent unchanged. Without both fields the default `create_file` and `mkdir` paths are unchanged.
+
+- Open a borrowed NTFS image with `NtfsVolume::open_slice`, or pass a
+  `block_io::SliceDevice` to a low-level reader. Neither needs a temporary
+  file or a copy of the image (#1687).
+
+### Changed
+
+- **`facade::Error` keeps the underlying `error::Kind`** (#1695). Its message stays in the public tuple's first field, and `Error::kind()` reports whether a failure is a refusal, a missing path, or another kind.
+
+### Fixed
+
+- **A configured caller read enforces the explicit `$LXMOD` mode together with the native DACL.** With both a `SidMapping` and a `Token` in `posix_mode::AccessConfig`, `facade::Filesystem::read_file_with` requires the caller's mapped owner, group or other class to hold the read bit in `$LXMOD` before the DACL decision allows the read, refusing a class whose mode bits are absent and a file whose `$LXUID` or `$LXGID` cannot map. Without both fields the default path is unchanged.
+
+- **A journal append no longer overwrites records a restart still needs.**
+  `logfile_write` reserves room for a change and its rollback before it
+  writes, and refuses a full log, leaving it as it was. It used to run over
+  the oldest live records of a log that had wrapped and report success.
+
+- **Hostile metadata lengths no longer drive unbounded allocations.** `$UpCase` is read as its fixed 128 KiB window, full-value and compressed attribute reads validate declared lengths against the volume, device and a 256 MiB cap, and buffers allocate fallibly so oversized claims return an error instead of aborting.
+
+- **`stat` derives its POSIX mode from the stored security descriptor and `$LXMOD`.** The C ABI stat, the facade and the CLI no longer hard-code 0644/0755: they evaluate the file's `$SECURITY_DESCRIPTOR` or `$Secure:$SDS` entry (through `$SII`) for the owner, group and Everyone classes, fold `FILE_ATTRIBUTE_READONLY` into the write bits, and fail closed when the descriptor is missing or unsupported.
+
+- A named-stream delete whose owner's quota entry is missing or undercharged is refused before the stream or file record changes.
+
+### Thanks
+
+- Thank you to @manysuq for contributing the borrowed-slice device and
+  `open_slice`, carried here from #1687.
+
+### Breaking
+
+The next release is **0.14.0**, not 0.13.1: `read::Stat` has a new public field,
+and `chore check:semver` refuses the change otherwise.
+
+- **`read::Stat` has a new public field, `mode`** (#1691). An exhaustive struct
+  literal no longer compiles. It carries the POSIX mode derived from `$LXMOD` or
+  the file's security descriptor DACL.
+
 ## [0.13.0] — 2026-12-22
 
 ### Added
