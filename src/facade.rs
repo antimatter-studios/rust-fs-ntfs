@@ -428,11 +428,72 @@ impl Filesystem {
     // ---------- mutations ----------
 
     pub fn create_file(&self, parent: &str, basename: &str) -> Result<u64, Error> {
+        self.create_file_with(parent, basename, &AccessConfig::default())
+    }
+
+    /// Create an empty regular file in `parent` with an optional
+    /// authenticated caller token; see [`AccessConfig`]. Without
+    /// configuration this is [`create_file`]. A token must satisfy the
+    /// parent directory's native DACL for `FILE_ADD_FILE`; with a mapping
+    /// configured as well, an explicit `$LXMOD` on the parent directory must
+    /// also grant its class write and execute.
+    pub fn create_file_with(
+        &self,
+        parent: &str,
+        basename: &str,
+        config: &AccessConfig,
+    ) -> Result<u64, Error> {
+        self.authorize_create(parent, config, crate::posix_mode::FILE_ADD_FILE)?;
         write::create_file(&self.image, parent, basename).map_err(Error::from)
     }
 
     pub fn mkdir(&self, parent: &str, basename: &str) -> Result<u64, Error> {
+        self.mkdir_with(parent, basename, &AccessConfig::default())
+    }
+
+    /// Create a directory in `parent` with an optional authenticated caller
+    /// token; see [`AccessConfig`]. Without configuration this is [`mkdir`].
+    /// A token must satisfy the parent directory's native DACL for
+    /// `FILE_ADD_SUBDIRECTORY`; with a mapping configured as well, an
+    /// explicit `$LXMOD` on the parent directory must also grant its class
+    /// write and execute.
+    pub fn mkdir_with(
+        &self,
+        parent: &str,
+        basename: &str,
+        config: &AccessConfig,
+    ) -> Result<u64, Error> {
+        self.authorize_create(parent, config, crate::posix_mode::FILE_ADD_SUBDIRECTORY)?;
         write::mkdir(&self.image, parent, basename).map_err(Error::from)
+    }
+
+    /// Enforce `config` on creating an entry in `parent`: a supplied token
+    /// must be granted `desired` by the parent directory's native DACL, and
+    /// with a mapping supplied as well the parent directory's explicit
+    /// `$LXMOD` must grant the caller's class write and execute. Without a
+    /// token the default path enforces neither.
+    fn authorize_create(
+        &self,
+        parent: &str,
+        config: &AccessConfig,
+        desired: u32,
+    ) -> Result<(), Error> {
+        let Some(token) = &config.token else {
+            return Ok(());
+        };
+        let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
+        let rec = read::resolve_path(&mut io, parent).map_err(Error::from)?;
+        crate::posix_mode::check_access_record_io(&mut io, rec, token, desired)?;
+        if let Some(mapping) = &config.mapping {
+            crate::posix_mode::check_unix_permission_record_io(
+                &mut io,
+                rec,
+                mapping,
+                token,
+                crate::posix_mode::CLASS_WRITE | crate::posix_mode::CLASS_EXECUTE,
+            )?;
+        }
+        Ok(())
     }
 
     pub fn unlink(&self, path: &str) -> Result<(), Error> {

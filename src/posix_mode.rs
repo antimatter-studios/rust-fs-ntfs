@@ -52,6 +52,10 @@ const S_IFDIR: u16 = 0o040_000;
 
 /// `FILE_WRITE_DATA`: the right a caller needs to write or truncate a file's `$DATA`.
 pub const FILE_WRITE_DATA: u32 = 0x2;
+/// `FILE_ADD_FILE`: the directory right to create a file.
+pub const FILE_ADD_FILE: u32 = 0x2;
+/// `FILE_ADD_SUBDIRECTORY`: the directory right to create a directory.
+pub const FILE_ADD_SUBDIRECTORY: u32 = 0x4;
 const FILE_APPEND_DATA: u32 = 0x4;
 /// `FILE_READ_DATA`: the right a caller needs to read a file's `$DATA`.
 pub const FILE_READ_DATA: u32 = 0x1;

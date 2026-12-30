@@ -646,3 +646,117 @@ fn configured_delete_enforces_the_explicit_unix_mode_with_the_native_dacl() {
     fs.rmdir_with("/d", &owner)
         .expect("the parent's mode and the directory's native DELETE right allow deletion");
 }
+
+#[test]
+fn configured_create_enforces_the_explicit_unix_mode_with_the_native_dacl() {
+    let img = volume("create_mode_together");
+    let root_user = sid(&[21, 1, 2, 3, 1], 5);
+    let root_group = sid(&[21, 1, 2, 3, 2], 5);
+    let owner = AccessConfig::default()
+        .with_mapping(
+            SidMapping::new()
+                .with_user(0, root_user)
+                .with_group(0, root_group)
+                .with_user(1000, mapped_user())
+                .with_group(100, mapped_group()),
+        )
+        .with_token(token_for_user(mapped_user()));
+    let create_sd = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(0, 0, FILE_GENERIC_READ | 0x2 | 0x4, &everyone_sid())],
+    );
+    attach_descriptor(&img, "/", &create_sd);
+    write::set_unix_metadata(
+        Path::new(&img),
+        "/",
+        &UnixMetadata {
+            uid: Some(0),
+            gid: Some(0),
+            mode: Some(0o040_755),
+        },
+    )
+    .expect("set root metadata");
+
+    let fs = Filesystem::mount(&img).unwrap();
+    assert_eq!(
+        fs.create_file_with("/", "new", &owner)
+            .unwrap_err()
+            .kind(),
+        Kind::Refused,
+        "POSIX create needs write and execute on the parent directory, and the other class has no write bit"
+    );
+    assert!(
+        fs.stat("/new").is_err(),
+        "a refused create leaves nothing behind"
+    );
+    assert_eq!(
+        fs.mkdir_with("/", "newdir", &owner).unwrap_err().kind(),
+        Kind::Refused,
+        "POSIX mkdir also needs write and execute on the parent directory"
+    );
+    assert!(
+        fs.stat("/newdir").is_err(),
+        "a refused mkdir leaves nothing behind"
+    );
+
+    write::set_unix_metadata(
+        Path::new(&img),
+        "/",
+        &UnixMetadata {
+            uid: None,
+            gid: None,
+            mode: Some(0o040_777),
+        },
+    )
+    .expect("set world-writable root mode");
+    fs.create_file_with("/", "new", &owner).expect(
+        "the parent's write and execute bits and the native FILE_ADD_FILE right allow creation",
+    );
+    assert!(fs.stat("/new").is_ok());
+    fs.mkdir_with("/", "newdir", &owner)
+        .expect("the parent's write and execute bits and the native FILE_ADD_SUBDIRECTORY right allow creation");
+    assert!(fs.stat("/newdir").is_ok());
+
+    let read_only = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(0, 0, FILE_GENERIC_READ, &everyone_sid())],
+    );
+    attach_descriptor(&img, "/", &read_only);
+    assert_eq!(
+        fs.create_file_with("/", "denied", &owner)
+            .unwrap_err()
+            .kind(),
+        Kind::Refused,
+        "the parent's mode allows creation, but the native DACL does not grant FILE_ADD_FILE"
+    );
+    assert!(fs.stat("/denied").is_err());
+    assert_eq!(
+        fs.mkdir_with("/", "denieddir", &owner)
+            .unwrap_err()
+            .kind(),
+        Kind::Refused,
+        "the parent's mode allows creation, but the native DACL does not grant FILE_ADD_SUBDIRECTORY"
+    );
+    assert!(fs.stat("/denieddir").is_err());
+
+    let add_dir_only = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(0, 0, FILE_GENERIC_READ | 0x4, &everyone_sid())],
+    );
+    attach_descriptor(&img, "/", &add_dir_only);
+    fs.mkdir_with("/", "alloweddir", &owner)
+        .expect("FILE_ADD_SUBDIRECTORY alone allows mkdir");
+    assert_eq!(
+        fs.create_file_with("/", "denied", &owner)
+            .unwrap_err()
+            .kind(),
+        Kind::Refused,
+        "FILE_ADD_SUBDIRECTORY does not grant file creation"
+    );
+    fs.create_file("/", "default")
+        .expect("without a mapping and token the default create path is unchanged");
+    assert!(fs.stat("/default").is_ok());
+}
