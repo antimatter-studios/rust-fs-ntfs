@@ -91,7 +91,7 @@ jobs:
           -Out logfile-oracle
       - name: Upload
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: logfile-oracle
           path: logfile-oracle/
@@ -149,7 +149,7 @@ jobs:
         run: FSCK="$PWD/tmp/bin/fsck.ntfs" bash scripts/classify-interrupted-captures.sh logfile-oracle
       - name: Upload the classification
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: logfile-oracle-classification
           path: logfile-oracle/classification.tsv

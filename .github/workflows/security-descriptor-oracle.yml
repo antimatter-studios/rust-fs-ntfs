@@ -55,7 +55,7 @@ jobs:
         env:
           NTFS_SD_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: bash scripts/security-descriptor-windows-oracle.sh
-      - uses: actions/upload-artifact@v4
+      - uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         if: always()
         with:
           name: security-descriptor-windows-${{ github.sha }}
@@ -125,7 +125,7 @@ jobs:
           test -z "$(find tmp/acl-oracle -type f ! -name '*.json')"
           test ! -e tmp/acl-catalog-oracle/acl-catalog.vhd
           test -z "$(find tmp/acl-catalog-oracle -type f ! -name '*.json')"
-      - uses: actions/upload-artifact@v4
+      - uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         if: always()
         with:
           name: acl-show-windows-${{ github.sha }}
@@ -212,7 +212,7 @@ jobs:
       - name: The three FILE_NAME fields match the shared expectations for all six steps
         shell: pwsh
         run: cargo test --locked --features fn-fields-oracle --test filename_fields_windows_oracle
-      - uses: actions/upload-artifact@v4
+      - uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         if: always()
         with:
           name: filename-fields-${{ github.sha }}

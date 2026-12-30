@@ -74,7 +74,7 @@ jobs:
         run: cargo test --locked --manifest-path scripts/logfile-record-oracle/Cargo.toml --test nonzero_links -- --nocapture
       - name: Retain independent Windows link evidence and refusals
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: logfile-nonzero-links
           path: |
