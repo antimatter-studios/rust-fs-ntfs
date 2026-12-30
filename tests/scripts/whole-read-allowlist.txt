@@ -13,7 +13,7 @@ tests/rescue_export.rs:191:fs::read(&image) # The refused destination is the fix
 tests/rescue_export.rs:221:fs::read(&image) # The destination holds the fixed 25-byte string "created during the export".
 tests/rescue_scan.rs:646:std::fs::read(&existing) # The refused destination is the fixed 14-byte string "not an archive".
 fuzz/shared/walk.rs:15:structBytes # Holds one fuzz input or one committed record or boot-sector seed, never a volume; volume seeds go through ImageBytes on disk.
-src/block_io.rs:373:structMemDev # IoReadSeek tests hold at most eleven literal bytes.
+src/block_io.rs:455:structMemDev # IoReadSeek tests hold at most eleven literal bytes.
 tests/deprecated_names.rs:11:structImage # An 8 KiB zeroed toy device that only shows the deprecated names still resolve.
 tests/repair_plan_copy.rs:61:structStoppingTarget # The copy target holds SIZE = 4096 bytes from source_bytes().
 tests/repair_plan_source.rs:6:structReadOnlySource # The plan source is a fixed 1 KiB buffer.
