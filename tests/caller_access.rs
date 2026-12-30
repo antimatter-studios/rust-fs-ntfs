@@ -525,3 +525,124 @@ fn configured_writes_enforce_the_explicit_unix_mode_with_the_native_dacl() {
         .expect("without a mapping and token the default path enforces no POSIX mode or DACL");
     assert_eq!(contents(&fs), b"default");
 }
+
+#[test]
+fn configured_delete_enforces_the_explicit_unix_mode_with_the_native_dacl() {
+    let img = volume("delete_mode_together");
+    let root_user = sid(&[21, 1, 2, 3, 1], 5);
+    let root_group = sid(&[21, 1, 2, 3, 2], 5);
+    let owner = AccessConfig::default()
+        .with_mapping(
+            SidMapping::new()
+                .with_user(0, root_user)
+                .with_group(0, root_group)
+                .with_user(1000, mapped_user())
+                .with_group(100, mapped_group()),
+        )
+        .with_token(token_for_user(mapped_user()));
+    let delete_sd = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(0, 0, FILE_GENERIC_READ | 0x0001_0000, &everyone_sid())],
+    );
+    attach_descriptor(&img, "/file", &delete_sd);
+    {
+        let mut io = PathIo::open_rw(Path::new(&img)).expect("open");
+        write::set_unix_metadata_io(
+            &mut io,
+            "/",
+            &UnixMetadata {
+                uid: Some(0),
+                gid: Some(0),
+                mode: Some(0o040_755),
+            },
+        )
+        .expect("set root metadata");
+    }
+
+    let fs = Filesystem::mount(&img).unwrap();
+    assert_eq!(
+        fs.unlink_with("/file", &owner).unwrap_err().kind(),
+        Kind::Refused,
+        "POSIX delete needs write and execute on the parent directory, and the other class has no write bit"
+    );
+    assert_eq!(
+        fs.read_file("/file", 0, &mut [0u8; 7]).unwrap(),
+        7,
+        "a refused delete leaves the file in place"
+    );
+
+    write::set_unix_metadata(
+        Path::new(&img),
+        "/",
+        &UnixMetadata {
+            uid: None,
+            gid: None,
+            mode: Some(0o040_777),
+        },
+    )
+    .expect("set world-writable root mode");
+    fs.unlink_with("/file", &owner)
+        .expect("the parent's write and execute bits and the native DELETE right allow deletion");
+
+    {
+        let mut io = PathIo::open_rw(Path::new(&img)).expect("open");
+        write::create_file_io(&mut io, "/", "file").expect("recreate");
+        write::write_resident_contents_io(&mut io, "/file", b"payload").expect("write");
+    }
+    let read_only = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(0, 0, FILE_GENERIC_READ, &everyone_sid())],
+    );
+    attach_descriptor(&img, "/file", &read_only);
+    assert_eq!(
+        fs.remove_with("/file", &owner).unwrap_err().kind(),
+        Kind::Refused,
+        "the parent's mode allows deletion, but the native DACL does not grant DELETE"
+    );
+    assert_eq!(
+        fs.read_file("/file", 0, &mut [0u8; 7]).unwrap(),
+        7,
+        "a refused remove leaves the file in place"
+    );
+    fs.unlink("/file")
+        .expect("without a mapping and token the default unlink path is unchanged");
+
+    {
+        let mut io = PathIo::open_rw(Path::new(&img)).expect("open");
+        write::mkdir_io(&mut io, "/", "d").expect("mkdir /d");
+    }
+    attach_descriptor(&img, "/d", &delete_sd);
+    write::set_unix_metadata(
+        Path::new(&img),
+        "/",
+        &UnixMetadata {
+            uid: None,
+            gid: None,
+            mode: Some(0o040_755),
+        },
+    )
+    .expect("restrict root mode");
+    assert_eq!(
+        fs.rmdir_with("/d", &owner).unwrap_err().kind(),
+        Kind::Refused,
+        "directory delete also needs write and execute on the parent directory"
+    );
+    assert!(
+        fs.stat("/d").is_ok(),
+        "a refused rmdir leaves the directory in place"
+    );
+    write::set_unix_metadata(
+        Path::new(&img),
+        "/",
+        &UnixMetadata {
+            uid: None,
+            gid: None,
+            mode: Some(0o040_777),
+        },
+    )
+    .expect("allow root writes");
+    fs.rmdir_with("/d", &owner)
+        .expect("the parent's mode and the directory's native DELETE right allow deletion");
+}

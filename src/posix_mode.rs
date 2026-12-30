@@ -65,6 +65,8 @@ const MODE_WRITE: u16 = 0o222;
 pub const CLASS_READ: u16 = 0o4;
 /// The write bit within one permission class (`w`).
 pub const CLASS_WRITE: u16 = 0o2;
+/// The execute/search bit within one permission class (`x`).
+pub const CLASS_EXECUTE: u16 = 0o1;
 
 /// `$SECURE` is MFT record 9 on every NTFS 3.x volume.
 const SECURE_RECORD: u64 = 9;
