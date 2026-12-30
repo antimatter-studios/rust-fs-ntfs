@@ -3271,7 +3271,11 @@ jobs:
             --vm-host="${USERNAME}@localhost" \
             --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
             --vm-workdir=C:/rust-fs-ntfs-matrix
+      # 87 green runs took 18 minutes here at the median and 21 at most. One
+      # that hung was ended by the job's own limit, which cuts off the steps that
+      # bring the diagnostics home; this one leaves them their time.
       - name: Validate the command-line tools on Windows
+        timeout-minutes: 30
         shell: bash
         run: |
           bash scripts/run-matrix.sh cli \
