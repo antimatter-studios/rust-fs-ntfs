@@ -1,0 +1,3 @@
+### Added
+
+- **A configured create enforces the explicit `$LXMOD` mode together with the native DACL.** With both a `SidMapping` and a `Token` in `posix_mode::AccessConfig`, `facade::Filesystem::create_file_with` and `mkdir_with` require the caller's token to satisfy the parent directory's native DACL for `FILE_ADD_FILE` or `FILE_ADD_SUBDIRECTORY` and the caller's mapped owner, group or other class to hold write and execute on the parent directory's explicit `$LXMOD`, refusing a refused class and leaving the parent unchanged. Without both fields the default `create_file` and `mkdir` paths are unchanged.
