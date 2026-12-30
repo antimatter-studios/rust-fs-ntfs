@@ -79,8 +79,11 @@ for name, job in jobs.items():
     for index, step in enumerate(steps):
         if step.get('with', {}).get('name') != ARTIFACT:
             continue
-        kind = step.get('uses', '').split('@')[0]
-        (uploads if kind == 'actions/upload-artifact' else downloads).append((name, steps, index))
+        uses = step.get('uses', '')
+        kind = uses.split('@')[0]
+        assert kind == 'antimatter-studios/rust-fs-core/.github/actions/upload-artifact' or kind == 'actions/download-artifact', \
+            f'{name}: artifact step uses {uses!r}, not one of the shared upload or direct download actions'
+        (uploads if kind == 'antimatter-studios/rust-fs-core/.github/actions/upload-artifact' else downloads).append((name, steps, index))
 assert len(uploads) == 1, f'one producer uploads {ARTIFACT}: {uploads}'
 name, steps, index = uploads[0]
 listing = next((s for s in steps[:index] if 'fixture-manifest.py write' in s.get('run', '')), None)

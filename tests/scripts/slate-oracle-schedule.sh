@@ -69,7 +69,7 @@ def problems_in(workflow):
         if not daily:
             problems.append(f"no cron in {crons} fires once every day")
     step = re.search(
-        r"\n      - uses: actions/upload-artifact@v\d+\n(?:        .*\n)*?"
+        r"\n      - uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest\n(?:        .*\n)*?"
         r"          name: slate-oracle-verdicts-\$\{\{ github\.sha \}\}\n((?:          .*\n)*)",
         workflow,
     )

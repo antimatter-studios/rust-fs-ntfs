@@ -96,7 +96,7 @@ for workflow, producers in EXPECTED.items():
                 if not any(CONTROL in str(s.get('run', '')) for s in steps[:index]):
                     problems.append(f'{where} has no blocked-phase control before it')
                 if not any('always()' in str(s.get('if', ''))
-                           and str(s.get('uses', '')).startswith('actions/upload-artifact@')
+                           and str(s.get('uses', '')).startswith('antimatter-studios/rust-fs-core/.github/actions/upload-artifact@')
                            and logs + '/' in str(s.get('with', {}).get('path', ''))
                            for s in steps[index + 1:]):
                     problems.append(f'{where} does not retain {logs}/ when it fails')
@@ -130,7 +130,7 @@ ROOTS = {
 }
 jobs = yaml.safe_load(pathlib.Path('.github/workflows/slate-oracle.yml').read_text())['jobs']
 uploads = [step['with'] for job in jobs.values() for step in job.get('steps', [])
-           if str(step.get('uses', '')).startswith('actions/upload-artifact@')]
+           if str(step.get('uses', '')).startswith('antimatter-studios/rust-fs-core/.github/actions/upload-artifact@')]
 problems = []
 for prefix, root in ROOTS.items():
     found = [upload for upload in uploads if upload['name'].startswith(prefix)]

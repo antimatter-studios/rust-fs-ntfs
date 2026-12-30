@@ -22,7 +22,7 @@ require_line() {
 
 upload="$(step 'Retain the rescue scan Windows evidence')"
 require_line "$upload" '        if: ${{ !cancelled() && steps.rescue-scan.outcome != '\''skipped'\'' }}'
-require_line "$upload" '        uses: actions/upload-artifact@v4'
+require_line "$upload" '        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest'
 require_line "$upload" '            tmp/rescue-scan/windows-scan.log'
 require_line "$upload" '            test-disks/ntfs-cli-read.ntfsinfo.txt'
 require_line "$upload" '          if-no-files-found: error'
