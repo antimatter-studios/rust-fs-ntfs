@@ -139,7 +139,7 @@ libc = "0.2"
 # rust-fs-core#453), which `fs_ntfs::layers` implements. The C API
 # uses fs_core::ffi, which core 0.7 makes opt-in; this crate's own
 # `ffi` feature turns it on, never this line (#641).
-rust-fs-core = { version = "=0.7.1", features = ["layers"] }
+rust-fs-core = { version = "=0.8.0", features = ["layers"] }
 # The layers' evidence is serde data, so the candidate detail and geometry
 # hypothesis this crate defines derive it too. MIT/Apache-2.0, already in
 # the tree through rust-fs-core's `layers` feature.

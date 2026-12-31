@@ -45,9 +45,9 @@ const ATTEST: &str = "actions/attest-build-provenance@";
 const PRIVILEGES: &[&str] = &["id-token", "attestations", "contents"];
 
 /// The grants the attesting job itself needs, each at `write`: an OIDC
-/// token to sign with, and the attestation store. Not `contents`: nothing
-/// here attaches the crate to a release, so nothing needs to write one.
-const NEEDED: &[&str] = &["id-token", "attestations"];
+/// token to sign with, the attestation store, and the release to attach
+/// the crate to.
+const NEEDED: &[&str] = &["id-token", "attestations", "contents"];
 
 /// The reusable workflow that packages, attests and attaches the
 /// command-line tarballs, up to its `@`. rust-fs-core holds the one copy
@@ -93,13 +93,14 @@ fn runs(step: &Yaml, program: &str) -> bool {
 
 /// Whether `step` compares the packaged `.crate`'s SHA-256 with the
 /// checksum crates.io records for this version, and fails when they
-/// differ, so what it hands on is provably the published file.
+/// differ, so what it hands on is provably the published file. Core's
+/// shared script is the one copy.
 fn compares_with_crates_io(step: &Yaml) -> bool {
-    let script = commands(step).join("\n");
-    script.contains("sha256sum")
-        && script.contains("crates.io/api/v1/crates")
-        && script.contains(".version.checksum")
-        && script.contains("exit 1")
+    !invocations(
+        step,
+        "bash ../rust-fs-core/scripts/crate-is-on-crates-io.sh",
+    )
+    .is_empty()
 }
 
 /// Every grant in `permissions` that is `write`, by name. `write-all`
@@ -235,6 +236,15 @@ fn attestation_gaps(yaml: &str) -> Vec<String> {
             )),
             Some(_) => {}
         }
+        if !steps[at + 1..].iter().any(|s| {
+            invocations(s, "gh release upload")
+                .iter()
+                .any(|c| c.contains(".crate"))
+        }) {
+            gaps.push(format!(
+                "job {name} does not attach the attested .crate to the GitHub release"
+            ));
+        }
         for grant in NEEDED {
             if !granted.iter().any(|g| g == grant) {
                 gaps.push(format!("job {name} attests without {grant}: write"));
@@ -258,10 +268,10 @@ fn the_release_workflow_attests_the_crate_it_publishes() {
     );
 }
 
-/// A comparison step as the workflow must have one: the packaged `.crate`'s
-/// SHA-256 against the checksum crates.io records, failing when they
-/// differ.
-const COMPARE: &str = "      - name: the packaged crate is the one crates.io serves\n        run: |\n          sum=\"$(sha256sum target/package/x.crate)\"\n          curl -sf https://crates.io/api/v1/crates/x/1 | grep .version.checksum\n          exit 1";
+/// A comparison step as the workflow must have one: core's shared script
+/// compares the packaged `.crate`'s SHA-256 with the checksum crates.io
+/// records, failing when they differ.
+const COMPARE: &str = "      - run: bash ../rust-fs-core/scripts/crate-is-on-crates-io.sh";
 
 /// A `cargo publish` step, for moving it around the pipeline.
 const PUBLISH: &str = "      - run: cargo publish";
@@ -281,6 +291,7 @@ fn sound(sha: &str) -> String {
         "    permissions:",
         "      id-token: write",
         "      attestations: write",
+        "      contents: write",
         "    steps:",
         "      - run: cargo package --no-verify",
         PUBLISH,
@@ -294,6 +305,7 @@ fn sound(sha: &str) -> String {
         [
             "        with:",
             "          subject-path: target/package/*.crate",
+            "      - run: gh release upload v1.2.3 target/package/*.crate --clobber",
         ]
         .iter()
         .map(|line| (*line).to_owned()),
@@ -390,6 +402,14 @@ fn the_reader_discriminates() {
             "subject-path: Cargo.toml",
         ),
         "not the packaged .crate",
+    );
+    // The crate attested but never attached to the release.
+    expect(
+        &good.replace(
+            "      - run: gh release upload v1.2.3 target/package/*.crate --clobber\n",
+            "",
+        ),
+        "does not attach the attested .crate",
     );
     // Attested on trust: the comparison gone, or moved after the step.
     expect(
