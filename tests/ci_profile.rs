@@ -3200,8 +3200,8 @@ fn pull_request_workflows_skip_runner_allocation_for_drafts() {
         // pull request back to a draft started no run, so the pipeline it
         // already had ran to the end and the draft then showed that run's
         // result. The run it starts is skipped job by job by the guard
-        // below, and the concurrency block's cancel-in-progress replaces
-        // the pipeline that was going.
+        // below, and its concurrency group is its own so it does not cancel
+        // or replace the pipeline that was going (#1678).
         for event in [
             "opened",
             "synchronize",
