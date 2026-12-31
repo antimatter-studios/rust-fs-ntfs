@@ -35,7 +35,7 @@ Every crate linked into the `rust-fs-ntfs` command-line tools (`--features cli`)
 | proc-macro2 | 1.0.107 | MIT OR Apache-2.0 |
 | quote | 1.0.47 | MIT OR Apache-2.0 |
 | roff | 1.1.1 | MIT OR Apache-2.0 |
-| rust-fs-core | 0.7.1 | MIT |
+| rust-fs-core | 0.8.0 | MIT |
 | rustix | 1.1.5 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | same-file | 1.0.6 | Unlicense/MIT |
 | serde | 1.0.230 | MIT OR Apache-2.0 |
@@ -2053,7 +2053,7 @@ The same text, word for word, as anstream 1.0.0's LICENSE-APACHE.
 
 The same text, word for word, as anstream 1.0.0's LICENSE-MIT.
 
-## rust-fs-core 0.7.1
+## rust-fs-core 0.8.0
 
 Licence: MIT
 Repository: https://github.com/antimatter-studios/rust-fs-core
