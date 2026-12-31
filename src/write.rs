@@ -8263,7 +8263,7 @@ pub fn delete_named_stream_io<T: BlockIo + ?Sized>(
     stream_name: &str,
 ) -> Result<(), Error> {
     let rec = resolve_path_to_record_number_io(io, file_path)?;
-    check_quota_recharge_io(io, rec)?;
+    check_quota_recharge_io(io, rec, None)?;
     delete_named_stream_unstamped_io(io, file_path, stream_name)?;
     let rec = resolve_path_to_record_number_io(io, file_path)?;
     stamp_written_io(io, rec)?;
