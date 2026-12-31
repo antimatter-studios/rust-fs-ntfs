@@ -28,6 +28,11 @@ const CAPTURE_SHA256: &str = "e6a36b92ace6fa15378af53d9239b1df0aacdf931e4c721d10
 const WRAPPED: &str = "test-disks/logfile-checkpoint-4.logfile.gz";
 const WRAPPED_SHA256: &str = "dc211e05cbc08be366188e994e59858928cd69a90f3adc170e8f996cd48ffe40";
 
+/// A Windows log whose newest record ends on its last page, with room after
+/// the log's end before the page the NTFS client's oldest LSN is on.
+const AT_END: &str = "test-disks/logfile-checkpoint-1.logfile.gz";
+const AT_END_SHA256: &str = "08a408ba75b597af55c5cc9d304b9eaa0af7a2b07c5c95f65a5d42cc8aac5703";
+
 fn capture() -> Vec<u8> {
     windows_log(CAPTURE, CAPTURE_SHA256)
 }
@@ -386,4 +391,32 @@ fn an_accepted_append_had_room_to_be_rolled_back() {
         }
     }
     assert!(accepted > 0, "no append was accepted");
+}
+
+#[test]
+fn the_independent_decoder_reads_a_native_record_that_wraps_the_log_end() {
+    let before = windows_log(AT_END, AT_END_SHA256);
+    let oldest = oldest_lsn(&before);
+    let was = needed(&before, oldest);
+    let mut log = before.clone();
+    let want = sized(2000);
+    let j = append_resident_update(&mut log, &want).unwrap_or_else(|e| panic!("append: {e}"));
+    assert!(
+        j.forget > j.update && (j.forget >> 19) == (j.update >> 19) + 1,
+        "the append crossed the log's end: update {:#x}, forget {:#x}",
+        j.update,
+        j.forget
+    );
+    assert!(
+        reads_as_update(&log, &before, j.update, &want),
+        "the decoder reads the update that wraps onto the first record page"
+    );
+    let new = ntfslog::parse(&log);
+    let f = only(&new.records, j.forget, "ForgetTransaction");
+    assert_eq!(f.previous_lsn, j.update, "the forget follows the wrapped update");
+    assert_eq!(
+        lost(&was, &log, oldest),
+        None,
+        "the wrapped append overwrote a record the NTFS client needs"
+    );
 }

@@ -819,10 +819,13 @@ mod tests {
 
     /// A `$LogFile` Windows wrote, from `test-disks`, checked by hash.
     fn windows_log(name: &str, sha: &str) -> Vec<u8> {
+        capture(&format!("test-disks/{name}.bin.gz"), sha)
+    }
+
+    fn capture(path: &str, sha: &str) -> Vec<u8> {
         use sha2::{Digest, Sha256};
-        let path = format!("test-disks/{name}.bin.gz");
         let out = std::process::Command::new("gzip")
-            .args(["-dc", &path])
+            .args(["-dc", path])
             .output()
             .expect("install gzip to read the Windows captures");
         assert!(out.status.success(), "gzip -dc {path}: {:?}", out.stderr);
@@ -951,6 +954,33 @@ mod tests {
             }
         }
         Ok(windows_slack)
+    }
+
+    #[test]
+    fn an_append_wraps_from_the_log_s_last_page_onto_its_first() {
+        let before = capture(
+            "test-disks/logfile-checkpoint-1.logfile.gz",
+            "08a408ba75b597af55c5cc9d304b9eaa0af7a2b07c5c95f65a5d42cc8aac5703",
+        );
+        let mut log = before.clone();
+        let round = ResidentUpdate {
+            redo: vec![0x5a; 2000],
+            undo: vec![0xa5; 2000],
+            ..update()
+        };
+        let j = append_resident_update(&mut log, &round).unwrap();
+        let (l, _) = read_log(&log).unwrap();
+        let lps = l.log_page;
+        assert_eq!(l.newest, j.forget);
+        assert_eq!(l.wrap(j.forget), l.wrap(j.update) + 1, "the append wrapped");
+        let last_page = log.len() - lps;
+        assert!(j.pages.contains(&last_page), "{:x?}", j.pages);
+        assert!(j.pages.contains(&l.first_page), "{:x?}", j.pages);
+        assert_eq!(j.pages[0], last_page);
+        let (flags, redo, undo) = read_back(&log, j.update);
+        assert_eq!(flags & MULTI_PAGE, MULTI_PAGE);
+        assert_eq!((redo, undo), (round.redo.clone(), round.undo.clone()));
+        assert!(crate::logfile::state(&log).needs_replay());
     }
 
     #[test]
