@@ -413,7 +413,10 @@ fn the_independent_decoder_reads_a_native_record_that_wraps_the_log_end() {
     );
     let new = ntfslog::parse(&log);
     let f = only(&new.records, j.forget, "ForgetTransaction");
-    assert_eq!(f.previous_lsn, j.update, "the forget follows the wrapped update");
+    assert_eq!(
+        f.previous_lsn, j.update,
+        "the forget follows the wrapped update"
+    );
     assert_eq!(
         lost(&was, &log, oldest),
         None,
