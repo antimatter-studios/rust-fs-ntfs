@@ -47,6 +47,10 @@
 //!   only the page it ends on names it as the last record to end there,
 //!   with where the next one starts (the multi-page records of
 //!   `test-disks/windows-interrupted-logfile-1`, such as LSN `0x3045ed`).
+//! * A record that runs past the log's last page continues on the first
+//!   page of the record area, after the tail copies, one sequence number
+//!   higher for the record that follows it. The wrapped record keeps the
+//!   LSN it started with.
 //! * A transaction's id is the offset of its entry in the transaction
 //!   table: `0x18` for the first, then one 0x28-byte entry after another.
 //! * A change rolled back before its transaction ends
@@ -64,8 +68,10 @@
 //! # Room is reserved before anything is written
 //!
 //! The log is circular: past the end of a log that has wrapped lie the
-//! oldest records a restart still needs. Before it writes, an append
-//! reserves room for its change **and for rolling it back** -- the
+//! oldest records a restart still needs. A record that runs past the log's
+//! end continues on the first page of the record area in the next lap, and
+//! the reservation counts pages through that wrap. Before it writes, an
+//! append reserves room for its change **and for rolling it back** -- the
 //! compensation and the forget after it -- short of the page holding the
 //! oldest LSN the NTFS client needs, as the newest restart area names it.
 //! Without that room the append is refused as a full log, and the log is
@@ -88,8 +94,6 @@
 //!   read the records after it.
 //! * A log in which `$MFT`'s `$DATA` is not an open attribute: the
 //!   `OpenNonresidentAttribute` record that opens it is not written yet.
-//! * A log that would wrap past its end, and so a record that would run
-//!   from the log's last page onto its first.
 //! * Device I/O. The log is changed in memory only: writing its pages in
 //!   order, through the tail copies that protect a page being rewritten,
 //!   and flushing them before the change itself is written, are later
@@ -533,26 +537,23 @@ fn analyse(l: &Log<'_>, checkpoint: u64) -> Result<Analysis, Error> {
     })
 }
 
-/// Refuse `pieces`, all in the pass of the log `lsn` is in, when one lies on
-/// or past the page of `oldest`, the oldest record a restart needs, a whole
-/// record area further on.
-fn reserve(
-    l: &Log<'_>,
-    log_len: usize,
-    lsn: u64,
-    oldest: u64,
-    pieces: &[Piece],
-) -> Result<(), Error> {
+/// Refuse `pieces` when one lies on or past the page of `oldest`, the oldest
+/// record a restart needs, a whole record area further on.
+fn reserve(l: &Log<'_>, log_len: usize, oldest: u64, pieces: &[Piece]) -> Result<(), Error> {
     let area = (log_len - l.first_page) as u64;
-    let page = |wrap: u64, at: usize| -> Result<u64, Error> {
-        let within = at
-            .checked_sub(l.first_page)
-            .ok_or_else(|| unwritten(format!("log offset {at:#x} is before the record pages")))?;
-        Ok(wrap * area + (within - within % l.log_page) as u64)
-    };
-    let limit = page(l.wrap(oldest), l.offset(oldest))? + area;
+    let at = l.offset(oldest);
+    let within = at
+        .checked_sub(l.first_page)
+        .ok_or_else(|| unwritten(format!("LSN {oldest:#x} is before the record pages")))?;
+    let limit = l.wrap(oldest) * area + (within - within % l.log_page) as u64 + area;
     for piece in pieces {
-        if page(l.wrap(lsn), piece.home)? >= limit {
+        let ring = piece.home.checked_sub(l.first_page).ok_or_else(|| {
+            unwritten(format!(
+                "log offset {:#x} is before the record pages",
+                piece.home
+            ))
+        })?;
+        if piece.lap * area + ring as u64 >= limit {
             return Err(unwritten(format!(
                 "the log is full: the change and its rollback would overwrite LSN {oldest:#x}, \
                  which a restart still needs, and the checkpoint that frees it is not written yet"
@@ -562,10 +563,11 @@ fn reserve(
     Ok(())
 }
 
-/// One piece of a record on one log page: the page's offset in the log,
-/// the piece's offset in the page, and the range of the record's bytes it
-/// holds.
+/// One piece of a record on one log page: the lap the page is in, the page's
+/// offset in the log, the piece's offset in the page, and the range of the
+/// record's bytes it holds.
 struct Piece {
+    lap: u64,
     home: usize,
     within: usize,
     bytes: std::ops::Range<usize>,
@@ -573,8 +575,9 @@ struct Piece {
 
 /// Where a record of `len` bytes at `lsn` goes -- the piece of it on each
 /// log page, the header on the first, the rest continuing from the data
-/// offset of each page after it -- and the LSN of the record after it,
-/// placed as [`crate::logfile_replay`] reads them.
+/// offset of each page after it, and onto the first record page in the next
+/// lap after the log's last -- and the LSN of the record after it, placed as
+/// [`crate::logfile_replay`] reads them.
 fn place(l: &Log<'_>, log_len: usize, lsn: u64, len: usize) -> Result<(Vec<Piece>, u64), Error> {
     let (lps, data_offset) = (l.log_page, l.data_offset);
     let at = l.offset(lsn);
@@ -584,9 +587,10 @@ fn place(l: &Log<'_>, log_len: usize, lsn: u64, len: usize) -> Result<(Vec<Piece
             "LSN {lsn:#x} is outside the log's record pages"
         )));
     }
-    let wraps = || unwritten("the log would wrap past its end, which is not written yet");
+    let mut lap = l.wrap(lsn);
     let take = len.min(lps - within);
     let mut pieces = vec![Piece {
+        lap,
         home,
         within,
         bytes: 0..take,
@@ -595,10 +599,12 @@ fn place(l: &Log<'_>, log_len: usize, lsn: u64, len: usize) -> Result<(Vec<Piece
     while done < len {
         home += lps;
         if home + lps > log_len {
-            return Err(wraps());
+            home = l.first_page;
+            lap += 1;
         }
         let take = (len - done).min(lps - data_offset);
         pieces.push(Piece {
+            lap,
             home,
             within: data_offset,
             bytes: done..done + take,
@@ -610,12 +616,13 @@ fn place(l: &Log<'_>, log_len: usize, lsn: u64, len: usize) -> Result<(Vec<Piece
         next = next - next % lps + lps;
     }
     if next >= log_len {
-        return Err(wraps());
+        next = l.first_page;
+        lap += 1;
     }
     if next.is_multiple_of(lps) {
         next += data_offset;
     }
-    Ok((pieces, l.lsn(l.wrap(lsn), next)))
+    Ok((pieces, l.lsn(lap, next)))
 }
 
 /// Record `update` -- a change to a resident value in an MFT record -- in
@@ -676,11 +683,6 @@ fn append(
             read_log(log).map_err(|e| unwritten(format!("the log does not read: {e}")))?;
         let checkpoint = checkpoint.ok_or_else(|| unwritten("no client has the log open"))?;
         let a = analyse(&l, checkpoint)?;
-        if l.wrap(a.after) != l.wrap(l.newest) {
-            return Err(unwritten(
-                "the log would wrap past its end, which is not written yet",
-            ));
-        }
         let target = a
             .open
             .iter()
@@ -707,7 +709,7 @@ fn append(
         let end = forget_transaction(after_clr, next, a.client, transaction).len();
         let (end_pieces, _) = place(&l, log.len(), after_clr, end)?;
         for pieces in [&records[0].2, &clr_pieces, &end_pieces] {
-            reserve(&l, log.len(), a.after, oldest, pieces)?;
+            reserve(&l, log.len(), oldest, pieces)?;
         }
         if abandon {
             records.push((next, clr, clr_pieces));
@@ -730,13 +732,14 @@ fn append(
         let newest_at = l.offset(l.newest);
         let template = &*l.page(newest_at - newest_at % l.log_page, l.newest)?;
         let usa = u16_at(template, 0x04)? as usize;
-        let mut pages: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+        let mut pages: BTreeMap<(u64, usize), Vec<u8>> = BTreeMap::new();
         let lsns: Vec<u64> = records.iter().map(|r| r.0).collect();
         for (lsn, bytes, pieces) in records {
             let last = pieces.len() - 1;
             for (
                 i,
                 Piece {
+                    lap,
                     home,
                     within,
                     bytes: range,
@@ -744,7 +747,7 @@ fn append(
             ) in pieces.into_iter().enumerate()
             {
                 let piece_len = range.len();
-                let page = match pages.entry(home) {
+                let page = match pages.entry((lap, home)) {
                     Entry::Occupied(e) => e.into_mut(),
                     // The page the last record ends on, records before
                     // this one on it already.
@@ -783,9 +786,9 @@ fn append(
         ((transaction, lsns), pages)
     };
 
-    let written: Vec<usize> = pages.keys().copied().collect();
+    let written: Vec<usize> = pages.keys().map(|&(_, home)| home).collect();
     let mut out = log.to_vec();
-    for (home, mut page) in pages {
+    for ((_, home), mut page) in pages {
         apply_fixup_on_write_magic(&mut page, LFS_STRIDE, b"RCRD")
             .map_err(|e| unwritten(format!("the log page at {home:#x}: {e}")))?;
         out[home..home + page.len()].copy_from_slice(&page);
