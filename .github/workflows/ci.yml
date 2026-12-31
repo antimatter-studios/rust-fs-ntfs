@@ -8,8 +8,8 @@ on:
     # converted_to_draft is listed with the other four: without it, turning a
     # ready pull request back into a draft started no run, so the pipeline it
     # already had ran on to the end. The run this event starts is skipped job
-    # by job by the draft guard, and the concurrency block below cancels the
-    # one that was going.
+    # by job by the draft guard, and its concurrency group is its own, so it
+    # cannot cancel the run that was going (#1678).
     # labeled is there for one label, run-pipeline:true, which runs a draft's
     # whole pipeline when it is added and on every later push (#1666). A run
     # started by any other label does nothing: its jobs are skipped, it has a
@@ -32,14 +32,15 @@ on:
 # A new head cancels this workflow's obsolete runs of the same pull request.
 # Every other run has a group of its own, so main pushes, merge groups,
 # scheduled and manual runs, and `red:` evidence are never cancelled or
-# replaced (#1360). A draft run joins the pull request's group only on
-# converted_to_draft or when the label run-pipeline:true makes it do the work
-# (#1666), and a run another label started never joins it, so a skipped run
-# never cancels the newest commit's run (#1592).
+# replaced (#1360). A draft run joins the pull request's group only when the
+# label run-pipeline:true makes it do the work (#1666), and a run another
+# label started never joins it. A conversion to draft that does no work stays
+# out of the group, the family rule (#1678), so a skipped run never cancels
+# the newest commit's run (#1592).
 # tests/scripts/ci-concurrency.sh holds this block.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'red:') && !startsWith(github.head_ref, 'red/') && (((!github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'run-pipeline:true')) && (github.event.action != 'labeled' || github.event.label.name == 'run-pipeline:true')) || github.event.action == 'converted_to_draft') && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'red:') && !startsWith(github.head_ref, 'red/') && (((!github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'run-pipeline:true')) && (github.event.action != 'labeled' || github.event.label.name == 'run-pipeline:true')) || github.event.action == 'converted_to_draft') }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'red:') && !startsWith(github.head_ref, 'red/') && (((!github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'run-pipeline:true')) && (github.event.action != 'labeled' || github.event.label.name == 'run-pipeline:true'))) && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'red:') && !startsWith(github.head_ref, 'red/') && (((!github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'run-pipeline:true')) && (github.event.action != 'labeled' || github.event.label.name == 'run-pipeline:true'))) }}
 
 # Read-only unless a job asks for more. A workflow that declares nothing
 # inherits the repository's default token, which a settings change can make
@@ -1296,9 +1297,12 @@ jobs:
     runs-on: ${{ needs.windows-native-read-fixtures-gate.outputs.runner }}
     # The expanded producer took 14m46s in run 39483906221 and exceeded the
     # old 15-minute limit in run 39540070558 (#1156). Run 43228476645 then hit
-    # the 30-minute limit at step 28 of 34. Allow cold Rust builds and every
-    # native capture while keeping the whole job bounded.
-    timeout-minutes: 45
+    # the 30-minute limit at step 28 of 34. On the homelab QEMU pool recent
+    # runs took 47m13s (run 49771553014), 48m01s (run 49763802783 attempt 2)
+    # and 45m43s (attempt 6), cancelled by the old 45-minute limit while every
+    # test passed; windows-latest runs took 28m08s-39m58s (run 50243001770).
+    # Doubled to 90 minutes by the owner's 2026-12-31 decision on #1652.
+    timeout-minutes: 90
     env:
       # Keep the dev profile's checks and target/debug paths. Debug symbols
       # consume disk and linker memory for every native oracle binary.

@@ -70,7 +70,7 @@ oracle_budget_covers_work() {
 }
 
 native_fixture_budget_covers_work() {
-    jobs_of "$1" | awk -v minimum_minutes=45 '
+    jobs_of "$1" | awk -v minimum_minutes=90 '
         $1 == "windows-native-read-fixtures" && $2 == 1 && $3 >= minimum_minutes {
             sufficient = 1
         }
@@ -107,7 +107,7 @@ fi
 if native_fixture_budget_covers_work "$ROOT/.github/workflows/ci.yml"; then
     ok
 else
-    bad "ci.yml: windows-native-read-fixtures needs at least 45 minutes: run 43228476645 hit 30 at step 28 of 34"
+    bad "ci.yml: windows-native-read-fixtures needs at least 90 minutes: homelab runs took 45m43s-48m01s and were cancelled by the old 45-minute limit (#1652)"
 fi
 
 # The check must fail on the case it exists for: a Windows job with no bound.
@@ -159,13 +159,13 @@ for timeout_minutes in 85 119 120 180; do
     fi
 done
 
-for timeout_minutes in 30 44 45 60; do
+for timeout_minutes in 30 45 60 89 90; do
     fixture="$sandbox/native-$timeout_minutes.yml"
     printf 'jobs:\n  windows-native-read-fixtures:\n    runs-on: windows-latest\n    timeout-minutes: %s\n' "$timeout_minutes" > "$fixture"
     if native_fixture_budget_covers_work "$fixture"; then
-        if [ "$timeout_minutes" -ge 45 ]; then ok; else bad "the insufficient $timeout_minutes-minute native fixture budget was accepted"; fi
+        if [ "$timeout_minutes" -ge 90 ]; then ok; else bad "the insufficient $timeout_minutes-minute native fixture budget was accepted"; fi
     else
-        if [ "$timeout_minutes" -lt 45 ]; then ok; else bad "the sufficient $timeout_minutes-minute native fixture budget was rejected"; fi
+        if [ "$timeout_minutes" -lt 90 ]; then ok; else bad "the sufficient $timeout_minutes-minute native fixture budget was rejected"; fi
     fi
 done
 

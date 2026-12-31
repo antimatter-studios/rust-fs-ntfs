@@ -231,15 +231,15 @@ for path in sorted((root / ".github/workflows").glob("*.yml")):
                   f"{where}: {name}, and {len(running)} of {len(ready - {'ci-ok'})} pipeline jobs start")
 
     # Which runs share a group. The newer push of a labelled draft cancels the
-    # older run; a run that does no work shares a group with nothing, except the
-    # conversion to draft, which exists to stop the ready run (#1564).
+    # older run; a run that does no work, including a conversion to draft,
+    # shares a group with nothing and cannot cancel a run that works (#1678).
     shared = grouping(workflow, CASES["a ready pull request is pushed"][1])
     check(shared[1], f"{where}: a push to a ready pull request does not cancel its older run")
     for name, (kind, context) in CASES.items():
         if context["github"]["event_name"] != "pull_request":
             continue
         group, cancels = grouping(workflow, context)
-        if kind == "works" or context["github"]["event"]["action"] == "converted_to_draft":
+        if kind == "works":
             check((group, cancels) == shared, f"{where}: {name}, and its run does not replace the older one")
         else:
             check(group != shared[0] and not cancels, f"{where}: {name}, and its run can cancel one that works")
