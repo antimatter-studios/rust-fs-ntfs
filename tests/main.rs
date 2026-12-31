@@ -161,6 +161,7 @@ mod journal_evidence_readonly;
 mod large_directory;
 mod large_file;
 mod layers_conformance;
+mod layers_file_links;
 mod layers_salvage;
 mod layers_windows;
 mod list_ea_keys;
