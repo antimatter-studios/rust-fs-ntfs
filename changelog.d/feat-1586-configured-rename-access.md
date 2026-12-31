@@ -1,0 +1,3 @@
+### Added
+
+- **A configured rename or move enforces the explicit `$LXMOD` mode together with the native DACL.** With both a `SidMapping` and a `Token` in `posix_mode::AccessConfig`, `facade::Filesystem::rename_with` and `move_to_with` require the caller's token to satisfy the source entry's native DACL for `DELETE` and the target parent directory's native DACL for `FILE_ADD_FILE` or `FILE_ADD_SUBDIRECTORY`, and the caller's mapped owner, group or other class to hold write and execute on the source and target parents' explicit `$LXMOD`, refusing a refused class and leaving the entry in place. Without both fields the default `rename` and `move_to` paths are unchanged.

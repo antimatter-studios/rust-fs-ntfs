@@ -760,3 +760,159 @@ fn configured_create_enforces_the_explicit_unix_mode_with_the_native_dacl() {
         .expect("without a mapping and token the default create path is unchanged");
     assert!(fs.stat("/default").is_ok());
 }
+
+#[test]
+fn configured_rename_enforces_the_explicit_unix_mode_with_the_native_dacl() {
+    let img = volume("rename_mode_together");
+    let root_user = sid(&[21, 1, 2, 3, 1], 5);
+    let root_group = sid(&[21, 1, 2, 3, 2], 5);
+    let owner = AccessConfig::default()
+        .with_mapping(
+            SidMapping::new()
+                .with_user(0, root_user)
+                .with_group(0, root_group)
+                .with_user(1000, mapped_user())
+                .with_group(100, mapped_group()),
+        )
+        .with_token(token_for_user(mapped_user()));
+    let parent_sd = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(0, 0, FILE_GENERIC_READ | 0x2 | 0x4, &everyone_sid())],
+    );
+    let delete_sd = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(0, 0, FILE_GENERIC_READ | 0x0001_0000, &everyone_sid())],
+    );
+    attach_descriptor(&img, "/", &parent_sd);
+    attach_descriptor(&img, "/file", &delete_sd);
+    write::set_unix_metadata(
+        Path::new(&img),
+        "/",
+        &UnixMetadata {
+            uid: Some(0),
+            gid: Some(0),
+            mode: Some(0o040_755),
+        },
+    )
+    .expect("set root metadata");
+    write::set_unix_metadata(
+        Path::new(&img),
+        "/file",
+        &UnixMetadata {
+            uid: Some(1000),
+            gid: Some(100),
+            mode: Some(0o100_600),
+        },
+    )
+    .expect("set file metadata");
+
+    let fs = Filesystem::mount(&img).unwrap();
+    assert_eq!(
+        fs.rename_with("/file", "renamed", &owner)
+            .unwrap_err()
+            .kind(),
+        Kind::Refused,
+        "POSIX rename needs write and execute on the source parent, and the other class has no write bit"
+    );
+    assert!(
+        fs.stat("/file").is_ok(),
+        "a refused rename leaves the file in place"
+    );
+    assert!(fs.stat("/renamed").is_err());
+
+    write::set_unix_metadata(
+        Path::new(&img),
+        "/",
+        &UnixMetadata {
+            uid: None,
+            gid: None,
+            mode: Some(0o040_777),
+        },
+    )
+    .expect("set world-writable root mode");
+    fs.rename_with("/file", "renamed", &owner)
+        .expect("the parent's write and execute bits and the native DELETE right allow rename");
+    assert!(fs.stat("/renamed").is_ok());
+    assert!(fs.stat("/file").is_err());
+
+    let read_only = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(0, 0, FILE_GENERIC_READ, &everyone_sid())],
+    );
+    attach_descriptor(&img, "/renamed", &read_only);
+    assert_eq!(
+        fs.rename_with("/renamed", "again", &owner)
+            .unwrap_err()
+            .kind(),
+        Kind::Refused,
+        "the parent's mode allows rename, but the native DACL does not grant DELETE"
+    );
+    assert!(
+        fs.stat("/renamed").is_ok(),
+        "a refused rename leaves the file in place"
+    );
+    assert!(fs.stat("/again").is_err());
+
+    attach_descriptor(&img, "/renamed", &delete_sd);
+    attach_descriptor(&img, "/", &read_only);
+    assert_eq!(
+        fs.rename_with("/renamed", "again", &owner)
+            .unwrap_err()
+            .kind(),
+        Kind::Refused,
+        "the source DACL allows DELETE, but the target parent's native DACL does not grant FILE_ADD_FILE"
+    );
+    assert!(fs.stat("/renamed").is_ok());
+    assert!(fs.stat("/again").is_err());
+
+    attach_descriptor(&img, "/", &parent_sd);
+    {
+        let mut io = PathIo::open_rw(Path::new(&img)).expect("open");
+        write::mkdir_io(&mut io, "/", "dest").expect("mkdir /dest");
+    }
+    attach_descriptor(&img, "/dest", &parent_sd);
+    write::set_unix_metadata(
+        Path::new(&img),
+        "/dest",
+        &UnixMetadata {
+            uid: Some(0),
+            gid: Some(0),
+            mode: Some(0o040_555),
+        },
+    )
+    .expect("set dest metadata");
+    assert_eq!(
+        fs.move_to_with("/renamed", "/dest", "moved", &owner)
+            .unwrap_err()
+            .kind(),
+        Kind::Refused,
+        "moving needs write and execute on the target parent directory"
+    );
+    assert!(
+        fs.stat("/renamed").is_ok(),
+        "a refused move leaves the file in place"
+    );
+    assert!(fs.stat("/dest/moved").is_err());
+
+    write::set_unix_metadata(
+        Path::new(&img),
+        "/dest",
+        &UnixMetadata {
+            uid: None,
+            gid: None,
+            mode: Some(0o040_777),
+        },
+    )
+    .expect("set world-writable dest mode");
+    fs.move_to_with("/renamed", "/dest", "moved", &owner)
+        .expect("the target parent's mode and native FILE_ADD_FILE right allow the move");
+    assert!(fs.stat("/dest/moved").is_ok());
+    assert!(fs.stat("/renamed").is_err());
+
+    fs.rename("/dest/moved", "default")
+        .expect("without a mapping and token the default rename path is unchanged");
+    assert!(fs.stat("/dest/default").is_ok());
+}

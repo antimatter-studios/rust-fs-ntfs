@@ -574,6 +574,24 @@ impl Filesystem {
         write::rename(&self.image, old_path, new_basename).map_err(Error::from)
     }
 
+    /// Rename `old_path` to `new_basename` in the same directory with an
+    /// optional authenticated caller token; see [`AccessConfig`]. Without
+    /// configuration this is [`rename`]. A token must satisfy the entry's
+    /// native DACL for `DELETE` and the parent directory's native DACL for
+    /// `FILE_ADD_FILE` or `FILE_ADD_SUBDIRECTORY`; with a mapping configured
+    /// as well, the parent's explicit `$LXMOD` must also grant its class write
+    /// and execute.
+    pub fn rename_with(
+        &self,
+        old_path: &str,
+        new_basename: &str,
+        config: &AccessConfig,
+    ) -> Result<(), Error> {
+        let parent = parent_path_of(old_path);
+        self.authorize_rename(old_path, &parent, config)?;
+        write::rename(&self.image, old_path, new_basename).map_err(Error::from)
+    }
+
     /// Move the regular file at `old_path` to `new_parent/new_basename`,
     /// perhaps in another directory; see [`write::move_to`].
     pub fn move_to(
@@ -583,6 +601,81 @@ impl Filesystem {
         new_basename: &str,
     ) -> Result<(), Error> {
         write::move_to(&self.image, old_path, new_parent, new_basename).map_err(Error::from)
+    }
+
+    /// Move the file or directory at `old_path` to
+    /// `new_parent/new_basename` with an optional authenticated caller token;
+    /// see [`AccessConfig`]. Without configuration this is [`move_to`]. A
+    /// token must satisfy the source entry's native DACL for `DELETE` and the
+    /// target parent directory's native DACL for `FILE_ADD_FILE` or
+    /// `FILE_ADD_SUBDIRECTORY`; with a mapping configured as well, both the
+    /// source and target parents' explicit `$LXMOD` must grant its class
+    /// write and execute.
+    pub fn move_to_with(
+        &self,
+        old_path: &str,
+        new_parent: &str,
+        new_basename: &str,
+        config: &AccessConfig,
+    ) -> Result<(), Error> {
+        self.authorize_rename(old_path, new_parent, config)?;
+        write::move_to(&self.image, old_path, new_parent, new_basename).map_err(Error::from)
+    }
+
+    /// Enforce `config` on renaming or moving an existing entry: a supplied
+    /// token must be granted `DELETE` by the entry's native DACL and
+    /// `FILE_ADD_FILE` or `FILE_ADD_SUBDIRECTORY` by the target parent
+    /// directory's native DACL; with a mapping supplied as well, the source
+    /// and target parents' explicit `$LXMOD` must grant the caller's class
+    /// write and execute. Without a token the default path enforces neither.
+    fn authorize_rename(
+        &self,
+        old_path: &str,
+        new_parent: &str,
+        config: &AccessConfig,
+    ) -> Result<(), Error> {
+        let Some(token) = &config.token else {
+            return Ok(());
+        };
+        let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
+        let source = read::resolve_path(&mut io, old_path).map_err(Error::from)?;
+        let (_, record) = crate::mft_io::read_mft_record_io(&mut io, source)?;
+        let source_is_dir =
+            crate::mft_io::record_flags(&record) & crate::mft_io::MFT_FLAG_DIRECTORY != 0;
+        crate::posix_mode::check_access_record_io(
+            &mut io,
+            source,
+            token,
+            crate::access_check::DELETE,
+        )?;
+        let target_parent = read::resolve_path(&mut io, new_parent).map_err(Error::from)?;
+        let add_right = if source_is_dir {
+            crate::posix_mode::FILE_ADD_SUBDIRECTORY
+        } else {
+            crate::posix_mode::FILE_ADD_FILE
+        };
+        crate::posix_mode::check_access_record_io(&mut io, target_parent, token, add_right)?;
+        if let Some(mapping) = &config.mapping {
+            let source_parent =
+                read::resolve_path(&mut io, &parent_path_of(old_path)).map_err(Error::from)?;
+            crate::posix_mode::check_unix_permission_record_io(
+                &mut io,
+                source_parent,
+                mapping,
+                token,
+                crate::posix_mode::CLASS_WRITE | crate::posix_mode::CLASS_EXECUTE,
+            )?;
+            if target_parent != source_parent {
+                crate::posix_mode::check_unix_permission_record_io(
+                    &mut io,
+                    target_parent,
+                    mapping,
+                    token,
+                    crate::posix_mode::CLASS_WRITE | crate::posix_mode::CLASS_EXECUTE,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     pub fn rename_same_length(&self, old_path: &str, new_name: &str) -> Result<(), Error> {
