@@ -574,6 +574,15 @@ impl Filesystem {
         write::rename(&self.image, old_path, new_basename).map_err(Error::from)
     }
 
+    pub fn rename_with(
+        &self,
+        old_path: &str,
+        new_basename: &str,
+        _config: &AccessConfig,
+    ) -> Result<(), Error> {
+        write::rename(&self.image, old_path, new_basename).map_err(Error::from)
+    }
+
     /// Move the regular file at `old_path` to `new_parent/new_basename`,
     /// perhaps in another directory; see [`write::move_to`].
     pub fn move_to(
@@ -581,6 +590,16 @@ impl Filesystem {
         old_path: &str,
         new_parent: &str,
         new_basename: &str,
+    ) -> Result<(), Error> {
+        write::move_to(&self.image, old_path, new_parent, new_basename).map_err(Error::from)
+    }
+
+    pub fn move_to_with(
+        &self,
+        old_path: &str,
+        new_parent: &str,
+        new_basename: &str,
+        _config: &AccessConfig,
     ) -> Result<(), Error> {
         write::move_to(&self.image, old_path, new_parent, new_basename).map_err(Error::from)
     }
