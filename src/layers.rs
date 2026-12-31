@@ -14,7 +14,7 @@
 //! Nothing here writes. The source is a [`BlockRead`].
 
 use crate::attr_io::{attr_flags, AttrType};
-use crate::block_io::SliceDevice;
+use crate::block_io::{BlockIo, SliceDevice};
 use crate::compression;
 use crate::error::Error as NtfsError;
 use crate::mft_io::{self, BootParams};
@@ -23,6 +23,7 @@ use crate::primitives::{
     ResolvedAttribute, ResolvedRecord, SalvageStream,
 };
 use crate::read;
+use crate::record_build::reparse_tag;
 use crate::volume::{RawVolume, Volume};
 use fs_core::layers::{
     check_bounds, ApiError, Candidate, CandidateKind, CandidateState, Capabilities, ClusterLayout,
@@ -1896,6 +1897,33 @@ pub struct NtfsNode {
     pub sequence: u16,
 }
 
+/// The `FileAPI` kind of one record: a symlink or a junction (mount point) is
+/// `Symlink`, every other reparse tag is `Special`, and ordinary files and
+/// directories keep their kind.
+fn classify_node<T: BlockIo + ?Sized>(
+    io: &mut T,
+    record: u64,
+    stat: &read::Stat,
+) -> Result<NodeKind, NtfsError> {
+    let ordinary = if stat.is_dir {
+        NodeKind::Directory
+    } else {
+        NodeKind::File
+    };
+    if stat.file_attributes & crate::write::FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Ok(ordinary);
+    }
+    let reparse = read::read_attribute_value_if_present(io, record, AttrType::ReparsePoint, None)?;
+    let tag = reparse
+        .as_deref()
+        .and_then(|value| value.get(..4))
+        .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+    Ok(match tag {
+        Some(reparse_tag::SYMLINK) | Some(reparse_tag::MOUNT_POINT) => NodeKind::Symlink,
+        _ => NodeKind::Special,
+    })
+}
+
 /// One `$DATA` stream of a file or directory.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2021,22 +2049,17 @@ impl<D: BlockRead> FileAPI for NtfsVolume<D> {
             if entry.name == "." || entry.name == ".." || entry.record_number < FIRST_USER_RECORD {
                 continue;
             }
-            let (sequence, stat) = self.read_io(|io| {
+            let (sequence, stat, kind) = self.read_io(|io| {
                 let (_, record) = mft_io::read_mft_record_io(io, entry.record_number)?;
-                Ok((
-                    mft_io::record_sequence(&record),
-                    read::read_stat(io, entry.record_number)?,
-                ))
+                let stat = read::read_stat(io, entry.record_number)?;
+                let kind = classify_node(io, entry.record_number, &stat)?;
+                Ok((mft_io::record_sequence(&record), stat, kind))
             })?;
             out.push(DirEntry {
                 bytes: entry.name.clone().into_bytes(),
                 name: entry.name,
                 lossy: false,
-                kind: if stat.is_dir {
-                    NodeKind::Directory
-                } else {
-                    NodeKind::File
-                },
+                kind,
                 size: if stat.is_dir { 0 } else { stat.size },
                 node: NtfsNode {
                     record: entry.record_number,
@@ -2049,15 +2072,12 @@ impl<D: BlockRead> FileAPI for NtfsVolume<D> {
 
     fn metadata(&self, node: &NtfsNode) -> Result<Metadata, LayerError> {
         self.require_files()?;
-        let stat = self.stat(node)?;
-        let mut metadata = Metadata::new(
-            if stat.is_dir {
-                NodeKind::Directory
-            } else {
-                NodeKind::File
-            },
-            if stat.is_dir { 0 } else { stat.size },
-        );
+        let (stat, kind) = self.read_io(|io| {
+            let stat = read::read_stat(io, node.record)?;
+            let kind = classify_node(io, node.record, &stat)?;
+            Ok((stat, kind))
+        })?;
+        let mut metadata = Metadata::new(kind, if stat.is_dir { 0 } else { stat.size });
         metadata.created = timestamp(stat.created_nt);
         metadata.modified = timestamp(stat.modified_nt);
         metadata.accessed = timestamp(stat.accessed_nt);
@@ -2086,6 +2106,35 @@ impl<D: BlockRead> FileAPI for NtfsVolume<D> {
         })?;
         output[..bytes.len()].copy_from_slice(&bytes);
         Ok(bytes.len())
+    }
+
+    /// A symlink's or a mount point's target, decoded as the C `readlink`
+    /// does: the link's print name (or a mount point's substitute name), its
+    /// `\??\` NT prefix removed and a relative link's `\` turned into `/`.
+    fn read_link(&self, link: &NtfsNode) -> Result<Vec<u8>, LayerError> {
+        self.require_files()?;
+        let reparse = self.read_io(|io| {
+            read::read_attribute_value_if_present(io, link.record, AttrType::ReparsePoint, None)
+        })?;
+        let Some(value) = reparse else {
+            return Err(ApiError::Unsupported("reading a link that is not a symlink").into());
+        };
+        let tag = value
+            .get(..4)
+            .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+        if !matches!(
+            tag,
+            Some(reparse_tag::SYMLINK) | Some(reparse_tag::MOUNT_POINT)
+        ) {
+            return Err(ApiError::Unsupported("reading a link that is not a symlink").into());
+        }
+        let target = crate::reparse_link_target(&value).ok_or_else(|| {
+            NtfsError::io(format!(
+                "record {} has a link reparse point with no usable target",
+                link.record
+            ))
+        })?;
+        Ok(target.into_bytes())
     }
 
     /// NTFS compares names case-insensitively.
