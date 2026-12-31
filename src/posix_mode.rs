@@ -350,16 +350,19 @@ fn descriptor_permissions(
     let owner_token = Token {
         user: owner,
         groups: vec![(everyone.clone(), SE_GROUP_ENABLED)],
+        mandatory_policy: crate::access_check::TOKEN_MANDATORY_POLICY_OFF,
         privileges: Privileges::default(),
     };
     let group_token = Token {
         user: group,
         groups: vec![(everyone.clone(), SE_GROUP_ENABLED)],
+        mandatory_policy: crate::access_check::TOKEN_MANDATORY_POLICY_OFF,
         privileges: Privileges::default(),
     };
     let other_token = Token {
         user: everyone.clone(),
         groups: Vec::new(),
+        mandatory_policy: crate::access_check::TOKEN_MANDATORY_POLICY_OFF,
         privileges: Privileges::default(),
     };
     let mut perms = 0u16;

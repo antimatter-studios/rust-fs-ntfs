@@ -105,6 +105,7 @@ fn token_for_user(user: Vec<u8>) -> Token {
     Token {
         user,
         groups: vec![(everyone_sid(), SE_GROUP_ENABLED)],
+        mandatory_policy: fs_ntfs::access_check::TOKEN_MANDATORY_POLICY_OFF,
         privileges: Privileges::default(),
     }
 }
@@ -361,6 +362,7 @@ fn an_explicit_unix_mode_is_enforced_with_the_native_dacl() {
                 (mapped_group(), SE_GROUP_ENABLED),
                 (everyone_sid(), SE_GROUP_ENABLED),
             ],
+            mandatory_policy: fs_ntfs::access_check::TOKEN_MANDATORY_POLICY_OFF,
             privileges: Privileges::default(),
         });
     let other = AccessConfig::default()

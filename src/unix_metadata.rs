@@ -223,6 +223,7 @@ pub fn token_for(
     Ok(Token {
         user,
         groups,
+        mandatory_policy: crate::access_check::TOKEN_MANDATORY_POLICY_OFF,
         privileges: crate::access_check::Privileges::default(),
     })
 }
