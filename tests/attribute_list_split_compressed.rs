@@ -16,10 +16,13 @@
 use crate::common;
 use crate::common::fragment_free_space;
 
+use fs_core::layers::{CandidateState, OpenVolume, PrimitiveAPI, WalkEnd};
+use fs_core::FileDevice;
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::{BlockIo, PathIo};
+use fs_ntfs::layers::NtfsVolume;
 use fs_ntfs::mkfs::format_filesystem;
-use fs_ntfs::{data_runs, mft_io, read, write};
+use fs_ntfs::{attr_resize, bitmap, data_runs, mft_io, read, record_build, write};
 use std::fs::File;
 use std::path::Path;
 
@@ -211,6 +214,103 @@ fn lcn_of(extents: &[Extent], vcn: u64) -> u64 {
         .find(|e| (e.lowest_vcn..=e.highest_vcn).contains(&vcn))
         .expect("an extent maps the VCN");
     data_runs::vcn_to_lcn(&extent.runs, vcn - extent.lowest_vcn).expect("the VCN is allocated")
+}
+
+/// A salvage walk crosses a compression unit whose clusters are not
+/// contiguous (#1588, #1504): the Windows-built `/packed/list.bin` splits
+/// unit 143's allocated clusters over two disk ranges and leaves nine
+/// clusters sparse. This writes the same shape deterministically: seven
+/// stored clusters over a one-cluster run and a six-cluster run separated
+/// by free space, then nine sparse clusters. The first raw LZNT1 chunk
+/// crosses the physical gap between the two runs. Built by hand from the
+/// format, not by this crate's codec.
+#[test]
+fn salvage_rebuilds_an_lznt1_unit_split_across_noncontiguous_runs() {
+    let img = common::temp_image_path("salvage_split_lznt1");
+    File::create(&img).unwrap().set_len(VOL_SIZE).unwrap();
+    let mut io = PathIo::open_rw(Path::new(&img)).unwrap();
+    format_filesystem(&mut io, VOL_SIZE, CLUSTER, RECORD_SIZE, None, Some(1)).unwrap();
+    let rec = write::create_file_io(&mut io, "/", "split.bin").unwrap();
+
+    // One LZNT1 unit stored in 7 clusters as 2 + 5 allocated clusters
+    // with a gap between the runs, then 9 sparse clusters. Two raw
+    // chunks are 4098 bytes each, so the second crosses the physical gap
+    // between the second and third clusters.
+    let cluster = CLUSTER as usize;
+    let mut expected = pattern(2 * cluster);
+    let mut stored = 0x3FFFu16.to_le_bytes().to_vec();
+    stored.extend_from_slice(&expected[..cluster]);
+    stored.extend_from_slice(&0x3FFFu16.to_le_bytes());
+    stored.extend_from_slice(&expected[cluster..]);
+    let fill = 0x5A;
+    stored.extend_from_slice(&lznt1_unit_of(fill)[12..]);
+    stored.resize(7 * cluster, 0);
+    expected.resize(UNIT_BYTES, fill);
+
+    let bm = bitmap::locate_bitmap_io(&mut io).unwrap();
+    let low = bitmap::find_free_run_io(&mut io, &bm, 10, 0)
+        .unwrap()
+        .unwrap();
+    let high = low + 7;
+    for (lcn, bytes, clusters) in [
+        (high, &stored[..2 * cluster], 2),
+        (low, &stored[2 * cluster..], 5),
+    ] {
+        bitmap::allocate_io(&mut io, &bm, lcn, clusters).unwrap();
+        io.write_all_at(lcn * u64::from(CLUSTER), bytes).unwrap();
+    }
+
+    let pairs = data_runs::encode_runs(&[
+        data_runs::DataRun {
+            starting_vcn: 0,
+            length: 2,
+            lcn: Some(high),
+        },
+        data_runs::DataRun {
+            starting_vcn: 2,
+            length: 5,
+            lcn: Some(low),
+        },
+        data_runs::DataRun {
+            starting_vcn: 7,
+            length: UNIT_CLUSTERS - 7,
+            lcn: None,
+        },
+    ])
+    .unwrap();
+    mft_io::update_mft_record_io(&mut io, rec, |record| {
+        let loc = attr_io::find_attribute(record, AttrType::Data, None).unwrap();
+        let mut data = record_build::build_sparse_nonresident_data_attribute_with_unit(
+            None,
+            loc.attribute_id,
+            UNIT_BYTES as u64,
+            UNIT_BYTES as u64,
+            7 * u64::from(CLUSTER),
+            UNIT_BYTES as u64,
+            UNIT_CLUSTERS as i64 - 1,
+            &pairs,
+            UNIT_EXP,
+        )?;
+        data[ATTR_FLAGS..ATTR_FLAGS + 2].copy_from_slice(&ATTR_FLAG_COMPRESSED.to_le_bytes());
+        attr_resize::replace_attribute(record, loc.attr_offset, &data)
+    })
+    .unwrap();
+    <PathIo as BlockIo>::sync(&mut io).unwrap();
+    drop(io);
+
+    let volume = NtfsVolume::open(FileDevice::open(&img).unwrap()).unwrap();
+    let salvage = volume.salvage().unwrap();
+    let candidates = salvage.all_candidates().unwrap();
+    let candidate = candidates
+        .iter()
+        .find(|c| c.detail.record == rec && c.state == CandidateState::Live)
+        .expect("live candidate for /split.bin");
+    let walk = salvage.walk_extents_with_ranges(candidate).unwrap();
+    assert_eq!(walk.end, WalkEnd::Complete, "/split.bin");
+    let mut rebuilt = Vec::new();
+    let report = salvage.materialize(&walk.plan(), &mut rebuilt).unwrap();
+    assert!(report.ranges.iter().all(|range| range.readable));
+    assert!(rebuilt == expected, "/split.bin differs from the original");
 }
 
 /// A compressed stream whose run list `$ATTRIBUTE_LIST` splits across
