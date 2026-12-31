@@ -1,7 +1,7 @@
 ### Breaking
 
-The next release is **0.13.0**, not 0.12.1: `access_check` has new public API that
-breaks code written against 0.12.0, and `chore check:semver` refuses the change
+The next release is **0.15.0**, not 0.14.1: `access_check` has new public API that
+breaks code written against 0.14.0, and `chore check:semver` refuses the change
 otherwise.
 
 - **`access_check::Token` has a new public field, `mandatory_policy`** (#1586).
