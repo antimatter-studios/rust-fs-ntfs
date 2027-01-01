@@ -391,6 +391,80 @@ pub fn set_security_id_io<T: BlockIo + ?Sized>(
     })
 }
 
+/// Point the file's security id at `security_id` and, when its owner or group
+/// changed, clear the set-ID bits from its explicit `$LXMOD` as Linux does,
+/// in one update of the base record when its `$EA` is resident and unlisted.
+/// Returns whether `$LXMOD` changed; a file without `$LXMOD` gains none.
+pub(crate) fn set_security_id_stripping_set_id_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    file_path: &str,
+    security_id: u32,
+) -> Result<bool, Error> {
+    let rec = resolve_path_to_record_number_io(io, file_path)?;
+    refuse_metafile_io(io, rec, &format!("set_security_id {file_path}"))?;
+    let (_, record) = read_mft_record_io(io, rec)?;
+    si_security_id_offset(&record)?;
+    if !security_id_is_defined_io(io, security_id)? {
+        return Err(Error::invalid(format!(
+            "security id {security_id:#x} names no descriptor in $Secure:$SII"
+        )));
+    }
+    let listed = attr_io::find_attribute(&record, AttrType::AttributeList, None).is_some();
+    let nonresident = attr_io::find_attribute(&record, AttrType::ExtendedAttribute, None)
+        .is_some_and(|loc| !loc.is_resident);
+    if !listed && !nonresident {
+        let changed = std::cell::Cell::new(false);
+        update_mft_record_io(io, rec, |record| {
+            let off = si_security_id_offset(record)?;
+            record[off..off + 4].copy_from_slice(&security_id.to_le_bytes());
+            let mut eas = crate::ea_io::read_from_record(record)?;
+            if strip_set_id_in_eas(&mut eas)? {
+                commit_eas(record, &eas)?;
+                changed.set(true);
+            }
+            Ok(())
+        })?;
+        return Ok(changed.get());
+    }
+    let changed = strip_set_id_record_io(io, rec)?;
+    set_security_id_io(io, file_path, security_id)?;
+    Ok(changed)
+}
+
+/// Clear the set-ID bits in the resident `$EA` list `eas`; true when the
+/// explicit `$LXMOD` changed. A malformed `$LXMOD` is refused unchanged.
+fn strip_set_id_in_eas(eas: &mut Vec<crate::ea_io::Ea>) -> Result<bool, Error> {
+    let meta = crate::unix_metadata::from_eas(eas)?;
+    let Some(mode) = meta.mode else {
+        return Ok(false);
+    };
+    let stripped = crate::unix_metadata::strip_set_id(mode);
+    if stripped == mode {
+        return Ok(false);
+    }
+    crate::unix_metadata::apply(
+        &crate::unix_metadata::UnixMetadata {
+            mode: Some(stripped),
+            ..meta
+        },
+        eas,
+    );
+    Ok(true)
+}
+
+/// [`strip_set_id_in_eas`] for a record whose `$EA` may be listed or
+/// non-resident; the general EA update.
+fn strip_set_id_record_io<T: BlockIo + ?Sized>(io: &mut T, rec: u64) -> Result<bool, Error> {
+    let changed = std::cell::Cell::new(false);
+    change_eas_io(io, rec, |eas| {
+        if strip_set_id_in_eas(eas)? {
+            changed.set(true);
+        }
+        Ok(())
+    })?;
+    Ok(changed.get())
+}
+
 /// Where `record`'s `$STANDARD_INFORMATION` holds its security id, or an
 /// error when it is the NTFS 1.x form that has none.
 fn si_security_id_offset(record: &[u8]) -> Result<usize, Error> {

@@ -85,6 +85,19 @@ pub fn from_eas(eas: &[Ea]) -> Result<UnixMetadata, Error> {
     Ok(out)
 }
 
+/// The explicit mode after an ownership change, as Linux applies it on
+/// `chown`/`chgrp`: set-user-ID is always cleared, and set-group-ID is
+/// cleared only when group execute is set (otherwise set-group-ID is
+/// mandatory locking, which Linux keeps).
+pub(crate) fn strip_set_id(mode: u32) -> u32 {
+    let clear = if mode & 0o0010 != 0 {
+        0o4000 | 0o2000
+    } else {
+        0o4000
+    };
+    mode & !clear
+}
+
 /// The mode to store for a file of the given kind.
 ///
 /// Permission bits alone take the file's type. Type bits must name the

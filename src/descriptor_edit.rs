@@ -234,13 +234,19 @@ pub fn write_io<T: BlockIo + ?Sized>(
             "{file_path}: $STANDARD_INFORMATION too small for security_id"
         ))));
     }
-    let owner_of = |bytes: &[u8]| {
-        SecurityDescriptor::parse(bytes)
-            .ok()
-            .and_then(|sd| sd.owner.map(|sid| sid.as_bytes().to_vec()))
+    let identity_of = |bytes: &[u8]| {
+        SecurityDescriptor::parse(bytes).ok().map(|sd| {
+            (
+                sd.owner.map(|sid| sid.as_bytes().to_vec()),
+                sd.group.map(|sid| sid.as_bytes().to_vec()),
+            )
+        })
     };
-    let old_owner = owner_of(&current);
-    let new_owner = owner_of(after);
+    let old_identity = identity_of(&current);
+    let new_identity = identity_of(after);
+    let old_owner = old_identity.as_ref().and_then(|(owner, _)| owner.clone());
+    let new_owner = new_identity.as_ref().and_then(|(owner, _)| owner.clone());
+    let ownership_changed = old_identity != new_identity;
     let quota_change = match &new_owner {
         Some(new) if old_owner.as_deref() != Some(new.as_slice()) => {
             crate::write::plan_quota_owner_change_io(io, file_path, new)
@@ -249,7 +255,12 @@ pub fn write_io<T: BlockIo + ?Sized>(
         _ => None,
     };
     let id = crate::sds::add_io(io, after).map_err(VolumeEditError::Io)?;
-    crate::write::set_security_id_io(io, file_path, id).map_err(VolumeEditError::Io)?;
+    if ownership_changed {
+        crate::write::set_security_id_stripping_set_id_io(io, file_path, id)
+            .map_err(VolumeEditError::Io)?;
+    } else {
+        crate::write::set_security_id_io(io, file_path, id).map_err(VolumeEditError::Io)?;
+    }
     if let (Some(change), Some(new)) = (quota_change, new_owner) {
         crate::write::apply_quota_owner_change_io(io, change, &new).map_err(VolumeEditError::Io)?;
     }
