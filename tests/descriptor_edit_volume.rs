@@ -19,6 +19,7 @@ use fs_ntfs::descriptor_edit::{
 };
 use fs_ntfs::mkfs::format_filesystem;
 use fs_ntfs::security_descriptor::SecurityDescriptor;
+use fs_ntfs::unix_metadata::UnixMetadata;
 use fs_ntfs::{read, sds, write};
 use std::fs::File;
 use std::path::Path;
@@ -179,6 +180,89 @@ fn an_edited_descriptor_is_written_through_secure_and_survives_reopen() {
         "the AccessCheck decision survives a close/reopen"
     );
     assert_eq!(data_contents(&mut io, "/f"), b"kept");
+}
+
+/// Changing the owner or group clears the file's set-user-ID bit and a
+/// group-executable set-group-ID bit from its explicit `$LXMOD`, as Linux
+/// does on chown/chgrp, while a DACL edit leaves them and a file without
+/// `$LXMOD` gains none.
+#[test]
+fn an_ownership_change_strips_set_id_bits_from_the_explicit_mode() {
+    let (_img, mut io) = fresh_volume("set_id_strip");
+    write::set_unix_metadata_io(
+        &mut io,
+        "/f",
+        &UnixMetadata {
+            uid: Some(1000),
+            gid: Some(100),
+            mode: Some(0o7755),
+        },
+    )
+    .expect("set explicit mode");
+    assert_eq!(
+        write::read_unix_metadata_io(&mut io, "/f")
+            .expect("read unix metadata")
+            .mode,
+        Some(0o107_755),
+        "precondition: set-user-ID, set-group-ID and sticky are stored"
+    );
+    // A DACL edit changes neither owner nor group, so it strips nothing.
+    let acl = [Edit::SetDaclProtected(true)];
+    let plan = plan_io(&mut io, "/f", &acl).expect("plan DACL edit");
+    write_io(&mut io, "/f", &plan).expect("write DACL edit");
+    assert_eq!(
+        write::read_unix_metadata_io(&mut io, "/f")
+            .expect("read unix metadata")
+            .mode,
+        Some(0o107_755),
+        "a DACL edit leaves the set-ID bits alone"
+    );
+    // An owner change clears set-user-ID and the group-executable
+    // set-group-ID bit, keeping the sticky bit and the permission bits.
+    let owner = [Edit::SetOwner(SYSTEM.to_vec())];
+    let plan = plan_io(&mut io, "/f", &owner).expect("plan owner edit");
+    write_io(&mut io, "/f", &plan).expect("write owner edit");
+    assert_eq!(
+        write::read_unix_metadata_io(&mut io, "/f")
+            .expect("read unix metadata")
+            .mode,
+        Some(0o101_755),
+        "an owner change clears set-user-ID and the executable set-group-ID bit, not sticky"
+    );
+    // A group change does the same; set-group-ID without group execute is
+    // mandatory locking on Linux and stays set.
+    write::set_unix_metadata_io(
+        &mut io,
+        "/f",
+        &UnixMetadata {
+            uid: Some(1000),
+            gid: Some(100),
+            mode: Some(0o2755),
+        },
+    )
+    .expect("set non-group-executable set-group-ID mode");
+    let group = [Edit::SetGroup(EVERYONE.to_vec())];
+    let plan = plan_io(&mut io, "/f", &group).expect("plan group edit");
+    write_io(&mut io, "/f", &plan).expect("write group edit");
+    assert_eq!(
+        write::read_unix_metadata_io(&mut io, "/f")
+            .expect("read unix metadata")
+            .mode,
+        Some(0o100_755),
+        "a group change clears set-user-ID but keeps non-group-executable set-group-ID"
+    );
+
+    write::create_file_io(&mut io, "/", "plain").expect("create /plain");
+    let plan = plan_io(&mut io, "/plain", &[Edit::SetOwner(SYSTEM.to_vec())])
+        .expect("plan plain owner edit");
+    write_io(&mut io, "/plain", &plan).expect("write plain owner edit");
+    assert!(
+        write::read_unix_metadata_io(&mut io, "/plain")
+            .expect("read plain metadata")
+            .mode
+            .is_none(),
+        "an owner change invents no $LXMOD on a file that has none"
+    );
 }
 
 /// A preview is written only when the file's descriptor is still the one it
