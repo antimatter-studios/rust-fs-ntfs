@@ -945,3 +945,66 @@ fn a_listed_files_charge_follows_a_stream_in_its_extension_record() {
         );
     }
 }
+
+/// Moving a charged file to an owner new to a spilled `$Q` inserts the new
+/// owner's `$O` entry and its `$Q` record where the spilled index keeps
+/// them, moves the file's charge, and leaves the quota accounting clean.
+#[test]
+fn an_owner_change_updates_q_when_its_root_is_in_an_extension_record() {
+    let img = unpack(SPILLED, "spilled_owner_change");
+    let path = charged_files(&img, SPILLED).swap_remove(0);
+    let vol = Vol::read(&img);
+    let rec = record_of(&img, &path);
+    let (old_owner, qc) = charge(&vol.record(rec).unwrap());
+    assert!(
+        old_owner != 0 && qc != 0,
+        "{path} is not charged to an owner"
+    );
+    let quota = vol.quota_record();
+    assert!(
+        !attrs(&quota)
+            .iter()
+            .any(|a| a.ty == INDEX_ROOT && a.name == "$Q"),
+        "$Quota holds $Q's root in its base record; this fixture does not prove spilled $Q"
+    );
+    // S-1-5-21-1586-3-3-4242, a SID this volume's $O does not hold.
+    let new_sid = vec![1u8, 1, 0, 0, 0, 0, 0, 5, 21, 0, 0, 99];
+
+    let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
+    let plan = fs_ntfs::descriptor_edit::plan_io(
+        &mut io,
+        &path,
+        &[fs_ntfs::descriptor_edit::Edit::SetOwner(new_sid)],
+    )
+    .unwrap_or_else(|e| panic!("plan owner edit on {path}: {e:?}"));
+    fs_ntfs::descriptor_edit::write_io(&mut io, &path, &plan)
+        .unwrap_or_else(|e| panic!("write owner edit on {path}: {e:?}"));
+    drop(io);
+
+    let vol = Vol::read(&img);
+    let (owner, qc_after) = charge(&vol.record(rec).unwrap());
+    assert_ne!(
+        owner, old_owner,
+        "the file's recorded owner id did not follow its new owner SID"
+    );
+    assert_eq!(qc_after, qc, "the owner change changed the file's charge");
+
+    let mut io = PathIo::open_rw(Path::new(&img)).unwrap();
+    let findings: Vec<_> = fs_ntfs::fsck::check_io(&mut io)
+        .expect("check_io")
+        .findings
+        .into_iter()
+        .filter(|f| {
+            matches!(
+                f,
+                fs_ntfs::fsck::CheckFinding::QuotaUsageDrift { .. }
+                    | fs_ntfs::fsck::CheckFinding::QuotaUnreadable { .. }
+                    | fs_ntfs::fsck::CheckFinding::QuotaChargeDrift { .. }
+            )
+        })
+        .collect();
+    assert!(
+        findings.is_empty(),
+        "owner change on {path} left quota accounting drifted: {findings:?}"
+    );
+}
