@@ -656,6 +656,127 @@ fn configured_delete_enforces_the_explicit_unix_mode_with_the_native_dacl() {
 }
 
 #[test]
+fn configured_delete_respects_a_sticky_parent_directory() {
+    let img = volume("sticky_delete");
+    let root_user = sid(&[21, 1, 2, 3, 1], 5);
+    let root_group = sid(&[21, 1, 2, 3, 2], 5);
+    let mapping = SidMapping::new()
+        .with_user(0, root_user)
+        .with_group(0, root_group)
+        .with_user(1000, mapped_user())
+        .with_group(100, mapped_group())
+        .with_user(1001, other_user());
+    let dir_owner = AccessConfig::default()
+        .with_mapping(mapping.clone())
+        .with_token(token_for_user(mapped_user()));
+    let other = AccessConfig::default()
+        .with_mapping(mapping)
+        .with_token(token_for_user(other_user()));
+    let delete_sd = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(0, 0, FILE_GENERIC_READ | DELETE, &everyone_sid())],
+    );
+    {
+        let mut io = PathIo::open_rw(Path::new(&img)).expect("open");
+        write::mkdir_io(&mut io, "/", "sticky").expect("mkdir /sticky");
+        write::create_file_io(&mut io, "/sticky", "victim").expect("create victim");
+        write::set_unix_metadata_io(
+            &mut io,
+            "/sticky",
+            &UnixMetadata {
+                uid: Some(1000),
+                gid: Some(100),
+                mode: Some(0o041_777),
+            },
+        )
+        .expect("sticky world-writable /sticky owned by uid 1000");
+        write::set_unix_metadata_io(
+            &mut io,
+            "/sticky/victim",
+            &UnixMetadata {
+                uid: Some(1000),
+                gid: None,
+                mode: None,
+            },
+        )
+        .expect("victim owned by uid 1000");
+    }
+    attach_descriptor(&img, "/sticky/victim", &delete_sd);
+    let fs = Filesystem::mount(&img).unwrap();
+    assert_eq!(
+        fs.unlink_with("/sticky/victim", &other)
+            .unwrap_err()
+            .kind(),
+        Kind::Refused,
+        "in a sticky directory a caller who owns neither the directory nor the entry cannot unlink it"
+    );
+    assert!(
+        fs.stat("/sticky/victim").is_ok(),
+        "a refused sticky unlink leaves the entry in place"
+    );
+    assert_eq!(
+        fs.rename_with("/sticky/victim", "renamed", &other)
+            .unwrap_err()
+            .kind(),
+        Kind::Refused,
+        "the sticky directory rule also refuses a rename by a caller who owns neither"
+    );
+    assert!(
+        fs.stat("/sticky/victim").is_ok() && fs.stat("/sticky/renamed").is_err(),
+        "a refused sticky rename leaves /sticky/victim under its old name"
+    );
+    fs.unlink_with("/sticky/victim", &dir_owner)
+        .expect("the sticky directory's owner may unlink any entry in it");
+
+    {
+        let mut io = PathIo::open_rw(Path::new(&img)).expect("open");
+        write::create_file_io(&mut io, "/sticky", "victim").expect("recreate victim");
+        write::set_unix_metadata_io(
+            &mut io,
+            "/sticky/victim",
+            &UnixMetadata {
+                uid: Some(1001),
+                gid: None,
+                mode: None,
+            },
+        )
+        .expect("victim owned by uid 1001");
+    }
+    attach_descriptor(&img, "/sticky/victim", &delete_sd);
+    fs.unlink_with("/sticky/victim", &other)
+        .expect("the sticky entry's own owner may unlink it");
+
+    {
+        let mut io = PathIo::open_rw(Path::new(&img)).expect("open");
+        write::create_file_io(&mut io, "/sticky", "victim").expect("recreate victim");
+        write::set_unix_metadata_io(
+            &mut io,
+            "/sticky/victim",
+            &UnixMetadata {
+                uid: Some(1000),
+                gid: None,
+                mode: None,
+            },
+        )
+        .expect("victim owned by uid 1000");
+        write::set_unix_metadata_io(
+            &mut io,
+            "/sticky",
+            &UnixMetadata {
+                uid: None,
+                gid: None,
+                mode: Some(0o040_777),
+            },
+        )
+        .expect("clear the sticky bit");
+    }
+    attach_descriptor(&img, "/sticky/victim", &delete_sd);
+    fs.unlink_with("/sticky/victim", &other)
+        .expect("without the sticky bit the parent's write and execute bits suffice");
+}
+
+#[test]
 fn configured_create_enforces_the_explicit_unix_mode_with_the_native_dacl() {
     let img = volume("create_mode_together");
     let root_user = sid(&[21, 1, 2, 3, 1], 5);
