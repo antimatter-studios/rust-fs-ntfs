@@ -731,7 +731,42 @@ impl Filesystem {
             crate::posix_mode::FILE_WRITE_DATA,
             crate::posix_mode::CLASS_WRITE,
         )?;
-        write::write_file_contents(&self.image, path, data).map_err(Error::from)
+        let written = write::write_file_contents(&self.image, path, data).map_err(Error::from)?;
+        self.strip_set_id_after_configured_data_write(path, config)?;
+        Ok(written)
+    }
+
+    /// Clear a file's explicit `$LXMOD` set-ID bits after a configured data
+    /// write, as Linux's write path does without `CAP_FSETID`: set-user-ID
+    /// always clears, set-group-ID clears only when group execute is set
+    /// (otherwise it is mandatory locking), and sticky and permission bits
+    /// stay. A file without `$LXMOD` gains none and the unconfigured path
+    /// leaves the mode alone.
+    fn strip_set_id_after_configured_data_write(
+        &self,
+        path: &str,
+        config: &AccessConfig,
+    ) -> Result<(), Error> {
+        if config.token.is_none() {
+            return Ok(());
+        }
+        let meta = write::read_unix_metadata(&self.image, path).map_err(Error::from)?;
+        let Some(mode) = meta.mode else {
+            return Ok(());
+        };
+        let stripped = crate::unix_metadata::strip_set_id(mode);
+        if stripped == mode {
+            return Ok(());
+        }
+        write::set_unix_metadata(
+            &self.image,
+            path,
+            &crate::unix_metadata::UnixMetadata {
+                mode: Some(stripped),
+                ..crate::unix_metadata::UnixMetadata::default()
+            },
+        )
+        .map_err(Error::from)
     }
 
     /// Enforce `config` on an existing file's `$DATA` write: a supplied token
@@ -796,7 +831,8 @@ impl Filesystem {
                 )?;
             }
         }
-        write::write_named_stream(&self.image, path, stream_name, data).map_err(Error::from)
+        write::write_named_stream(&self.image, path, stream_name, data).map_err(Error::from)?;
+        self.strip_set_id_after_configured_data_write(path, config)
     }
 
     pub fn delete_named_stream(&self, path: &str, stream_name: &str) -> Result<(), Error> {
