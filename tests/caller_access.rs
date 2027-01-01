@@ -1511,3 +1511,89 @@ fn configured_data_writes_strip_set_id_bits_from_the_explicit_mode() {
         "a file without $LXMOD gains none"
     );
 }
+
+#[test]
+fn configured_truncate_strips_set_id_bits_from_the_explicit_mode() {
+    let img = volume("truncate_strips_set_id");
+    {
+        let mut io = PathIo::open_rw(Path::new(&img)).expect("open");
+        write::set_unix_metadata_io(
+            &mut io,
+            "/file",
+            &UnixMetadata {
+                uid: Some(1000),
+                gid: Some(100),
+                mode: Some(0o106_777),
+            },
+        )
+        .expect("set set-ID mode");
+    }
+    let write_ace = ace(
+        0,
+        0,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+        &everyone_sid(),
+    );
+    let sd = descriptor(&descriptor_owner(), &descriptor_group(), &[write_ace]);
+    attach_descriptor(&img, "/file", &sd);
+
+    let mapping = SidMapping::new()
+        .with_user(1000, mapped_user())
+        .with_group(100, mapped_group());
+    let owner = AccessConfig::default()
+        .with_mapping(mapping.clone())
+        .with_token(token_for_user(mapped_user()));
+    let other = AccessConfig::default()
+        .with_mapping(mapping)
+        .with_token(token_for_user(other_user()));
+    let fs = Filesystem::mount(&img).unwrap();
+    let mode = |img: &str| {
+        write::read_unix_metadata(Path::new(img), "/file")
+            .expect("read unix metadata")
+            .mode
+    };
+
+    fs.truncate_with("/file", 4, &other)
+        .expect("the other class' write bit and the native DACL both allow the truncate");
+    assert_eq!(
+        mode(&img),
+        Some(0o100_777),
+        "a non-owner's truncate clears set-user-ID and group-executable set-group-ID, as Linux does without CAP_FSETID"
+    );
+
+    write::set_unix_metadata(
+        Path::new(&img),
+        "/file",
+        &UnixMetadata {
+            uid: None,
+            gid: None,
+            mode: Some(0o107_646),
+        },
+    )
+    .expect("set sticky, non-group-executable set-group-ID mode");
+    fs.truncate_with("/file", 2, &owner)
+        .expect("the owner's truncate is allowed");
+    assert_eq!(
+        mode(&img),
+        Some(0o103_646),
+        "the sticky bit and a non-group-executable set-group-ID stay; set-user-ID clears"
+    );
+
+    write::set_unix_metadata(
+        Path::new(&img),
+        "/file",
+        &UnixMetadata {
+            uid: None,
+            gid: None,
+            mode: Some(0o106_777),
+        },
+    )
+    .expect("restore set-ID mode");
+    fs.truncate("/file", 1)
+        .expect("the unconfigured truncate path is allowed");
+    assert_eq!(
+        mode(&img),
+        Some(0o106_777),
+        "without a configured caller the default path leaves the explicit mode alone"
+    );
+}
