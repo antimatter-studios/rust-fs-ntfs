@@ -444,7 +444,9 @@ impl Filesystem {
         config: &AccessConfig,
     ) -> Result<u64, Error> {
         self.authorize_create(parent, config, crate::posix_mode::FILE_ADD_FILE)?;
-        write::create_file(&self.image, parent, basename).map_err(Error::from)
+        let rec = write::create_file(&self.image, parent, basename).map_err(Error::from)?;
+        self.inherit_setgid_group_after_configured_create(parent, basename, config)?;
+        Ok(rec)
     }
 
     pub fn mkdir(&self, parent: &str, basename: &str) -> Result<u64, Error> {
@@ -464,7 +466,41 @@ impl Filesystem {
         config: &AccessConfig,
     ) -> Result<u64, Error> {
         self.authorize_create(parent, config, crate::posix_mode::FILE_ADD_SUBDIRECTORY)?;
-        write::mkdir(&self.image, parent, basename).map_err(Error::from)
+        let rec = write::mkdir(&self.image, parent, basename).map_err(Error::from)?;
+        self.inherit_setgid_group_after_configured_create(parent, basename, config)?;
+        Ok(rec)
+    }
+
+    /// Give a child created through a configured create the parent directory's
+    /// group when the parent's explicit `$LXMOD` has set-group-ID, as Linux
+    /// does. A parent without `$LXMOD`, without the set-group-ID bit or
+    /// without `$LXGID` leaves the child's metadata alone, and the
+    /// unconfigured create paths do not touch it.
+    fn inherit_setgid_group_after_configured_create(
+        &self,
+        parent: &str,
+        basename: &str,
+        config: &AccessConfig,
+    ) -> Result<(), Error> {
+        if config.token.is_none() {
+            return Ok(());
+        }
+        let meta = write::read_unix_metadata(&self.image, parent).map_err(Error::from)?;
+        if meta.mode.is_none_or(|mode| mode & 0o2000 == 0) {
+            return Ok(());
+        }
+        let Some(gid) = meta.gid else {
+            return Ok(());
+        };
+        write::set_unix_metadata(
+            &self.image,
+            &child_path_of(parent, basename),
+            &UnixMetadata {
+                gid: Some(gid),
+                ..UnixMetadata::default()
+            },
+        )
+        .map_err(Error::from)
     }
 
     /// Enforce `config` on creating an entry in `parent`: a supplied token
@@ -1033,6 +1069,16 @@ fn parent_path_of(path: &str) -> String {
     match p.rfind('/') {
         Some(0) | None => "/".to_string(),
         Some(i) => p[..i].to_string(),
+    }
+}
+
+/// The path of `basename` inside `parent`, as NTFS paths are spelled here.
+fn child_path_of(parent: &str, basename: &str) -> String {
+    let p = parent.trim_end_matches('/');
+    if p.is_empty() {
+        format!("/{basename}")
+    } else {
+        format!("{p}/{basename}")
     }
 }
 
