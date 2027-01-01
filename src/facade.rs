@@ -746,7 +746,9 @@ impl Filesystem {
             crate::posix_mode::FILE_WRITE_DATA,
             crate::posix_mode::CLASS_WRITE,
         )?;
-        write::truncate(&self.image, path, new_size).map_err(Error::from)
+        let truncated = write::truncate(&self.image, path, new_size).map_err(Error::from)?;
+        self.strip_set_id_after_configured_data_write(path, config)?;
+        Ok(truncated)
     }
 
     pub fn grow(&self, path: &str, new_size: u64) -> Result<u64, Error> {
