@@ -42,3 +42,5 @@ otherwise.
 - **A mounted child inherits its parent's inheritable ACEs** (#1586). `write::create_file_io` and `write::mkdir_io` derive a new file's or directory's descriptor with `access_check::created_descriptor` when the parent has inheritable DACL or SACL ACEs, add it through `sds::add_io` and point the new record's security id at it; a parent with nothing inheritable keeps its validated security id.
 
 - **A new owner's quota entry records when it was created** (#1586). `write::quota_charge_for_create_io` and `write::plan_quota_owner_change_io` stamp a new owner's `$Q` entry with the current NT time in its change time, as Windows does when its create or owner change adds the `$O`/`$Q` mapping.
+
+- **Deletion refuses a drifted per-file quota charge** (#1586). `write::unlink_io` and `write::rmdir_io` compare a record's recorded `$STANDARD_INFORMATION` charge with what its streams cost before refunding `$Q`; a charge that drifted, even inside an unchanged owner total, refuses deletion and leaves the volume unchanged.

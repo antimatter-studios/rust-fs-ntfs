@@ -4946,11 +4946,21 @@ struct QuotaRefund {
 /// writes nothing.
 fn quota_refund_io<T: BlockIo + ?Sized>(
     io: &mut T,
+    rec: u64,
     record: &[u8],
 ) -> Result<Option<QuotaRefund>, Error> {
     let Some((owner, charge)) = quota_charge_of(record).filter(|&(o, c)| o != 0 && c != 0) else {
         return Ok(None);
     };
+    let (params, _) = read_mft_record_io(io, rec)?;
+    let due = quota_charge_due_io(io, rec, record, params.file_record_size)?;
+    if due != charge {
+        return Err(Error::io(format!(
+            "record {rec} is charged {charge} bytes in $STANDARD_INFORMATION but its streams \
+             cost {due} bytes; the per-file charge drifted and chkdsk rebuilds the quota \
+             accounting"
+        )));
+    }
     quota_move_io(io, owner, charge, 0)
 }
 
@@ -10148,7 +10158,7 @@ fn remove_dir_record_io<T: BlockIo + ?Sized>(
     // A junction or a directory with an object id leaves the $Extend
     // view indexes with it (#478), and its quota charge leaves its owner
     // (#674), worked out before either is written.
-    let refund = quota_refund_io(io, &dir_record_bytes)?;
+    let refund = quota_refund_io(io, dir_rec, &dir_record_bytes)?;
     drop_view_index_entries_io(io, dir_rec, &dir_record_bytes)?;
     give_back_quota_io(io, refund)?;
 
@@ -11250,7 +11260,7 @@ fn remove_file_record_io<T: BlockIo + ?Sized>(
     // before anything is written, so an index this cannot change refuses
     // the unlink with nothing written.
     if hard_link_count <= 1 {
-        let refund = quota_refund_io(io, &file_record_bytes)?;
+        let refund = quota_refund_io(io, file_rec, &file_record_bytes)?;
         drop_view_index_entries_io(io, file_rec, &file_record_bytes)?;
         give_back_quota_io(io, refund)?;
     }
