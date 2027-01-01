@@ -181,7 +181,7 @@ fn every_file_rebuilt_from_its_salvage_walk_is_what_windows_read() {
             .unwrap_or_else(|| panic!("{path} has no live candidate"));
         assert_eq!(candidate.kind, CandidateKind::File);
         assert_eq!(candidate.size, Some(length), "{path}");
-        let walk = salvage.walk_extents(candidate).unwrap();
+        let walk = salvage.walk_extents_with_ranges(candidate).unwrap();
         assert_eq!(walk.end, WalkEnd::Complete, "{path}");
         let plan = walk.plan();
         let mut bytes = Vec::new();
@@ -333,7 +333,7 @@ fn a_walk_plan_survives_serialization_and_reads_by_position() {
     let candidates = salvage.all_candidates().unwrap();
     for (path, (length, digest)) in windows_files() {
         let candidate = live_candidate(&volume, &candidates, &path);
-        let mut plan = salvage.walk_extents(&candidate).unwrap().plan();
+        let mut plan = salvage.walk_extents_with_ranges(&candidate).unwrap().plan();
         plan.metadata = adapter.plan_metadata(&image, &candidate).unwrap();
 
         let text = serde_json::to_string(&plan).unwrap();
@@ -442,7 +442,7 @@ fn every_named_stream_rebuilt_from_its_salvage_walk_is_what_windows_read() {
         if candidate.location.offset >= base + record_bytes || candidate.location.offset < base {
             in_extension += 1;
         }
-        let walk = salvage.walk_extents(candidate).unwrap();
+        let walk = salvage.walk_extents_with_ranges(candidate).unwrap();
         assert_eq!(walk.end, WalkEnd::Complete, "{path}:{name}");
         let mut bytes = Vec::new();
         salvage.materialize(&walk.plan(), &mut bytes).unwrap();
