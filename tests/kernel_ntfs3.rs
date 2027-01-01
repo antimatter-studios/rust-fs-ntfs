@@ -20,12 +20,15 @@ mod kernel_support;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use fs_ntfs::access_check::{Privileges, Token, SE_GROUP_ENABLED};
 use fs_ntfs::block_io::PathIo;
+use fs_ntfs::descriptor_edit::{plan_io, write_io, Edit};
 use fs_ntfs::facade::{FileType, Filesystem};
-use fs_ntfs::{attr_io, data_runs, mft_io, mkfs, read, write};
+use fs_ntfs::posix_mode::AccessConfig;
+use fs_ntfs::{attr_io, data_runs, mft_io, mkfs, read, sds, write};
 use sha2::{Digest, Sha256};
 
-use fs_ntfs::unix_metadata::UnixMetadata;
+use fs_ntfs::unix_metadata::{SidMapping, UnixMetadata};
 use kernel_support::{kernel_release, kernel_report, kernel_run, kernel_write};
 
 const VOLUME_BYTES: u64 = 64 << 20;
@@ -451,6 +454,151 @@ fn ntfs3_reports_the_owner_group_and_mode_this_crate_wrote() {
         "ntfs3 ({release}) reports /owned's owner or mode for /plain, which has none: {plain}"
     );
     assert_eq!(dmesg, Vec::<String>::new(), "ntfs3 complained about {img}");
+    std::fs::remove_file(&img).unwrap();
+}
+
+fn kernel_sid(sub: &[u32], authority: u8) -> Vec<u8> {
+    let mut b = vec![1, sub.len() as u8, 0, 0, 0, 0, 0, authority];
+    for s in sub {
+        b.extend_from_slice(&s.to_le_bytes());
+    }
+    b
+}
+
+fn kernel_ace(mask: u32, sid: &[u8]) -> Vec<u8> {
+    let size = 8 + sid.len();
+    let mut a = vec![0, 0];
+    a.extend_from_slice(&(size as u16).to_le_bytes());
+    a.extend_from_slice(&mask.to_le_bytes());
+    a.extend_from_slice(sid);
+    a
+}
+
+fn kernel_descriptor(owner: &[u8], group: &[u8], aces: &[Vec<u8>]) -> Vec<u8> {
+    let mut b = vec![0u8; 20];
+    b[0] = 1;
+    let owner_at = b.len() as u32;
+    b.extend_from_slice(owner);
+    let group_at = b.len() as u32;
+    b.extend_from_slice(group);
+    let dacl_at = b.len() as u32;
+    let size: usize = 8 + aces.iter().map(Vec::len).sum::<usize>();
+    b.extend_from_slice(&[2, 0]);
+    b.extend_from_slice(&(size as u16).to_le_bytes());
+    b.extend_from_slice(&(aces.len() as u16).to_le_bytes());
+    b.extend_from_slice(&[0, 0]);
+    for a in aces {
+        b.extend_from_slice(a);
+    }
+    b[2..4].copy_from_slice(&(0x8000u16 | 0x4).to_le_bytes());
+    b[4..8].copy_from_slice(&owner_at.to_le_bytes());
+    b[8..12].copy_from_slice(&group_at.to_le_bytes());
+    b[16..20].copy_from_slice(&dacl_at.to_le_bytes());
+    b
+}
+
+fn kernel_token(user: Vec<u8>) -> Token {
+    Token {
+        user,
+        groups: vec![(kernel_sid(&[0], 1), SE_GROUP_ENABLED)],
+        mandatory_policy: fs_ntfs::access_check::TOKEN_MANDATORY_POLICY_OFF,
+        privileges: Privileges::default(),
+    }
+}
+
+#[test]
+fn ntfs3_reports_the_set_id_bits_the_configured_operations_strip() {
+    // The facade strips set-user-ID and a group-executable set-group-ID from
+    // an explicit `$LXMOD` on a configured data write, a configured truncate
+    // and an ownership change. Linux's ntfs3 is the independent reader that
+    // takes the file mode from `$LXMOD`: it must report the stripped mode,
+    // and the unconfigured write path must leave it alone.
+    let img = fresh_volume("kernel_set_id_strip", 4096);
+    let owner_sid = kernel_sid(&[21, 1, 2, 3, 1001], 5);
+    let group_sid = kernel_sid(&[21, 1, 2, 3, 513], 5);
+    let mapped_user = kernel_sid(&[21, 1, 2, 3, 2001], 5);
+    let mapped_group = kernel_sid(&[21, 1, 2, 3, 2002], 5);
+    let other_user = kernel_sid(&[21, 1, 2, 3, 3001], 5);
+    let everyone = kernel_sid(&[0], 1);
+    let allow = kernel_ace(0x0012_0089 | 0x0012_0116, &everyone);
+    let sd = kernel_descriptor(&owner_sid, &group_sid, &[allow]);
+    let system = kernel_sid(&[18], 1);
+    let files: [(&str, u32); 5] = [
+        ("strip-write", 0o106_777),
+        ("keep-write", 0o106_777),
+        ("strip-truncate", 0o106_777),
+        ("keep-setgid", 0o107_646),
+        ("strip-chown", 0o107_755),
+    ];
+    {
+        let mut io = PathIo::open_rw(Path::new(&img)).expect("open");
+        for (name, mode) in files {
+            let at = format!("/{name}");
+            write::create_file_io(&mut io, "/", name).expect("create");
+            write::write_resident_contents_io(&mut io, &at, b"payload").expect("write");
+            write::set_unix_metadata_io(
+                &mut io,
+                &at,
+                &UnixMetadata {
+                    uid: Some(1000),
+                    gid: Some(100),
+                    mode: Some(mode),
+                },
+            )
+            .expect("set explicit mode");
+        }
+        let id = sds::add_io(&mut io, &sd).expect("add descriptor to $Secure");
+        for (name, _) in files {
+            write::set_security_id_io(&mut io, &format!("/{name}"), id).expect("set security id");
+        }
+    }
+
+    let mapping = SidMapping::new()
+        .with_user(1000, mapped_user)
+        .with_group(100, mapped_group);
+    let caller = AccessConfig::default()
+        .with_mapping(mapping)
+        .with_token(kernel_token(other_user));
+    {
+        let fs = Filesystem::mount(&img).unwrap();
+        fs.write_file_contents_with("/strip-write", b"written", &caller)
+            .expect("configured write");
+        fs.truncate_with("/strip-truncate", 2, &caller)
+            .expect("configured truncate");
+        fs.write_file_contents("/keep-write", b"default")
+            .expect("unconfigured write");
+        fs.write_file_contents_with("/keep-setgid", b"written", &caller)
+            .expect("configured write with non-group-executable set-group-ID");
+    }
+    {
+        let mut io = PathIo::open_rw(Path::new(&img)).expect("reopen");
+        let plan =
+            plan_io(&mut io, "/strip-chown", &[Edit::SetOwner(system)]).expect("plan owner change");
+        write_io(&mut io, "/strip-chown", &plan).expect("write owner change");
+    }
+
+    let paths: Vec<&str> = files.iter().map(|(name, _)| *name).collect();
+    let (owners, dmesg) = kernel_owners(&img, &paths);
+    let release = kernel_release();
+    for (path, want) in [
+        ("strip-write", "1000 100 777 regular file"),
+        ("keep-write", "1000 100 6777 regular file"),
+        ("strip-truncate", "1000 100 777 regular file"),
+        ("keep-setgid", "1000 100 3646 regular file"),
+        ("strip-chown", "1000 100 1755 regular file"),
+    ] {
+        assert_eq!(
+            owners.get(path).map(String::as_str),
+            Some(want),
+            "ntfs3 ({release}) reports {path} as {:?}, want {want}",
+            owners.get(path)
+        );
+    }
+    assert_eq!(
+        dmesg,
+        Vec::<String>::new(),
+        "ntfs3 ({release}) complained about {img}"
+    );
     std::fs::remove_file(&img).unwrap();
 }
 
