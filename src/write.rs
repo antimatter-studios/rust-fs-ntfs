@@ -3427,31 +3427,42 @@ fn plan_index_split_io<T: BlockIo + ?Sized>(
     dry_run: bool,
 ) -> Result<IndexSplitPlan, Error> {
     let (_, record) = read_mft_record_io(io, parent_rec)?;
-    let (ia, mut path) = routed_path_io(io, parent_rec, &record, order)?;
-    let block_size = usize::try_from(ia.block_size)
-        .map_err(|_| "index block size does not fit usize".to_string())?;
-    let bytes_per_sector = ia.params.bytes_per_sector;
     let (index, keys) = (order.index(), order.keys());
     // Readers assemble index attributes from extension records. Planning
     // uses that view too, but writes each attribute back to its own record.
-    let (_, attributes) = crate::read::read_directory_record_io(io, parent_rec)?;
+    let (_, attributes) = crate::read::read_index_record_io(io, parent_rec, index)?;
+    let (ia, mut path) = routed_path_io(io, parent_rec, &attributes, order)?;
+    let block_size = usize::try_from(ia.block_size)
+        .map_err(|_| "index block size does not fit usize".to_string())?;
+    let bytes_per_sector = ia.params.bytes_per_sector;
     let mut extensions: IndexExtensions = Vec::new();
+    let mut root_in_extension: Option<usize> = None;
     if attr_io::find_attribute(&record, AttrType::AttributeList, None).is_some() {
         let list =
             crate::read::read_attribute_value(io, parent_rec, AttrType::AttributeList, None)?;
         for entry in crate::read::parse_attribute_list(&list)? {
-            if entry.record_number == parent_rec
-                || entry.name.as_deref() != Some(index)
-                || (entry.type_code != AttrType::IndexAllocation as u32
+            if entry.name.as_deref() != Some(index)
+                || entry.record_number == parent_rec
+                || (entry.type_code != AttrType::IndexRoot as u32
+                    && entry.type_code != AttrType::IndexAllocation as u32
                     && entry.type_code != AttrType::Bitmap as u32)
-                || extensions
-                    .iter()
-                    .any(|(number, _, _)| *number == entry.record_number)
             {
                 continue;
             }
-            let (_, bytes) = read_mft_record_io(io, entry.record_number)?;
-            extensions.push((entry.record_number, bytes.clone(), bytes));
+            let at = match extensions
+                .iter()
+                .position(|(number, _, _)| *number == entry.record_number)
+            {
+                Some(at) => at,
+                None => {
+                    let (_, bytes) = read_mft_record_io(io, entry.record_number)?;
+                    extensions.push((entry.record_number, bytes.clone(), bytes));
+                    extensions.len() - 1
+                }
+            };
+            if entry.type_code == AttrType::IndexRoot as u32 {
+                root_in_extension = Some(at);
+            }
         }
     }
     let mut allocator = IndexBlockAllocator::new(io, &attributes, ia, index, dry_run)?;
@@ -3501,17 +3512,39 @@ fn plan_index_split_io<T: BlockIo + ?Sized>(
             }
         }
 
-        let mut root = index_io::parse_index_root_node_of(&record, index, keys)?;
+        let mut root = index_io::parse_index_root_node_of(&attributes, index, keys)?;
         if let Some((separator, old, right, left)) = carry {
             root.route_split_copying(separator, old, left, right)?;
         }
-        let mut out = record.clone();
-        let fitted = index_io::write_index_root_node_of(&mut out, index, &root)
-            .and_then(|()| allocator.finish_record(&mut out));
-        match fitted {
-            Ok(()) => return Ok((out, created, rewritten, retired)),
-            Err(e) if e.contains("exceeds record capacity") => {}
+        // The root lives in the directory's own record or, once the list has
+        // moved it, in an extension record. Put it back where it belongs, and
+        // keep the base record's other index attributes written in place.
+        let write_root = |base: &[u8],
+                          root: &index_io::IndexNode,
+                          extensions: &mut IndexExtensions|
+         -> Result<Vec<u8>, Error> {
+            let mut out = base.to_vec();
+            match root_in_extension {
+                Some(at) => {
+                    let mut holder = extensions[at].2.clone();
+                    index_io::write_index_root_node_of(&mut holder, index, root)?;
+                    extensions[at].1 = holder;
+                }
+                None => index_io::write_index_root_node_of(&mut out, index, root)?,
+            }
+            Ok(out)
+        };
+        let fitted = match write_root(&record, &root, &mut extensions) {
+            Ok(mut out) => match allocator.finish_record(&mut out) {
+                Ok(()) => Some(out),
+                Err(e) if e.contains("exceeds record capacity") => None,
+                Err(e) => return Err(e),
+            },
+            Err(e) if e.contains("exceeds record capacity") => None,
             Err(e) => return Err(e),
+        };
+        if let Some(out) = fitted {
+            return Ok((out, created, rewritten, retired));
         }
 
         // The record cannot hold the root: hand its entries down a level.
@@ -3545,8 +3578,7 @@ fn plan_index_split_io<T: BlockIo + ?Sized>(
                 last_child: Some(right_vcn),
             }
         };
-        let mut out = record.clone();
-        index_io::write_index_root_node_of(&mut out, index, &root)?;
+        let mut out = write_root(&record, &root, &mut extensions)?;
         allocator.finish_record(&mut out)?;
         Ok((out, created, rewritten, retired))
     })();
