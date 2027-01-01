@@ -111,6 +111,7 @@ fn token_for_user(user: Vec<u8>) -> Token {
 }
 
 const FILE_WRITE_DATA: u32 = 0x2;
+const FILE_WRITE_EA: u32 = 0x10;
 const DELETE: u32 = 0x0001_0000;
 const FILE_GENERIC_READ: u32 = 0x0012_0089;
 const FILE_GENERIC_WRITE: u32 = 0x0012_0116;
@@ -993,4 +994,97 @@ fn configured_named_stream_deletes_enforce_the_explicit_unix_mode_with_the_nativ
     fs.delete_named_stream("/file", "s")
         .expect("without a mapping and token the default path enforces no POSIX mode or DACL");
     assert_eq!(stream("s"), None);
+}
+
+#[test]
+fn configured_ea_edits_enforce_the_explicit_unix_mode_with_the_native_dacl() {
+    let img = volume("ea_edit_mode_together");
+    {
+        let mut io = PathIo::open_rw(Path::new(&img)).expect("open");
+        write::set_unix_metadata_io(
+            &mut io,
+            "/file",
+            &UnixMetadata {
+                uid: Some(1000),
+                gid: Some(100),
+                mode: Some(0o100_600),
+            },
+        )
+        .expect("set unix metadata");
+    }
+    let write_ea_ace = ace(0, 0, FILE_GENERIC_READ | FILE_WRITE_EA, &everyone_sid());
+    let sd = descriptor(&descriptor_owner(), &descriptor_group(), &[write_ea_ace]);
+    attach_descriptor(&img, "/file", &sd);
+
+    let mapping = SidMapping::new()
+        .with_user(1000, mapped_user())
+        .with_group(100, mapped_group());
+    let owner = AccessConfig::default()
+        .with_mapping(mapping.clone())
+        .with_token(token_for_user(mapped_user()));
+    let other = AccessConfig::default()
+        .with_mapping(mapping)
+        .with_token(token_for_user(other_user()));
+
+    let fs = Filesystem::mount(&img).unwrap();
+    let ea_value = |name: &[u8]| {
+        write::list_eas(Path::new(&img), "/file")
+            .expect("list eas")
+            .into_iter()
+            .find(|ea| ea.name == name.to_ascii_uppercase())
+            .map(|ea| ea.value)
+    };
+    assert_eq!(ea_value(b"USER.TEST"), None);
+
+    fs.write_ea_with("/file", b"USER.TEST", b"denied", 0, &other)
+        .expect_err("the other class has no mode write bit");
+    assert_eq!(
+        ea_value(b"USER.TEST"),
+        None,
+        "a refused EA write leaves no EA"
+    );
+
+    fs.write_ea_with("/file", b"USER.TEST", b"owner", 0, &owner)
+        .expect("the mapped owner's write bit and the native DACL both allow the write");
+    assert_eq!(ea_value(b"USER.TEST").as_deref(), Some(&b"owner"[..]));
+
+    fs.remove_ea_with("/file", b"USER.TEST", &other)
+        .expect_err("the other class has no mode write bit");
+    assert_eq!(
+        ea_value(b"USER.TEST").as_deref(),
+        Some(&b"owner"[..]),
+        "a refused EA remove leaves the EA"
+    );
+
+    fs.remove_ea_with("/file", b"USER.TEST", &owner)
+        .expect("the mapped owner's write bit and the native DACL both allow the remove");
+    assert_eq!(ea_value(b"USER.TEST"), None);
+
+    fs.write_ea_with("/file", b"USER.TEST", b"kept", 0, &owner)
+        .expect("write an EA for the native-right refusal cases");
+    let read_only = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(0, 0, FILE_GENERIC_READ, &everyone_sid())],
+    );
+    attach_descriptor(&img, "/file", &read_only);
+    fs.write_ea_with("/file", b"USER.TEST", b"denied", 0, &owner)
+        .expect_err(
+            "the mode grants write to the owner, but the native DACL does not grant FILE_WRITE_EA",
+        );
+    fs.remove_ea_with("/file", b"USER.TEST", &owner).expect_err(
+        "the mode grants write to the owner, but the native DACL does not grant FILE_WRITE_EA",
+    );
+    assert_eq!(
+        ea_value(b"USER.TEST").as_deref(),
+        Some(&b"kept"[..]),
+        "a refused native-DACL EA edit leaves the EA unchanged"
+    );
+
+    fs.write_ea("/file", b"USER.DEFAULT", b"default", 0)
+        .expect("without a mapping and token the default path enforces no POSIX mode or DACL");
+    assert_eq!(ea_value(b"USER.DEFAULT").as_deref(), Some(&b"default"[..]));
+    fs.remove_ea("/file", b"USER.DEFAULT")
+        .expect("without a mapping and token the default remove path is unchanged");
+    assert_eq!(ea_value(b"USER.DEFAULT"), None);
 }
