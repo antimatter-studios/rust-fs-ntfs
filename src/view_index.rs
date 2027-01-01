@@ -480,7 +480,7 @@ fn put_io_of<T: BlockIo + ?Sized>(
     dry_run: bool,
 ) -> Result<(), Error> {
     let new = entry(key, data)?;
-    let (params, record) = crate::mft_io::read_mft_record_io(io, rec)?;
+    let (params, record) = crate::read::read_index_record_io(io, rec, index)?;
     let order = UlongsOrder { index, key, data };
     if spilled(&record, index)? {
         if replace_io(io, rec, index, key, &new, dry_run)? {
@@ -553,14 +553,19 @@ fn replace_io<T: BlockIo + ?Sized>(
     new: &[u8],
     dry_run: bool,
 ) -> Result<bool, Error> {
-    let (_, record) = crate::mft_io::read_mft_record_io(io, rec)?;
+    let (_, record) = crate::read::read_index_record_io(io, rec, index)?;
     let mut root = crate::index_io::parse_index_root_node_of(&record, index, NodeKeys::View)?;
     if let Some(e) = root.entries.iter_mut().find(|e| node_key(e) == key) {
         e.key = new.to_vec();
-        let mut out = record.clone();
-        crate::index_io::write_index_root_node_of(&mut out, index, &root)?;
-        if !dry_run {
-            crate::mft_io::restore_mft_record_io(io, rec, &out)?;
+        if dry_run {
+            let mut out = record.clone();
+            crate::index_io::write_index_root_node_of(&mut out, index, &root)?;
+        } else {
+            let mut file = crate::attr_list::ListedFile::open(io, rec)?;
+            file.change_index_root(index, |holder| {
+                crate::index_io::write_index_root_node_of(holder, index, &root)
+            })?;
+            file.commit(io)?;
         }
         return Ok(true);
     }
@@ -596,16 +601,13 @@ pub(crate) fn data_io<T: BlockIo + ?Sized>(
     index: &str,
     key: &[u8],
 ) -> Result<Option<Vec<u8>>, Error> {
-    let (_, record) = crate::mft_io::read_mft_record_io(io, rec)?;
+    let (_, record) = crate::read::read_index_record_io(io, rec, index)?;
     data_in_io(io, rec, &record, index, key)
 }
 
-/// [`data_io`] for a caller that only reads, with the index's attributes
-/// found wherever `$ATTRIBUTE_LIST` put them (#678).
-///
-/// A writer keeps [`data_io`]. What it finds it writes back with [`put_io`],
-/// which reads the base record: an entry found through the list would turn
-/// a refusal before anything is written into a failure after.
+/// [`data_io`] with the index's attributes found wherever `$ATTRIBUTE_LIST`
+/// put them (#678). Both read through the list; a writer that changes the
+/// root writes it back where the list keeps it (`ListedFile::change_index_root`).
 pub(crate) fn listed_data_io<T: BlockIo + ?Sized>(
     io: &mut T,
     rec: u64,
@@ -682,7 +684,7 @@ pub(crate) fn remove_io<T: BlockIo + ?Sized>(
     index: &str,
     key: &[u8],
 ) -> Result<bool, Error> {
-    let (_, record) = crate::mft_io::read_mft_record_io(io, rec)?;
+    let (_, record) = crate::read::read_index_record_io(io, rec, index)?;
     if !spilled(&record, index)? {
         if !remove(&mut record.clone(), index, key)? {
             return Ok(false);
@@ -742,7 +744,7 @@ pub fn keys_io<T: BlockIo + ?Sized>(
     rec: u64,
     index: &str,
 ) -> Result<Vec<(Vec<u8>, bool)>, Error> {
-    let (_, record) = crate::mft_io::read_mft_record_io(io, rec)?;
+    let (_, record) = crate::read::read_index_record_io(io, rec, index)?;
     keys_in_io(io, rec, &record, index)
 }
 

@@ -774,6 +774,23 @@ impl ListedFile {
         Ok(())
     }
 
+    /// Change the resident `$INDEX_ROOT` of `index` wherever the list
+    /// keeps it: in the base record when it is there, or in an extension
+    /// record when the list moved it there.
+    pub(crate) fn change_index_root<F>(&mut self, index: &str, change: F) -> Result<(), Error>
+    where
+        F: FnOnce(&mut [u8]) -> Result<(), Error>,
+    {
+        let at = self
+            .find(AttrType::IndexRoot, index)?
+            .ok_or_else(|| Error::io(format!("$INDEX_ROOT:{index} missing")))?
+            .segment;
+        let segment = &mut self.segments[at];
+        change(&mut segment.bytes)?;
+        segment.dirty = true;
+        Ok(())
+    }
+
     /// Grow the resident directory root in its base record, moving named
     /// streams and EAs out first if necessary. `false` means the root
     /// still needs promotion after those attributes have moved (#816).

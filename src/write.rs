@@ -3059,7 +3059,7 @@ pub(crate) fn insert_routed_entry_io<T: BlockIo + ?Sized>(
     order: &dyn IndexOrder,
     dry_run: bool,
 ) -> Result<(), Error> {
-    let (_, root) = read_mft_record_io(io, parent_rec)?;
+    let (_, root) = crate::read::read_index_record_io(io, parent_rec, order.index())?;
     let (ia, vcn, mut leaf) = routed_leaf_io(io, parent_rec, &root, order)?;
     let insert = if dry_run {
         order.insert_into_block(&mut leaf, entry_bytes)
