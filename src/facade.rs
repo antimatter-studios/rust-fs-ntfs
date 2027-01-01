@@ -609,6 +609,7 @@ impl Filesystem {
                 token,
                 crate::posix_mode::CLASS_WRITE | crate::posix_mode::CLASS_EXECUTE,
             )?;
+            crate::posix_mode::check_sticky_entry_io(&mut io, parent_rec, rec, mapping, token)?;
         }
         Ok(())
     }
@@ -707,6 +708,13 @@ impl Filesystem {
                 mapping,
                 token,
                 crate::posix_mode::CLASS_WRITE | crate::posix_mode::CLASS_EXECUTE,
+            )?;
+            crate::posix_mode::check_sticky_entry_io(
+                &mut io,
+                source_parent,
+                source,
+                mapping,
+                token,
             )?;
             if target_parent != source_parent {
                 crate::posix_mode::check_unix_permission_record_io(

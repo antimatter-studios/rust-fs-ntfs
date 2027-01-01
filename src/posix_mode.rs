@@ -359,6 +359,57 @@ pub fn check_unix_permission_io<T: BlockIo + ?Sized>(
     Ok(())
 }
 
+/// Enforce the sticky bit (`0o1000`) of a directory's explicit `$LXMOD` on
+/// removing or renaming `entry` from it. A sticky directory permits the
+/// change only for the directory's mapped owner or the entry's mapped owner,
+/// as Linux restricts sticky directories. A directory without an explicit
+/// `$LXMOD` or without the sticky bit imposes no extra rule. A sticky
+/// directory whose owner cannot be mapped, or an entry whose owner cannot be
+/// mapped, refuses rather than allowing an unowned entry to be removed.
+pub fn check_sticky_entry_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    parent_record: u64,
+    entry_record: u64,
+    mapping: &SidMapping,
+    token: &Token,
+) -> Result<(), Error> {
+    let mode = match explicit_mode_io(io, parent_record, true) {
+        ExplicitMode::Absent => return Ok(()),
+        ExplicitMode::Valid(mode) => mode,
+        ExplicitMode::Invalid => {
+            return Err(Error::refused(
+                "access denied: the directory's $LXMOD is malformed or names another kind",
+            ));
+        }
+    };
+    if mode & 0o1000 == 0 {
+        return Ok(());
+    }
+    let Some((parent_owner, _)) = mapped_owner_group(io, parent_record, mapping) else {
+        return Err(Error::refused(
+            "access denied: the sticky directory's $LXUID and $LXGID do not map to SIDs",
+        ));
+    };
+    if token.user == parent_owner {
+        return Ok(());
+    }
+    let raw =
+        read::read_attribute_value_if_present(io, entry_record, AttrType::ExtendedAttribute, None)
+            .ok()
+            .flatten();
+    let entry_owner = raw
+        .and_then(|raw| crate::ea_io::decode(&raw).ok())
+        .and_then(|eas| crate::unix_metadata::from_eas(&eas).ok())
+        .and_then(|meta| meta.uid)
+        .and_then(|uid| mapping.user_sid(uid).map(<[u8]>::to_vec));
+    if entry_owner.as_deref() == Some(token.user.as_slice()) {
+        return Ok(());
+    }
+    Err(Error::refused(
+        "access denied: the sticky directory's owner and the entry's owner are both other than the caller",
+    ))
+}
+
 /// [`check_unix_permission_io`] for a record number, reading its MFT record
 /// first.
 pub fn check_unix_permission_record_io<T: BlockIo + ?Sized>(
