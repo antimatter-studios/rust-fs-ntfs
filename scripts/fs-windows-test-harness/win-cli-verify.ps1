@@ -164,6 +164,18 @@ public static class CliVerifyHandle {
 }
 '@
 
+# Reading files for their SHA-256 (or copying them off the volume) updates
+# their last access times; Windows flushes that delayed update after an hour,
+# writing the $FILE_NAME read time into the parent's index entries. The
+# untouched capture keeps the captured read time, so the stopped-replay index
+# comparison and the times checks would see Windows' own reads instead of its
+# restart. Disable last-access updates before the volume is mounted, just as
+# the FILE_READ_ATTRIBUTES handles above avoid touching them.
+$behavior = (& fsutil behavior set disablelastaccess 1 2>&1 | Out-String).Trim()
+if ($LASTEXITCODE -ne 0) {
+    throw "fsutil behavior set disablelastaccess 1 failed exit=$LASTEXITCODE`: $behavior"
+}
+
 $Vhd = Get-VhdPathFor -ImagePath $ImagePath
 
 $opFailed = $false
