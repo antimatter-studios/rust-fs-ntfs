@@ -6280,6 +6280,28 @@ fn check_quota_recharge_io<T: BlockIo + ?Sized>(
     check_quota_recharge_due(io, owner, charged, due)
 }
 
+/// Refuse writing the sparse `$DATA` stream of the file at `rec`, whose
+/// unnamed stream is resident, with `allocated` bytes of full VCN span, when
+/// the charge it would incur cannot be moved in `$Q`; the sparse writer
+/// allocates whole sparse units, so the charge follows that span, not the
+/// data's length. Worked out with nothing written, so the refused write
+/// leaves the file and `$Q` as they were.
+fn check_sparse_quota_recharge_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    rec: u64,
+    record: &[u8],
+    record_size: u64,
+    allocated: u64,
+) -> Result<(), Error> {
+    let Some((owner, charged)) = quota_charge_of(record).filter(|&(o, c)| o != 0 && c != 0) else {
+        return Ok(());
+    };
+    let due = quota_charge_due_io(io, rec, record, record_size)?
+        .checked_add(allocated)
+        .ok_or_else(|| Error::io("quota: sparse allocation overflows"))?;
+    check_quota_recharge_due(io, owner, charged, due)
+}
+
 /// Refuse moving `owner` from `charged` to `due` bytes when `$Q` will not
 /// take it; see [`quota_move_io`].
 fn check_quota_recharge_due<T: BlockIo + ?Sized>(
@@ -8687,6 +8709,26 @@ fn write_sparse_file_unrefreshed_io<T: BlockIo + ?Sized>(
 
     // A whole sparse unit at a time, as Windows lays a sparse file out (#512).
     let segments = crate::sparse::plan_sparse_units(data, cluster_size);
+    // Work out the charge the sparse stream's full VCN span would incur
+    // before allocating or changing anything, so an enforced hard limit or
+    // unchargeable owner refuses with the volume unchanged (#1586).
+    let covered_clusters: u64 = segments
+        .iter()
+        .map(|segment| match segment {
+            crate::sparse::SparseSegment::Hole { clusters, .. }
+            | crate::sparse::SparseSegment::Data { clusters, .. } => *clusters,
+        })
+        .sum();
+    let full_allocated_length = covered_clusters
+        .checked_mul(cluster_size)
+        .ok_or_else(|| Error::io("quota: sparse allocation overflows"))?;
+    check_sparse_quota_recharge_io(
+        io,
+        rec,
+        &record,
+        params.file_record_size,
+        full_allocated_length,
+    )?;
 
     let bm = crate::bitmap::locate_bitmap_io(io)?;
 
