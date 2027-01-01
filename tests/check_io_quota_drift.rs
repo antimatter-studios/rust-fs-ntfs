@@ -321,3 +321,30 @@ fn a_listed_files_charge_drift_is_reported_with_both_numbers() {
         "listed record {record}'s charge moved by {DRIFT} bytes, and owner {owner}'s usage with it"
     );
 }
+
+/// A sparse file's allocation charge covers its logical clustered span, as
+/// Windows charged the sparse files in `win-format-win-quota-mac-sparse-win-chkdsk`;
+/// a charge moved inside an equally moved owner total is still reported.
+#[test]
+fn a_sparse_files_charge_drift_is_reported_with_both_numbers() {
+    let img = unpack(TRACKED, "sparse_file_drift");
+    let path = "/sparse-drift.bin";
+    fs_ntfs::write::create_file(Path::new(&img), "/", "sparse-drift.bin")
+        .unwrap_or_else(|e| panic!("create {path}: {e}"));
+    let mut data = vec![0u8; 3 * 4096];
+    data[..4096].fill(0xAA);
+    data[2 * 4096..].fill(0xBB);
+    fs_ntfs::write::write_sparse_file(Path::new(&img), path, &data)
+        .unwrap_or_else(|e| panic!("write sparse {path}: {e}"));
+    let (record, owner, was) = drift_file_charge(&img, path);
+    drift_owner(&img, Some(owner));
+    assert_eq!(
+        quota_findings(&img),
+        vec![CheckFinding::QuotaChargeDrift {
+            record,
+            charged: was + DRIFT,
+            due: was,
+        }],
+        "sparse record {record}'s charge moved by {DRIFT} bytes, and owner {owner}'s usage with it"
+    );
+}
