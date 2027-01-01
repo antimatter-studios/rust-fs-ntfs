@@ -56,6 +56,9 @@ use std::path::Path;
 
 /// Written by Windows with quota tracking on.
 const TRACKED: &str = "windows-interrupted-quota.recovered";
+/// Written by Windows with quota tracking on, its `$Quota` index outgrown
+/// its root and moved into an extension record.
+const SPILLED: &str = "windows-interrupted-quota-spilled.recovered";
 
 const STANDARD_INFORMATION: u32 = 0x10;
 const ATTRIBUTE_LIST: u32 = 0x20;
@@ -309,6 +312,58 @@ fn usage(vol: &Vol) -> (BTreeMap<u32, u64>, u32) {
 fn record_of(img: &str, path: &str) -> u64 {
     let mut io = PathIo::open_ro(Path::new(img)).unwrap();
     fs_ntfs::read::resolve_path(&mut io, path).unwrap_or_else(|e| panic!("resolve {path}: {e}"))
+}
+
+/// `$Quota`'s `$Q` index lives in an extension record, with its entries in
+/// INDX blocks. Unlinking a charged file still refunds its owner through
+/// that index, and the volume's quota accounting checks clean afterwards.
+#[test]
+fn unlinking_a_charged_file_updates_q_when_its_root_is_in_an_extension_record() {
+    let img = unpack(SPILLED, "spilled_unlink");
+    let path = "/d000/f0000064.bin";
+    let vol = Vol::read(&img);
+    let rec = record_of(&img, path);
+    let (owner, qc) = charge(&vol.record(rec).unwrap());
+    assert!(owner != 0 && qc != 0, "{path} is not charged to an owner");
+    let quota = vol.quota_record();
+    let quota_attrs = attrs(&quota);
+    assert!(
+        quota_attrs.iter().any(|a| a.ty == ATTRIBUTE_LIST),
+        "$Quota has no $ATTRIBUTE_LIST"
+    );
+    assert!(
+        !quota_attrs
+            .iter()
+            .any(|a| a.ty == INDEX_ROOT && a.name == "$Q"),
+        "$Quota holds $Q's root in its base record; this fixture does not prove spilled $Q"
+    );
+
+    fs_ntfs::write::unlink(Path::new(&img), path).unwrap_or_else(|e| panic!("unlink {path}: {e}"));
+
+    let mut ro = PathIo::open_ro(Path::new(&img)).unwrap();
+    assert!(
+        fs_ntfs::read::resolve_path(&mut ro, path).is_err(),
+        "{path} still resolves after unlink"
+    );
+    drop(ro);
+    let mut io = PathIo::open_rw(Path::new(&img)).unwrap();
+    let findings: Vec<_> = fs_ntfs::fsck::check_io(&mut io)
+        .expect("check_io")
+        .findings
+        .into_iter()
+        .filter(|f| {
+            matches!(
+                f,
+                fs_ntfs::fsck::CheckFinding::QuotaUsageDrift { .. }
+                    | fs_ntfs::fsck::CheckFinding::QuotaUnreadable { .. }
+                    | fs_ntfs::fsck::CheckFinding::QuotaChargeDrift { .. }
+            )
+        })
+        .collect();
+    assert!(
+        findings.is_empty(),
+        "unlink {path} left quota accounting drifted: {findings:?}"
+    );
 }
 
 /// The files of `name`'s manifest that Windows charged for non-resident
