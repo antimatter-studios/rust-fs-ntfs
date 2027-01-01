@@ -12181,6 +12181,55 @@ mod tests {
     }
 
     #[test]
+    fn deleting_a_file_refuses_a_per_file_charge_that_drifted_within_a_matching_total() {
+        let mut dev = fresh_vol();
+        let quota_rec = resolve_path_to_record_number_io(&mut dev, view_index::QUOTA_PATH).unwrap();
+        let control_key = QUOTA_CONTROL_OWNER.to_le_bytes();
+        let mut control =
+            view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &control_key)
+                .unwrap()
+                .unwrap();
+        control[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4]
+            .copy_from_slice(&QUOTA_FLAG_TRACKING_ENABLED.to_le_bytes());
+        view_index::put_io(
+            &mut dev,
+            quota_rec,
+            view_index::QUOTA_INDEX,
+            &control_key,
+            &control,
+        )
+        .unwrap();
+        let first = create_file_io(&mut dev, "/", "overstated.bin").unwrap();
+        let second = create_file_io(&mut dev, "/", "understated.bin").unwrap();
+        let (params, _) = read_mft_record_io(&mut dev, first).unwrap();
+        let record_size = params.file_record_size;
+        let set_charge = |dev: &mut ScratchVolume, rec: u64, charge: u64| {
+            update_mft_record_io(dev, rec, |record| {
+                let loc = attr_io::find_attribute(record, AttrType::StandardInformation, None)
+                    .ok_or_else(|| Error::io("no $STANDARD_INFORMATION to charge"))?;
+                let start = attr_io::resident_value_start(&loc).unwrap();
+                record[start + SI_QUOTA..start + SI_QUOTA + 8]
+                    .copy_from_slice(&charge.to_le_bytes());
+                Ok(())
+            })
+            .unwrap();
+        };
+        // Move the charge between the two files without moving the owner's
+        // total, so the total still matches Windows' count while each file's
+        // $STANDARD_INFORMATION charge is wrong.
+        set_charge(&mut dev, first, 2 * record_size);
+        set_charge(&mut dev, second, 0);
+        let before = dev.snapshot();
+        let err = unlink_io(&mut dev, "/overstated.bin")
+            .expect_err("a file whose recorded charge drifted must refuse deletion");
+        assert!(
+            err.contains("drifted") || err.contains("costs"),
+            "the drifted per-file charge is named: {err}"
+        );
+        dev.assert_unchanged(&before, "refused deletion changed the volume");
+    }
+
+    #[test]
     fn a_created_file_is_charged_to_its_descriptors_owner_sid_and_new_owners_are_indexed() {
         use crate::descriptor_edit::{plan_io, write_io, Edit};
         use crate::quota::{self, QuotaRecord};
