@@ -886,6 +886,67 @@ impl Filesystem {
         write::remove_ea(&self.image, path, name).map_err(Error::from)
     }
 
+    /// Edit the stored security descriptor of `path` through `$Secure`; see
+    /// [`crate::descriptor_edit`]. Without configuration this is
+    /// [`edit_security_descriptor_with`] with the default [`AccessConfig`].
+    pub fn edit_security_descriptor(
+        &self,
+        path: &str,
+        edits: &[crate::descriptor_edit::Edit],
+    ) -> Result<u32, Error> {
+        self.edit_security_descriptor_with(path, edits, &AccessConfig::default())
+    }
+
+    /// Edit the stored security descriptor of `path` with an optional
+    /// authenticated caller token; see [`AccessConfig`]. Without configuration
+    /// this is [`edit_security_descriptor`]. A supplied token must be
+    /// authorized by the file's native descriptor for the edits
+    /// ([`crate::descriptor_edit::authorize`]): `WRITE_DAC` for a DACL or
+    /// protection change and `WRITE_OWNER` for an owner or group change, with
+    /// any new owner one the token may assign. With a mapping configured as
+    /// well, an explicit `$LXMOD` must also grant its class the write bit. A
+    /// refusal leaves the descriptor, `$Secure` and the file unchanged.
+    pub fn edit_security_descriptor_with(
+        &self,
+        path: &str,
+        edits: &[crate::descriptor_edit::Edit],
+        config: &AccessConfig,
+    ) -> Result<u32, Error> {
+        let mut io = PathIo::open_rw(&self.image).map_err(Error::from)?;
+        if let Some(token) = &config.token {
+            let current = crate::sds::file_descriptor_io(&mut io, path).map_err(Error::from)?;
+            let sd =
+                crate::security_descriptor::SecurityDescriptor::parse(&current).map_err(|e| {
+                    Error::from(crate::error::Error::refused(format!(
+                        "security descriptor does not parse: {e:?}"
+                    )))
+                })?;
+            crate::descriptor_edit::authorize(&sd, edits, token).map_err(|e| {
+                Error::from(crate::error::Error::refused(format!(
+                    "security descriptor edit not authorized: {e:?}"
+                )))
+            })?;
+            if let Some(mapping) = &config.mapping {
+                let rec = read::resolve_path(&mut io, path).map_err(Error::from)?;
+                crate::posix_mode::check_unix_permission_record_io(
+                    &mut io,
+                    rec,
+                    mapping,
+                    token,
+                    crate::posix_mode::CLASS_WRITE,
+                )?;
+            }
+        }
+        let map_edit = |e: crate::descriptor_edit::VolumeEditError| match e {
+            crate::descriptor_edit::VolumeEditError::Io(io) => Error::from(io),
+            other => Error::from(crate::error::Error::refused(format!(
+                "security descriptor edit refused: {other:?}"
+            ))),
+        };
+        let planned = crate::descriptor_edit::plan_io(&mut io, path, edits).map_err(map_edit)?;
+        crate::descriptor_edit::write_io(&mut io, path, &planned).map_err(map_edit)
+    }
+
     /// The Linux owner, group and mode in the file's WSL attributes.
     pub fn unix_metadata(&self, path: &str) -> Result<UnixMetadata, Error> {
         write::read_unix_metadata(&self.image, path).map_err(Error::from)
