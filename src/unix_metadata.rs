@@ -11,8 +11,9 @@
 //!
 //! The attributes sit beside the file's native security descriptor and
 //! never replace it: Windows keeps enforcing its own access control list,
-//! and a Linux reader takes ownership and mode from here. Nothing in this
-//! module maps an identity to a SID or enforces a permission.
+//! and a Linux reader takes ownership and mode from here. The explicit
+//! [`SidMapping`] maps identities to SIDs and back; enforcing a permission is
+//! left to the caller holding the resulting token.
 //!
 //! A device, FIFO or socket needs its WSL reparse tag beside `$LXMOD`, and a
 //! device its `$LXDEV`, so such a mode is refused rather than written as a
@@ -135,11 +136,19 @@ pub fn apply(meta: &UnixMetadata, eas: &mut Vec<Ea>) {
 /// `S-1-1-0`, Everyone: the one group every Windows access token holds.
 const EVERYONE_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
 
-/// An explicit mapping from Linux user and group IDs to Windows SIDs.
+/// The most supplementary GIDs [`token_for`] accepts in its supplied list.
+///
+/// More than this is refused instead of truncated: dropping a group could
+/// stop a deny ACE for that group from applying.
+pub const MAX_SUPPLEMENTARY_GROUPS: usize = 1024;
+
+/// An explicit mapping from Linux user and group IDs to Windows SIDs, and back.
 ///
 /// A token is never guessed from an unmapped ID: every owner and group ID the
 /// token must carry has to be named here, and one that is not is refused
-/// rather than dropped or replaced by World.
+/// rather than dropped or replaced by World. The reverse lookups return
+/// `None` for a SID the mapping does not name. When an ID or a SID appears
+/// more than once, the first entry added is the one each direction uses.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SidMapping {
     users: Vec<(u32, Vec<u8>)>,
@@ -164,6 +173,22 @@ impl SidMapping {
         self
     }
 
+    /// The Unix UID the mapping gives `sid`, or `None` when `sid` is unnamed.
+    pub fn user_id(&self, sid: &[u8]) -> Option<u32> {
+        self.users
+            .iter()
+            .find(|(_, mapped)| mapped.as_slice() == sid)
+            .map(|(uid, _)| *uid)
+    }
+
+    /// The Unix GID the mapping gives `sid`, or `None` when `sid` is unnamed.
+    pub fn group_id(&self, sid: &[u8]) -> Option<u32> {
+        self.groups
+            .iter()
+            .find(|(_, mapped)| mapped.as_slice() == sid)
+            .map(|(gid, _)| *gid)
+    }
+
     pub(crate) fn user_sid(&self, uid: u32) -> Option<&[u8]> {
         self.users
             .iter()
@@ -183,8 +208,10 @@ impl SidMapping {
 ///
 /// The file's `$LXUID` becomes the token's user, and its `$LXGID` plus every
 /// ID in `supplementary_gids` become its enabled group SIDs. Any ID with no
-/// entry in `mapping` is refused instead of producing a token that bypasses
-/// the policy a deny ACE states.
+/// entry in `mapping` is refused, and more than
+/// [`MAX_SUPPLEMENTARY_GROUPS`] supplied supplementary IDs are refused instead
+/// of truncated, so neither produces a token that bypasses the policy a deny
+/// ACE states.
 pub fn token_for(
     meta: &UnixMetadata,
     mapping: &SidMapping,
@@ -192,6 +219,12 @@ pub fn token_for(
 ) -> Result<Token, Error> {
     use crate::access_check::SE_GROUP_ENABLED;
 
+    if supplementary_gids.len() > MAX_SUPPLEMENTARY_GROUPS {
+        return Err(Error::refused(format!(
+            "{} supplementary GIDs exceed the supported maximum of {MAX_SUPPLEMENTARY_GROUPS}",
+            supplementary_gids.len()
+        )));
+    }
     let uid = meta.uid.ok_or_else(|| {
         Error::refused("the file has no $LXUID, so no explicit token user can be mapped")
     })?;

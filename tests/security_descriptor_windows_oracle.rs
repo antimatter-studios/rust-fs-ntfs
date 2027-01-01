@@ -1512,8 +1512,16 @@ fn windows_authored_descriptor_owner_and_group_map_back_to_unix_ids() {
         "Windows authored the owner and group under test"
     );
     let decoded = SecurityDescriptor::parse(&bytes).expect("decode Windows descriptor");
-    let owner = decoded.owner.expect("Windows wrote an owner").as_bytes().to_vec();
-    let group = decoded.group.expect("Windows wrote a group").as_bytes().to_vec();
+    let owner = decoded
+        .owner
+        .expect("Windows wrote an owner")
+        .as_bytes()
+        .to_vec();
+    let group = decoded
+        .group
+        .expect("Windows wrote a group")
+        .as_bytes()
+        .to_vec();
     let mapping = SidMapping::new()
         .with_user(1000, windows_sid("BA"))
         .with_group(100, windows_sid("SY"));
