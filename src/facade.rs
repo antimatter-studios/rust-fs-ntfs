@@ -837,10 +837,52 @@ impl Filesystem {
     }
 
     pub fn write_ea(&self, path: &str, name: &[u8], value: &[u8], flags: u8) -> Result<(), Error> {
+        self.write_ea_with(path, name, value, flags, &AccessConfig::default())
+    }
+
+    /// Write or replace an extended attribute on `path` with an optional
+    /// authenticated caller token; see [`AccessConfig`]. Without configuration
+    /// this is [`write_ea`]. A token must satisfy the native DACL for
+    /// `FILE_WRITE_EA`; with a mapping configured as well, an explicit `$LXMOD`
+    /// must also grant its class the write bit.
+    pub fn write_ea_with(
+        &self,
+        path: &str,
+        name: &[u8],
+        value: &[u8],
+        flags: u8,
+        config: &AccessConfig,
+    ) -> Result<(), Error> {
+        self.authorize_data_write(
+            path,
+            config,
+            crate::posix_mode::FILE_WRITE_EA,
+            crate::posix_mode::CLASS_WRITE,
+        )?;
         write::write_ea(&self.image, path, name, value, flags).map_err(Error::from)
     }
 
     pub fn remove_ea(&self, path: &str, name: &[u8]) -> Result<(), Error> {
+        self.remove_ea_with(path, name, &AccessConfig::default())
+    }
+
+    /// Remove an extended attribute from `path` with an optional authenticated
+    /// caller token; see [`AccessConfig`]. Without configuration this is
+    /// [`remove_ea`]. A token must satisfy the native DACL for `FILE_WRITE_EA`;
+    /// with a mapping configured as well, an explicit `$LXMOD` must also grant
+    /// its class the write bit.
+    pub fn remove_ea_with(
+        &self,
+        path: &str,
+        name: &[u8],
+        config: &AccessConfig,
+    ) -> Result<(), Error> {
+        self.authorize_data_write(
+            path,
+            config,
+            crate::posix_mode::FILE_WRITE_EA,
+            crate::posix_mode::CLASS_WRITE,
+        )?;
         write::remove_ea(&self.image, path, name).map_err(Error::from)
     }
 

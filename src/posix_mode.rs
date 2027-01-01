@@ -52,6 +52,8 @@ const S_IFDIR: u16 = 0o040_000;
 
 /// `FILE_WRITE_DATA`: the right a caller needs to write or truncate a file's `$DATA`.
 pub const FILE_WRITE_DATA: u32 = 0x2;
+/// `FILE_WRITE_EA`: the right a caller needs to write or remove a file's extended attributes.
+pub const FILE_WRITE_EA: u32 = 0x10;
 /// `FILE_ADD_FILE`: the directory right to create a file.
 pub const FILE_ADD_FILE: u32 = 0x2;
 /// `FILE_ADD_SUBDIRECTORY`: the directory right to create a directory.
