@@ -770,6 +770,86 @@ fn configured_create_enforces_the_explicit_unix_mode_with_the_native_dacl() {
 }
 
 #[test]
+fn configured_creation_in_a_setgid_directory_inherits_its_group() {
+    let img = volume("create_setgid_group");
+    let root_user = sid(&[21, 1, 2, 3, 1], 5);
+    let inherited_group = sid(&[21, 1, 2, 3, 777], 5);
+    let owner = AccessConfig::default()
+        .with_mapping(
+            SidMapping::new()
+                .with_user(0, root_user)
+                .with_group(777, inherited_group)
+                .with_user(1000, mapped_user())
+                .with_group(100, mapped_group()),
+        )
+        .with_token(token_for_user(mapped_user()));
+    let create_sd = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(0, 0, FILE_GENERIC_READ | 0x2 | 0x4, &everyone_sid())],
+    );
+    attach_descriptor(&img, "/", &create_sd);
+    write::set_unix_metadata(
+        Path::new(&img),
+        "/",
+        &UnixMetadata {
+            uid: Some(0),
+            gid: Some(777),
+            mode: Some(0o042_777),
+        },
+    )
+    .expect("set setgid root metadata");
+
+    let fs = Filesystem::mount(&img).unwrap();
+    let gid = |path: &str| {
+        write::read_unix_metadata(Path::new(&img), path)
+            .expect("read unix metadata")
+            .gid
+    };
+
+    fs.create_file_with("/", "inherited", &owner)
+        .expect("the world-writable setgid root allows creation");
+    assert_eq!(
+        gid("/inherited"),
+        Some(777),
+        "a file created in a set-group-ID directory takes the directory's group, not the caller's"
+    );
+    fs.mkdir_with("/", "inherited-dir", &owner)
+        .expect("the setgid root allows directory creation");
+    assert_eq!(
+        gid("/inherited-dir"),
+        Some(777),
+        "a directory created in a set-group-ID directory takes the directory's group too"
+    );
+
+    fs.create_file("/", "default")
+        .expect("the unconfigured create path is unchanged");
+    assert_eq!(
+        gid("/default"),
+        None,
+        "without a configured caller creation leaves the child's group alone"
+    );
+
+    write::set_unix_metadata(
+        Path::new(&img),
+        "/",
+        &UnixMetadata {
+            uid: None,
+            gid: None,
+            mode: Some(0o040_777),
+        },
+    )
+    .expect("clear the root's setgid bit");
+    fs.create_file_with("/", "not-inherited", &owner)
+        .expect("the world-writable root still allows creation");
+    assert_eq!(
+        gid("/not-inherited"),
+        None,
+        "a directory without the set-group-ID bit passes no group to its child"
+    );
+}
+
+#[test]
 fn configured_rename_enforces_the_explicit_unix_mode_with_the_native_dacl() {
     let img = volume("rename_mode_together");
     let root_user = sid(&[21, 1, 2, 3, 1], 5);
