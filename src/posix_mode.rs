@@ -5,6 +5,10 @@
 //!
 //! 1. WSL's `$LXMOD` extended attribute, when the file carries a valid 4-byte
 //!    value, is the exact mode the file's Linux owner set (`unix_metadata`).
+//!    When the attribute is present but malformed or names another kind, the
+//!    label cannot be trusted: the mode fails closed to its type bits alone
+//!    and enforcement refuses rather than treating it as absent and falling
+//!    back to the descriptor's synthesized permissions.
 //! 2. Otherwise the mode's permission bits come from the file's Windows
 //!    security descriptor: its own `$SECURITY_DESCRIPTOR` attribute, else the
 //!    `$Secure:$SDS` entry its `$STANDARD_INFORMATION.security_id` names,
@@ -122,8 +126,12 @@ pub(crate) fn mode_for_record_io_configured<T: BlockIo + ?Sized>(
     file_attributes: u32,
     mapping: Option<&SidMapping>,
 ) -> u16 {
-    if let Some(mode) = wsl_mode_io(io, record_number, is_dir) {
-        return mode;
+    match explicit_mode_io(io, record_number, is_dir) {
+        ExplicitMode::Valid(mode) => return mode,
+        ExplicitMode::Invalid => {
+            return if is_dir { S_IFDIR } else { S_IFREG };
+        }
+        ExplicitMode::Absent => {}
     }
     let mut perms = 0u16;
     if let Some(descriptor) = descriptor_io(io, record_number, record) {
@@ -149,17 +157,51 @@ pub(crate) fn mode_for_record_io_configured<T: BlockIo + ?Sized>(
     kind | (perms & (MODE_READ | MODE_WRITE | 0o111))
 }
 
-/// `$LXMOD` when the file carries a valid 4-byte mode matching its kind.
-fn wsl_mode_io<T: BlockIo + ?Sized>(io: &mut T, record_number: u64, is_dir: bool) -> Option<u16> {
-    let raw =
-        read::read_attribute_value_if_present(io, record_number, AttrType::ExtendedAttribute, None)
-            .ok()
-            .flatten()?;
-    let eas = crate::ea_io::decode(&raw).ok()?;
-    let meta = crate::unix_metadata::from_eas(&eas).ok()?;
-    let mode = meta.mode?;
-    let checked = crate::unix_metadata::checked_mode(mode, is_dir).ok()?;
-    u16::try_from(checked).ok()
+/// What a file's explicit `$LXMOD` says: absent, a usable mode, or present
+/// but not evaluable (a malformed value, or a type naming another kind).
+enum ExplicitMode {
+    Absent,
+    Valid(u16),
+    Invalid,
+}
+
+/// Read the file's explicit `$LXMOD`.
+fn explicit_mode_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    record_number: u64,
+    is_dir: bool,
+) -> ExplicitMode {
+    let raw = match read::read_attribute_value_if_present(
+        io,
+        record_number,
+        AttrType::ExtendedAttribute,
+        None,
+    ) {
+        Ok(Some(raw)) => raw,
+        Ok(None) | Err(_) => return ExplicitMode::Absent,
+    };
+    let eas = match crate::ea_io::decode(&raw) {
+        Ok(eas) => eas,
+        Err(_) => return ExplicitMode::Absent,
+    };
+    let carries_lxmod = eas
+        .iter()
+        .any(|ea| ea.name.eq_ignore_ascii_case(crate::unix_metadata::LXMOD));
+    let meta = match crate::unix_metadata::from_eas(&eas) {
+        Ok(meta) => meta,
+        Err(_) if carries_lxmod => return ExplicitMode::Invalid,
+        Err(_) => return ExplicitMode::Absent,
+    };
+    let Some(mode) = meta.mode else {
+        return ExplicitMode::Absent;
+    };
+    match crate::unix_metadata::checked_mode(mode, is_dir)
+        .ok()
+        .and_then(|checked| u16::try_from(checked).ok())
+    {
+        Some(checked) => ExplicitMode::Valid(checked),
+        None => ExplicitMode::Invalid,
+    }
 }
 
 /// The file's security descriptor: its own attribute, else the `$SDS` entry
@@ -283,8 +325,14 @@ pub fn check_unix_permission_io<T: BlockIo + ?Sized>(
     token: &Token,
     desired: u16,
 ) -> Result<(), Error> {
-    let Some(mode) = wsl_mode_io(io, record_number, is_dir) else {
-        return Ok(());
+    let mode = match explicit_mode_io(io, record_number, is_dir) {
+        ExplicitMode::Absent => return Ok(()),
+        ExplicitMode::Valid(mode) => mode,
+        ExplicitMode::Invalid => {
+            return Err(Error::refused(
+                "access denied: the file's $LXMOD is malformed or names another kind",
+            ));
+        }
     };
     let Some((owner, group)) = mapped_owner_group(io, record_number, mapping) else {
         return Err(Error::refused(
