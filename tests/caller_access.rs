@@ -1597,3 +1597,86 @@ fn configured_truncate_strips_set_id_bits_from_the_explicit_mode() {
         "without a configured caller the default path leaves the explicit mode alone"
     );
 }
+
+#[test]
+fn a_malformed_explicit_lxmod_fails_closed_instead_of_falling_back() {
+    let img = volume("malformed_lxmod");
+    let whole = ace(
+        0,
+        0,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+        &everyone_sid(),
+    );
+    let sd = descriptor(&descriptor_owner(), &descriptor_group(), &[whole]);
+    attach_descriptor(&img, "/file", &sd);
+    {
+        let mut io = PathIo::open_rw(Path::new(&img)).expect("open");
+        write::set_unix_metadata_io(
+            &mut io,
+            "/file",
+            &UnixMetadata {
+                uid: Some(1000),
+                gid: Some(100),
+                mode: None,
+            },
+        )
+        .expect("set explicit uid and gid without a mode");
+    }
+    let fs = Filesystem::mount(&img).unwrap();
+    assert_eq!(
+        fs.stat("/file").unwrap().mode,
+        0o100666,
+        "without an explicit $LXMOD the descriptor's Everyone ACE synthesizes 0666"
+    );
+
+    let mapping = SidMapping::new()
+        .with_user(1000, mapped_user())
+        .with_group(100, mapped_group());
+    let owner = AccessConfig::default()
+        .with_mapping(mapping)
+        .with_token(token_for_user(mapped_user()));
+    let mut buf = [0u8; 1];
+
+    fs.write_ea("/file", b"$LXMOD", &[0x77, 0x77, 0x77], 0)
+        .expect("write a three-byte $LXMOD label");
+    assert_eq!(
+        fs.read_file_with("/file", 0, &mut buf, &owner)
+            .unwrap_err()
+            .kind(),
+        Kind::Refused,
+        "an explicit $LXMOD that does not decode must refuse rather than bypass the POSIX-mode check"
+    );
+    assert_eq!(
+        fs.stat("/file").unwrap().mode,
+        0o100000,
+        "a malformed explicit $LXMOD fails closed instead of reporting synthesized permissions"
+    );
+
+    fs.write_ea("/file", b"$LXMOD", &0o040_600u32.to_le_bytes(), 0)
+        .expect("write a directory-typed $LXMOD on a regular file");
+    assert_eq!(
+        fs.read_file_with("/file", 0, &mut buf, &owner)
+            .unwrap_err()
+            .kind(),
+        Kind::Refused,
+        "a $LXMOD naming another kind cannot be evaluated and must refuse"
+    );
+    assert_eq!(
+        fs.stat("/file").unwrap().mode,
+        0o100000,
+        "a kind-mismatched $LXMOD fails closed too"
+    );
+
+    fs.write_ea("/file", b"$LXMOD", &0o100_640u32.to_le_bytes(), 0)
+        .expect("restore a valid owner-read group-read label");
+    assert_eq!(
+        fs.stat("/file").unwrap().mode,
+        0o100640,
+        "a valid explicit $LXMOD is reported exactly"
+    );
+    assert_eq!(
+        fs.read_file_with("/file", 0, &mut buf, &owner).unwrap(),
+        1,
+        "the mapped owner's read bit allows the read once the label is valid"
+    );
+}
