@@ -409,6 +409,43 @@ mod tests {
     }
 
     #[test]
+    fn explicit_id_mapping_looks_up_both_directions_and_refuses_excessive_groups() {
+        let owner_sid = sid(&[21, 1, 2, 3, 1001], 5);
+        let primary_sid = sid(&[21, 1, 2, 3, 513], 5);
+        let mapping = SidMapping::new()
+            .with_user(1000, owner_sid.clone())
+            .with_group(100, primary_sid.clone());
+        assert_eq!(mapping.user_sid(1000), Some(owner_sid.as_slice()));
+        assert_eq!(mapping.group_sid(100), Some(primary_sid.as_slice()));
+        assert_eq!(mapping.user_id(&owner_sid), Some(1000));
+        assert_eq!(mapping.group_id(&primary_sid), Some(100));
+        assert_eq!(mapping.user_id(&primary_sid), None);
+        assert_eq!(mapping.group_id(&owner_sid), None);
+        assert_eq!(mapping.user_id(&sid(&[21, 1, 2, 3, 3001], 5)), None);
+        assert_eq!(mapping.group_id(&sid(&[21, 1, 2, 3, 3002], 5)), None);
+
+        let meta = UnixMetadata {
+            uid: Some(1000),
+            gid: Some(100),
+            mode: None,
+        };
+        let mut at_limit = vec![100; MAX_SUPPLEMENTARY_GROUPS];
+        at_limit.truncate(MAX_SUPPLEMENTARY_GROUPS);
+        // The bound applies to the caller's supplied list, duplicates included.
+        let token = token_for(&meta, &mapping, &at_limit).expect("the supported maximum builds");
+        assert!(token.groups.iter().any(|(s, _)| *s == primary_sid));
+        let mut excessive = at_limit;
+        excessive.push(100);
+        let err = token_for(&meta, &mapping, &excessive)
+            .expect_err("more supplementary GIDs than supported are refused");
+        assert_eq!(err.kind(), crate::error::Kind::Refused);
+        assert!(
+            err.to_string().contains("supplementary"),
+            "the refusal names the excessive supplementary groups: {err}"
+        );
+    }
+
+    #[test]
     fn unmapped_ids_are_refused_instead_of_bypassing_policy() {
         let mapping = SidMapping::new().with_user(1000, vec![1, 1, 0, 0, 0, 0, 0, 5]);
         assert!(token_for(
