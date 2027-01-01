@@ -800,6 +800,39 @@ impl Filesystem {
     }
 
     pub fn delete_named_stream(&self, path: &str, stream_name: &str) -> Result<(), Error> {
+        self.delete_named_stream_with(path, stream_name, &AccessConfig::default())
+    }
+
+    /// Delete a named `$DATA` stream with an optional authenticated caller
+    /// token; see [`AccessConfig`]. Without configuration this is
+    /// [`delete_named_stream`]. A token must satisfy the file's native DACL
+    /// for `DELETE`; with a mapping configured as well, an explicit `$LXMOD`
+    /// must also grant its class the write bit.
+    pub fn delete_named_stream_with(
+        &self,
+        path: &str,
+        stream_name: &str,
+        config: &AccessConfig,
+    ) -> Result<(), Error> {
+        if let Some(token) = &config.token {
+            let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
+            let rec = read::resolve_path(&mut io, path).map_err(Error::from)?;
+            crate::posix_mode::check_access_record_io(
+                &mut io,
+                rec,
+                token,
+                crate::access_check::DELETE,
+            )?;
+            if let Some(mapping) = &config.mapping {
+                crate::posix_mode::check_unix_permission_record_io(
+                    &mut io,
+                    rec,
+                    mapping,
+                    token,
+                    crate::posix_mode::CLASS_WRITE,
+                )?;
+            }
+        }
         write::delete_named_stream(&self.image, path, stream_name).map_err(Error::from)
     }
 
