@@ -18,6 +18,7 @@ otherwise.
 
 ### Added
 
+- **The explicit SID mapping maps both ways and bounds supplementary groups** (#1586). `unix_metadata::SidMapping::user_id` and `group_id` return the Unix UID or GID a named SID maps to and `None` for an unnamed one; `token_for` accepts at most `MAX_SUPPLEMENTARY_GROUPS` (1024) supplied supplementary GIDs and refuses more instead of truncating, so unmapped or excessive identities are refused rather than bypassing a deny ACE.
 - **Changing a file's owner moves its quota charge** (#1586). `descriptor_edit::write_io` moves an existing file's charge in `$Extend\$Quota:$Q` from its old owner to the new owner SID, adding the new owner's `$O` mapping and `$Q` entry when the SID is new to the volume, refusing an old owner whose `$Q` entry is missing or charged less than the file without writing, and refusing an enforced hard-limit overshoot before writing the descriptor or `$Secure`.
 - **Quota enforcement refuses creation past a hard limit and resolves owner SIDs** (#1586). On a volume tracking and enforcing quotas, `write::create_file_io` and `write::mkdir_io` use the created file's descriptor owner SID, mapping it through `$O` and adding a new `$O`/`$Q` entry for an unknown SID, and refuse with `NoSpace` before writing when the new record's charge would exceed the owner's `$Q` hard limit; tracking without enforcement still charges past it.
 
