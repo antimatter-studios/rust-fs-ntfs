@@ -445,7 +445,7 @@ impl Filesystem {
     ) -> Result<u64, Error> {
         self.authorize_create(parent, config, crate::posix_mode::FILE_ADD_FILE)?;
         let rec = write::create_file(&self.image, parent, basename).map_err(Error::from)?;
-        self.inherit_setgid_group_after_configured_create(parent, basename, config)?;
+        self.inherit_setgid_after_configured_create(parent, basename, config, false)?;
         Ok(rec)
     }
 
@@ -467,20 +467,22 @@ impl Filesystem {
     ) -> Result<u64, Error> {
         self.authorize_create(parent, config, crate::posix_mode::FILE_ADD_SUBDIRECTORY)?;
         let rec = write::mkdir(&self.image, parent, basename).map_err(Error::from)?;
-        self.inherit_setgid_group_after_configured_create(parent, basename, config)?;
+        self.inherit_setgid_after_configured_create(parent, basename, config, true)?;
         Ok(rec)
     }
 
     /// Give a child created through a configured create the parent directory's
     /// group when the parent's explicit `$LXMOD` has set-group-ID, as Linux
-    /// does. A parent without `$LXMOD`, without the set-group-ID bit or
-    /// without `$LXGID` leaves the child's metadata alone, and the
-    /// unconfigured create paths do not touch it.
-    fn inherit_setgid_group_after_configured_create(
+    /// does, and give a new directory the set-group-ID bit too. A parent
+    /// without `$LXMOD`, without the set-group-ID bit or without `$LXGID`
+    /// leaves the child's metadata alone, and the unconfigured create paths do
+    /// not touch it.
+    fn inherit_setgid_after_configured_create(
         &self,
         parent: &str,
         basename: &str,
         config: &AccessConfig,
+        is_dir: bool,
     ) -> Result<(), Error> {
         if config.token.is_none() {
             return Ok(());
@@ -492,15 +494,20 @@ impl Filesystem {
         let Some(gid) = meta.gid else {
             return Ok(());
         };
-        write::set_unix_metadata(
-            &self.image,
-            &child_path_of(parent, basename),
-            &UnixMetadata {
-                gid: Some(gid),
-                ..UnixMetadata::default()
-            },
-        )
-        .map_err(Error::from)
+        let child = child_path_of(parent, basename);
+        let mut inherited = UnixMetadata {
+            gid: Some(gid),
+            ..UnixMetadata::default()
+        };
+        if is_dir {
+            let child_meta = write::read_unix_metadata(&self.image, &child).map_err(Error::from)?;
+            let mode = match child_meta.mode {
+                Some(mode) => mode | 0o2000,
+                None => u32::from(self.stat(&child)?.mode) | 0o2000,
+            };
+            inherited.mode = Some(mode);
+        }
+        write::set_unix_metadata(&self.image, &child, &inherited).map_err(Error::from)
     }
 
     /// Enforce `config` on creating an entry in `parent`: a supplied token
