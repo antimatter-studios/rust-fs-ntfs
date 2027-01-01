@@ -9,9 +9,11 @@ use std::path::Path;
 use fs_ntfs::access_check::{Privileges, Token, SE_GROUP_ENABLED};
 use fs_ntfs::attr_io::AttrType;
 use fs_ntfs::block_io::PathIo;
+use fs_ntfs::descriptor_edit::Edit;
 use fs_ntfs::error::Kind;
 use fs_ntfs::facade::Filesystem;
 use fs_ntfs::posix_mode::AccessConfig;
+use fs_ntfs::security_descriptor::SecurityDescriptor;
 use fs_ntfs::unix_metadata::{SidMapping, UnixMetadata};
 use fs_ntfs::{mkfs, read, sds, write};
 
@@ -113,6 +115,8 @@ fn token_for_user(user: Vec<u8>) -> Token {
 const FILE_WRITE_DATA: u32 = 0x2;
 const FILE_WRITE_EA: u32 = 0x10;
 const DELETE: u32 = 0x0001_0000;
+const WRITE_DAC: u32 = 0x0004_0000;
+const WRITE_OWNER: u32 = 0x0008_0000;
 const FILE_GENERIC_READ: u32 = 0x0012_0089;
 const FILE_GENERIC_WRITE: u32 = 0x0012_0116;
 
@@ -1087,4 +1091,110 @@ fn configured_ea_edits_enforce_the_explicit_unix_mode_with_the_native_dacl() {
     fs.remove_ea("/file", b"USER.DEFAULT")
         .expect("without a mapping and token the default remove path is unchanged");
     assert_eq!(ea_value(b"USER.DEFAULT"), None);
+}
+
+#[test]
+fn configured_security_descriptor_edits_enforce_the_explicit_unix_mode_with_the_native_dacl() {
+    let img = volume("security_edit_mode_together");
+    {
+        let mut io = PathIo::open_rw(Path::new(&img)).expect("open");
+        write::set_unix_metadata_io(
+            &mut io,
+            "/file",
+            &UnixMetadata {
+                uid: Some(1000),
+                gid: Some(100),
+                mode: Some(0o100_600),
+            },
+        )
+        .expect("set unix metadata");
+    }
+    let edit_ace = ace(
+        0,
+        0,
+        FILE_GENERIC_READ | WRITE_DAC | WRITE_OWNER,
+        &everyone_sid(),
+    );
+    let sd = descriptor(&descriptor_owner(), &descriptor_group(), &[edit_ace]);
+    attach_descriptor(&img, "/file", &sd);
+
+    let mapping = SidMapping::new()
+        .with_user(1000, mapped_user())
+        .with_group(100, mapped_group());
+    let owner = AccessConfig::default()
+        .with_mapping(mapping.clone())
+        .with_token(token_for_user(mapped_user()));
+    let other = AccessConfig::default()
+        .with_mapping(mapping)
+        .with_token(token_for_user(other_user()));
+
+    let fs = Filesystem::mount(&img).unwrap();
+    let current = || sds::file_descriptor(Path::new(&img), "/file").expect("read descriptor");
+    let before = current();
+    let protect = [Edit::SetDaclProtected(true)];
+    assert_eq!(
+        fs.edit_security_descriptor_with("/file", &protect, &other)
+            .unwrap_err()
+            .kind(),
+        Kind::Refused,
+        "the native DACL grants WRITE_DAC, but the other class has no explicit mode write bit"
+    );
+    assert_eq!(
+        current(),
+        before,
+        "a refused ACL edit leaves the descriptor unchanged"
+    );
+
+    fs.edit_security_descriptor_with("/file", &protect, &owner)
+        .expect("the mapped owner's write bit and the native DACL both allow the ACL edit");
+    let protected = current();
+    assert_ne!(protected, before);
+    let parsed = SecurityDescriptor::parse(&protected).expect("edited descriptor parses");
+    assert_eq!(
+        parsed.header.control & fs_ntfs::descriptor_edit::DACL_PROTECTED,
+        fs_ntfs::descriptor_edit::DACL_PROTECTED,
+        "the planned DACL protection was written"
+    );
+
+    let set_owner = [Edit::SetOwner(mapped_user())];
+    fs.edit_security_descriptor_with("/file", &set_owner, &other)
+        .expect_err("the other class has no explicit mode write bit for an owner edit");
+    assert_eq!(
+        current(),
+        protected,
+        "a refused owner edit leaves the descriptor unchanged"
+    );
+    fs.edit_security_descriptor_with("/file", &set_owner, &owner)
+        .expect("the mapped owner's write bit and WRITE_OWNER allow assigning itself");
+    let owned = current();
+    let parsed = SecurityDescriptor::parse(&owned).expect("owned descriptor parses");
+    assert_eq!(
+        parsed.owner.map(|sid| sid.as_bytes().to_vec()),
+        Some(mapped_user()),
+        "the new owner SID was written"
+    );
+
+    let read_only = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(0, 0, FILE_GENERIC_READ, &everyone_sid())],
+    );
+    attach_descriptor(&img, "/file", &read_only);
+    let locked = current();
+    assert_eq!(
+        fs.edit_security_descriptor_with("/file", &protect, &owner)
+            .unwrap_err()
+            .kind(),
+        Kind::Refused,
+        "the explicit mode grants write to the owner, but the native DACL does not grant WRITE_DAC"
+    );
+    assert_eq!(
+        current(),
+        locked,
+        "a refused native-DACL edit leaves the descriptor unchanged"
+    );
+
+    fs.edit_security_descriptor("/file", &protect)
+        .expect("without a mapping and token the default path enforces no POSIX mode or DACL");
+    assert_ne!(current(), locked);
 }
