@@ -5286,11 +5286,19 @@ pub(crate) fn plan_quota_owner_change_io<T: BlockIo + ?Sized>(
     new_owner_sid: &[u8],
 ) -> Result<Option<QuotaOwnerChange>, Error> {
     let rec = resolve_path_to_record_number_io(io, file_path)?;
-    let (_, record) = read_mft_record_io(io, rec)?;
+    let (params, record) = read_mft_record_io(io, rec)?;
     let Some((old_owner, charged)) = quota_charge_of(&record).filter(|&(o, c)| o != 0 && c != 0)
     else {
         return Ok(None);
     };
+    let due = quota_charge_due_io(io, rec, &record, params.file_record_size)?;
+    if due != charged {
+        return Err(Error::io(format!(
+            "record {rec} is charged {charged} bytes in $STANDARD_INFORMATION but its streams \
+             cost {due} bytes; the per-file charge drifted and chkdsk rebuilds the quota \
+             accounting"
+        )));
+    }
     let path = view_index::QUOTA_PATH;
     let quota_rec = resolve_path_to_record_number_io(io, path).map_err(|e| {
         e.context(format!(
