@@ -57,7 +57,7 @@ esac
 
 names="$(printf '%s\n' "$check" | sed -nE "s/^ *([a-z0-9-]+) +'v1'.*/\1/p")"
 [ -n "$names" ] || { bad "siblings:check names its siblings"; exit 1; }
-first="$(printf '%s\n' "$names" | head -n 1)"
+first="$(printf '%s\n' "$names" | sed -n '1p')"
 last="$(printf '%s\n' "$names" | tail -n 1)"
 
 # --- A scratch upstream: v1 is tagged, main is one commit past it. ---------
@@ -83,8 +83,10 @@ done
 
 run() { (cd "$root/this" && bash -c "$1") 2>&1; }
 
-# Whether a report carries a line matching the pattern.
-reports() { printf '%s\n' "$2" | grep -qE -- "$1"; }
+# Whether a report carries a line matching the pattern. A here-string feeds
+# grep without a pipe: a quiet grep exits at its first match, and a writer
+# still sending a larger variable would die of SIGPIPE under pipefail (#1382).
+reports() { grep -qE -- "$1" <<<"$2"; }
 
 # The assertion is proved against an output larger than a pipe buffer whose
 # match is on the first line: a quiet grep that closes the pipe early can make
