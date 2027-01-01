@@ -111,6 +111,7 @@ fn token_for_user(user: Vec<u8>) -> Token {
 }
 
 const FILE_WRITE_DATA: u32 = 0x2;
+const DELETE: u32 = 0x0001_0000;
 const FILE_GENERIC_READ: u32 = 0x0012_0089;
 const FILE_GENERIC_WRITE: u32 = 0x0012_0116;
 
@@ -917,4 +918,79 @@ fn configured_rename_enforces_the_explicit_unix_mode_with_the_native_dacl() {
     fs.rename("/dest/moved", "default")
         .expect("without a mapping and token the default rename path is unchanged");
     assert!(fs.stat("/dest/default").is_ok());
+}
+
+#[test]
+fn configured_named_stream_deletes_enforce_the_explicit_unix_mode_with_the_native_dacl() {
+    let img = volume("stream_delete_mode_together");
+    {
+        let mut io = PathIo::open_rw(Path::new(&img)).expect("open");
+        write::set_unix_metadata_io(
+            &mut io,
+            "/file",
+            &UnixMetadata {
+                uid: Some(1000),
+                gid: Some(100),
+                mode: Some(0o100_600),
+            },
+        )
+        .expect("set unix metadata");
+        write::write_named_stream_io(&mut io, "/file", "s", b"present").expect("write stream");
+    }
+    let delete_ace = ace(0, 0, FILE_GENERIC_READ | DELETE, &everyone_sid());
+    let sd = descriptor(&descriptor_owner(), &descriptor_group(), &[delete_ace]);
+    attach_descriptor(&img, "/file", &sd);
+
+    let mapping = SidMapping::new()
+        .with_user(1000, mapped_user())
+        .with_group(100, mapped_group());
+    let owner = AccessConfig::default()
+        .with_mapping(mapping.clone())
+        .with_token(token_for_user(mapped_user()));
+    let other = AccessConfig::default()
+        .with_mapping(mapping)
+        .with_token(token_for_user(other_user()));
+
+    let fs = Filesystem::mount(&img).unwrap();
+    let stream = |name: &str| {
+        let mut io = PathIo::open_ro(Path::new(&img)).expect("open");
+        let rec = read::resolve_path(&mut io, "/file").expect("resolve");
+        read::read_attribute_value_if_present(&mut io, rec, AttrType::Data, Some(name))
+            .expect("read stream")
+    };
+    assert_eq!(stream("s").as_deref(), Some(&b"present"[..]));
+
+    fs.delete_named_stream_with("/file", "s", &other)
+        .expect_err("the other class has no mode write bit");
+    assert_eq!(
+        stream("s").as_deref(),
+        Some(&b"present"[..]),
+        "a refused named-stream delete leaves the stream"
+    );
+
+    fs.delete_named_stream_with("/file", "s", &owner)
+        .expect("the mapped owner's write bit and the native DACL both allow the delete");
+    assert_eq!(stream("s"), None);
+
+    fs.write_named_stream("/file", "s", b"again")
+        .expect("write stream");
+    let read_only = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(0, 0, FILE_GENERIC_READ, &everyone_sid())],
+    );
+    attach_descriptor(&img, "/file", &read_only);
+    fs.delete_named_stream_with("/file", "s", &owner)
+        .expect_err(
+            "the mode grants write to the owner, but the native DACL does not grant DELETE",
+        );
+    assert_eq!(
+        stream("s").as_deref(),
+        Some(&b"again"[..]),
+        "a refused named-stream delete leaves the stream unchanged"
+    );
+
+    fs.delete_named_stream("/file", "s")
+        .expect("without a mapping and token the default path enforces no POSIX mode or DACL");
+    assert_eq!(stream("s"), None);
 }
