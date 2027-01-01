@@ -12073,6 +12073,51 @@ mod tests {
     }
 
     #[test]
+    fn writing_a_sparse_file_past_an_enforced_hard_limit_is_refused_without_writing() {
+        let mut dev = fresh_vol();
+        let quota_rec = resolve_path_to_record_number_io(&mut dev, view_index::QUOTA_PATH).unwrap();
+        let control_key = QUOTA_CONTROL_OWNER.to_le_bytes();
+        let mut control =
+            view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &control_key)
+                .unwrap()
+                .unwrap();
+        control[QUOTA_DATA_FLAGS..QUOTA_DATA_FLAGS + 4]
+            .copy_from_slice(&(QUOTA_FLAG_TRACKING_ENABLED | 0x20).to_le_bytes());
+        view_index::put_io(
+            &mut dev,
+            quota_rec,
+            view_index::QUOTA_INDEX,
+            &control_key,
+            &control,
+        )
+        .unwrap();
+        create_file_io(&mut dev, "/", "limited.bin").unwrap();
+        let owner_key = 0x100u32.to_le_bytes();
+        let mut q = view_index::data_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key)
+            .unwrap()
+            .unwrap();
+        let used = u64::from_le_bytes(
+            q[QUOTA_DATA_BYTES_USED..QUOTA_DATA_BYTES_USED + 8]
+                .try_into()
+                .unwrap(),
+        );
+        // One cluster past the file's record: the 8192-byte sparse write
+        // allocates one whole 16-cluster sparse unit (64 KiB), which is what
+        // Windows charges it.
+        q[QUOTA_DATA_HARD_LIMIT..QUOTA_DATA_HARD_LIMIT + 8]
+            .copy_from_slice(&(used + 4096).to_le_bytes());
+        view_index::put_io(&mut dev, quota_rec, view_index::QUOTA_INDEX, &owner_key, &q).unwrap();
+        let before = dev.snapshot();
+        let mut data = vec![0u8; 8192];
+        data[..4096].fill(0x33);
+        let err = write_sparse_file_io(&mut dev, "/limited.bin", &data)
+            .expect_err("a sparse write past the hard limit");
+        assert_eq!(err.kind(), crate::error::Kind::NoSpace, "{err}");
+        assert!(err.contains("hard limit"), "{err}");
+        dev.assert_unchanged(&before, "refused sparse write changed the volume");
+    }
+
+    #[test]
     fn crossing_the_warning_limit_records_and_clears_the_exceeded_time() {
         let mut dev = fresh_vol();
         let quota_rec = resolve_path_to_record_number_io(&mut dev, view_index::QUOTA_PATH).unwrap();
