@@ -57,7 +57,7 @@ esac
 
 names="$(printf '%s\n' "$check" | sed -nE "s/^ *([a-z0-9-]+) +'v1'.*/\1/p")"
 [ -n "$names" ] || { bad "siblings:check names its siblings"; exit 1; }
-first="$(printf '%s\n' "$names" | head -n 1)"
+first="$(printf '%s\n' "$names" | sed -n '1p')"
 last="$(printf '%s\n' "$names" | tail -n 1)"
 
 # --- A scratch upstream: v1 is tagged, main is one commit past it. ---------
@@ -83,11 +83,25 @@ done
 
 run() { (cd "$root/this" && bash -c "$1") 2>&1; }
 
+# Whether a report carries a line matching the pattern. A here-string feeds
+# grep without a pipe: a quiet grep exits at its first match, and a writer
+# still sending a larger variable would die of SIGPIPE under pipefail (#1382).
+reports() { grep -qE -- "$1" <<<"$2"; }
+
+# The assertion is proved against an output larger than a pipe buffer whose
+# match is on the first line: a quiet grep that closes the pipe early can make
+# its writer die of SIGPIPE under pipefail even though the line is there.
+oversized="$(printf '  alpha ok   v1\n%1048576s\n' '')"
+reports "^  alpha +ok " "$oversized" && ok \
+    || bad "the report assertion finds a first-line match in an oversized output"
+reports "^  beta +ok " "$oversized" && bad "the report assertion matched an absent sibling" \
+    || ok
+
 # siblings:check: every sibling present and at the pin, gate open.
 out="$(run "$check")"; rc=$?
 [ "$rc" -eq 0 ] && ok || bad "siblings:check passes when a sibling is a worktree (rc=$rc): $out"
 for n in $names; do
-    printf '%s\n' "$out" | grep -qE "^  $n +ok " && ok \
+    reports "^  $n +ok " "$out" && ok \
         || bad "siblings:check reports $n ok; it said: $out"
 done
 case "$out" in
@@ -110,7 +124,7 @@ if [ "$last" != "$first" ]; then
     rm -rf "${root:?}/$last"
     out="$(run "$check")"; rc=$?
     [ "$rc" -ne 0 ] && ok || bad "siblings:check fails when $last is missing"
-    printf '%s\n' "$out" | grep -qE "^  $last +MISSING" && ok \
+    reports "^  $last +MISSING" "$out" && ok \
         || bad "siblings:check reports the missing $last; it said: $out"
     out="$(run "$sync")"; rc=$?
     [ "$rc" -eq 0 ] && ok || bad "siblings exits 0 fetching a missing sibling (rc=$rc): $out"
