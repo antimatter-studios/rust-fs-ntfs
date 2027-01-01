@@ -6187,7 +6187,7 @@ pub(crate) fn quota_charge_due(record: &[u8], record_size: u64) -> u64 {
 /// every stream's allocation, whichever record holds it. Extension records
 /// are not charged themselves; what Windows charges for them is not
 /// measured yet (#1093).
-fn quota_charge_due_io<T: BlockIo + ?Sized>(
+pub(crate) fn quota_charge_due_io<T: BlockIo + ?Sized>(
     io: &mut T,
     rec: u64,
     record: &[u8],
