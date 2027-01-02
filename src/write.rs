@@ -10945,6 +10945,13 @@ pub fn rename(image: &Path, old_path: &str, new_basename: &str) -> Result<(), Er
     rename_io(&mut io, old_path, new_basename)
 }
 
+/// Rename a file to a new basename, atomically replacing an existing
+/// destination entry in the same directory; see [`rename_replace_io`].
+pub fn rename_replace(image: &Path, old_path: &str, new_basename: &str) -> Result<(), Error> {
+    let mut io = open_for_write(image)?;
+    rename_replace_io(&mut io, old_path, new_basename, true)
+}
+
 pub fn rename_io<T: BlockIo + ?Sized>(
     io: &mut T,
     old_path: &str,

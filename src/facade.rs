@@ -818,19 +818,71 @@ impl Filesystem {
         self.rename_replace_with(old_path, new_basename, &AccessConfig::default())
     }
 
-    /// Rename `old_path` to `new_basename`, replacing an existing destination
-    /// entry, with an optional authenticated caller token; see [`AccessConfig`].
+    /// Rename `old_path` to `new_basename`, atomically replacing an existing
+    /// destination entry, with an optional authenticated caller token; see
+    /// [`AccessConfig`]. Without configuration this is [`rename_replace`]. A
+    /// token must satisfy the source entry's native DACL for `DELETE` and the
+    /// parent directory's native DACL for `FILE_ADD_FILE` or
+    /// `FILE_ADD_SUBDIRECTORY`; when a destination entry exists it must also
+    /// allow `DELETE`, and with a mapping configured as well the parent's
+    /// explicit `$LXMOD` must grant its class write and execute and, if it is
+    /// sticky, own the replaced entry or the caller must own it or the parent.
     pub fn rename_replace_with(
         &self,
         old_path: &str,
         new_basename: &str,
         config: &AccessConfig,
     ) -> Result<(), Error> {
-        let _ = (old_path, new_basename, config);
-        Err(Error(
-            "rename_replace is not implemented".into(),
-            crate::error::Kind::Io,
-        ))
+        let parent = parent_path_of(old_path);
+        self.authorize_rename(old_path, &parent, config)?;
+        self.authorize_replaced_entry(old_path, &parent, new_basename, config)?;
+        write::rename_replace(&self.image, old_path, new_basename).map_err(Error::from)
+    }
+
+    /// Enforce `config` on the entry a replacing rename removes. With a
+    /// mapping alone, an unevaluated Linux policy attribute on the replaced
+    /// entry refuses; with a token, the replaced entry's native DACL must
+    /// grant `DELETE`, and with a mapping the parent's sticky-bit rule is
+    /// applied to the replaced entry too.
+    fn authorize_replaced_entry(
+        &self,
+        old_path: &str,
+        parent: &str,
+        new_basename: &str,
+        config: &AccessConfig,
+    ) -> Result<(), Error> {
+        if config.token.is_none() && config.mapping.is_none() {
+            return Ok(());
+        }
+        let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
+        let target = child_path_of(parent, new_basename);
+        let existing = match read::resolve_path(&mut io, &target) {
+            Ok(rec) => rec,
+            Err(_) => return Ok(()),
+        };
+        let source = read::resolve_path(&mut io, old_path).map_err(Error::from)?;
+        if existing == source {
+            return Ok(());
+        }
+        match &config.token {
+            None => crate::posix_mode::refuse_unsupported_policy_io(&mut io, existing)
+                .map_err(Error::from),
+            Some(token) => {
+                crate::posix_mode::check_access_record_io(
+                    &mut io,
+                    existing,
+                    token,
+                    crate::access_check::DELETE,
+                )?;
+                if let Some(mapping) = &config.mapping {
+                    let parent_rec = read::resolve_path(&mut io, parent).map_err(Error::from)?;
+                    crate::posix_mode::check_sticky_entry_io(
+                        &mut io, parent_rec, existing, mapping, token,
+                    )?;
+                }
+                Ok(())
+            }
+        }
     }
 
     pub fn truncate(&self, path: &str, new_size: u64) -> Result<u64, Error> {
