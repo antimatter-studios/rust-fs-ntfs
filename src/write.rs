@@ -2787,7 +2787,20 @@ pub fn create_file_io<T: BlockIo + ?Sized>(
     parent_path: &str,
     basename: &str,
 ) -> Result<u64, Error> {
-    let prepared = prepare_create_io(io, parent_path, basename, false, "create")?;
+    create_file_mode_io(io, parent_path, basename, 0o666)
+}
+
+/// [`create_file_io`] with the requested Linux creation permission bits
+/// (already masked by the caller's umask), so an inherited default POSIX ACL
+/// is masked by that mode instead of 0666. Refuses a mode naming another kind
+/// before anything is written.
+pub fn create_file_mode_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    parent_path: &str,
+    basename: &str,
+    mode: u32,
+) -> Result<u64, Error> {
+    let prepared = prepare_create_io(io, parent_path, basename, false, "create", mode)?;
     let charge = quota_charge_for_create_io(io, parent_path)?;
     let rec = match create_file_unstamped_io(io, parent_path, basename, prepared) {
         Ok(rec) => rec,
@@ -2806,19 +2819,6 @@ pub fn create_file_io<T: BlockIo + ?Sized>(
     Ok(rec)
 }
 
-/// [`create_file_io`] with the requested Linux creation permission bits
-/// (already masked by the caller's umask), so an inherited default POSIX ACL
-/// is masked by that mode instead of 0666.
-pub fn create_file_mode_io<T: BlockIo + ?Sized>(
-    io: &mut T,
-    parent_path: &str,
-    basename: &str,
-    mode: u32,
-) -> Result<u64, Error> {
-    let _ = mode;
-    create_file_io(io, parent_path, basename)
-}
-
 /// [`create_file_io`] without advancing the times of what it changed; see
 /// [`stamp_written_io`].
 /// What a new file or directory needs from its parent, validated before
@@ -2829,6 +2829,7 @@ struct PreparedCreate {
     parent_record_bytes: Vec<u8>,
     parent_has_overflow: bool,
     parent_default_acl: Option<Vec<crate::unix_metadata::PosixAclEntry>>,
+    creation_mode: u32,
 }
 
 /// Validate a create in `parent_path` before anything is written: the
@@ -2839,10 +2840,12 @@ fn prepare_create_io<T: BlockIo + ?Sized>(
     basename: &str,
     is_dir: bool,
     operation: &str,
+    mode: u32,
 ) -> Result<PreparedCreate, Error> {
     // The directory index is ordered by COLLATION_FILE_NAME, so a
     // lookup in it has to fold case the same way the insert did;
     // see `index_io::find_index_entry`.
+    crate::unix_metadata::checked_mode(mode, is_dir)?;
     let upcase = crate::upcase::UpcaseTable::load_io(io)?;
     validate_basename(basename)?;
 
@@ -2894,6 +2897,7 @@ fn prepare_create_io<T: BlockIo + ?Sized>(
         parent_record_bytes,
         parent_has_overflow,
         parent_default_acl,
+        creation_mode: mode,
     })
 }
 
@@ -2929,11 +2933,11 @@ fn inherit_posix_acl_into_new_record_io<T: BlockIo + ?Sized>(
     rec: u64,
     default: Option<&[crate::unix_metadata::PosixAclEntry]>,
     is_dir: bool,
+    mode: u32,
 ) -> Result<(), Error> {
     let Some(default) = default else {
         return Ok(());
     };
-    let mode = if is_dir { 0o777 } else { 0o666 };
     let access = crate::unix_metadata::inherit_posix_acl(default, mode)?;
     let access_bytes = crate::unix_metadata::encode_posix_acl(&access)?;
     let default_bytes = if is_dir {
@@ -2976,6 +2980,7 @@ fn create_file_unstamped_io<T: BlockIo + ?Sized>(
         parent_record_bytes,
         parent_has_overflow,
         parent_default_acl,
+        creation_mode,
     } = prepared;
 
     // Allocate a free MFT record.
@@ -3040,9 +3045,13 @@ fn create_file_unstamped_io<T: BlockIo + ?Sized>(
         ));
     }
 
-    if let Err(e) =
-        inherit_posix_acl_into_new_record_io(io, new_rec, parent_default_acl.as_deref(), false)
-    {
+    if let Err(e) = inherit_posix_acl_into_new_record_io(
+        io,
+        new_rec,
+        parent_default_acl.as_deref(),
+        false,
+        creation_mode,
+    ) {
         return Err(undo_new_record_io(
             io,
             &mbm,
@@ -4118,7 +4127,20 @@ pub fn mkdir_io<T: BlockIo + ?Sized>(
     parent_path: &str,
     basename: &str,
 ) -> Result<u64, Error> {
-    let prepared = prepare_create_io(io, parent_path, basename, true, "mkdir")?;
+    mkdir_mode_io(io, parent_path, basename, 0o777)
+}
+
+/// [`mkdir_io`] with the requested Linux creation permission bits (already
+/// masked by the caller's umask), so an inherited default POSIX ACL is masked
+/// by that mode instead of 0777. Refuses a mode naming another kind before
+/// anything is written.
+pub fn mkdir_mode_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    parent_path: &str,
+    basename: &str,
+    mode: u32,
+) -> Result<u64, Error> {
+    let prepared = prepare_create_io(io, parent_path, basename, true, "mkdir", mode)?;
     let charge = quota_charge_for_create_io(io, parent_path)?;
     let rec = match mkdir_unstamped_io(io, parent_path, basename, prepared) {
         Ok(rec) => rec,
@@ -4137,19 +4159,6 @@ pub fn mkdir_io<T: BlockIo + ?Sized>(
     Ok(rec)
 }
 
-/// [`mkdir_io`] with the requested Linux creation permission bits (already
-/// masked by the caller's umask), so an inherited default POSIX ACL is masked
-/// by that mode instead of 0777.
-pub fn mkdir_mode_io<T: BlockIo + ?Sized>(
-    io: &mut T,
-    parent_path: &str,
-    basename: &str,
-    mode: u32,
-) -> Result<u64, Error> {
-    let _ = mode;
-    mkdir_io(io, parent_path, basename)
-}
-
 /// [`mkdir_io`] without advancing the times of what it changed; see
 /// [`stamp_written_io`].
 fn mkdir_unstamped_io<T: BlockIo + ?Sized>(
@@ -4164,6 +4173,7 @@ fn mkdir_unstamped_io<T: BlockIo + ?Sized>(
         parent_record_bytes,
         parent_has_overflow,
         parent_default_acl,
+        creation_mode,
     } = prepared;
 
     let (mbm, new_rec) = crate::mft_bitmap::find_or_grow_free_record_io(io, 24)?;
@@ -4227,9 +4237,13 @@ fn mkdir_unstamped_io<T: BlockIo + ?Sized>(
         ));
     }
 
-    if let Err(e) =
-        inherit_posix_acl_into_new_record_io(io, new_rec, parent_default_acl.as_deref(), true)
-    {
+    if let Err(e) = inherit_posix_acl_into_new_record_io(
+        io,
+        new_rec,
+        parent_default_acl.as_deref(),
+        true,
+        creation_mode,
+    ) {
         return Err(undo_new_record_io(
             io,
             &mbm,
