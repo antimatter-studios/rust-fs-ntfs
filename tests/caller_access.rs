@@ -3476,3 +3476,89 @@ fn configured_unix_metadata_ownership_edits_strip_set_id_bits() {
         "unrelated EAs survive the ownership edit"
     );
 }
+
+#[test]
+fn configured_rename_replace_requires_delete_on_the_replaced_entry() {
+    let img = volume("rename_replace_delete");
+    let root_user = sid(&[21, 1, 2, 3, 1], 5);
+    let root_group = sid(&[21, 1, 2, 3, 2], 5);
+    let mapping = SidMapping::new()
+        .with_user(0, root_user)
+        .with_group(0, root_group)
+        .with_user(1000, mapped_user())
+        .with_group(100, mapped_group());
+    let owner = AccessConfig::default()
+        .with_mapping(mapping)
+        .with_token(token_for_user(mapped_user()));
+    let parent_sd = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(0, 0, FILE_GENERIC_READ | 0x2 | 0x4, &everyone_sid())],
+    );
+    let delete_sd = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(0, 0, FILE_GENERIC_READ | DELETE, &everyone_sid())],
+    );
+    let read_only = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(0, 0, FILE_GENERIC_READ, &everyone_sid())],
+    );
+    {
+        let mut io = PathIo::open_rw(Path::new(&img)).expect("open");
+        write::create_file_io(&mut io, "/", "dest").expect("create destination");
+        write::write_resident_contents_io(&mut io, "/dest", b"old").expect("write destination");
+    }
+    attach_descriptor(&img, "/", &parent_sd);
+    attach_descriptor(&img, "/file", &delete_sd);
+    attach_descriptor(&img, "/dest", &read_only);
+    write::set_unix_metadata(
+        Path::new(&img),
+        "/",
+        &UnixMetadata {
+            uid: Some(0),
+            gid: Some(0),
+            mode: Some(0o040_777),
+        },
+    )
+    .expect("world-writable root");
+    write::set_unix_metadata(
+        Path::new(&img),
+        "/file",
+        &UnixMetadata {
+            uid: Some(1000),
+            gid: Some(100),
+            mode: Some(0o100_600),
+        },
+    )
+    .expect("set source metadata");
+
+    let fs = Filesystem::mount(&img).unwrap();
+    assert_eq!(
+        fs.rename_replace_with("/file", "dest", &owner)
+            .unwrap_err()
+            .kind(),
+        Kind::Refused,
+        "replacing an entry needs DELETE on the entry being replaced, and that entry's DACL does not grant it"
+    );
+    assert!(
+        fs.stat("/file").is_ok(),
+        "a refused replacing rename leaves the source in place"
+    );
+    let mut kept = [0u8; 3];
+    assert_eq!(fs.read_file("/dest", 0, &mut kept).unwrap(), 3);
+    assert_eq!(&kept, b"old");
+
+    attach_descriptor(&img, "/dest", &delete_sd);
+    fs.rename_replace_with("/file", "dest", &owner)
+        .expect("both entries grant DELETE and the parent grants create");
+    assert!(fs.stat("/file").is_err());
+    let mut data = [0u8; 7];
+    assert_eq!(fs.read_file("/dest", 0, &mut data).unwrap(), 7);
+    assert_eq!(&data, b"payload");
+
+    fs.rename_replace("/dest", "default")
+        .expect("the unconfigured replacing rename path is unchanged");
+    assert!(fs.stat("/default").is_ok());
+}

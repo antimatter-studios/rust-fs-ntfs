@@ -812,6 +812,27 @@ impl Filesystem {
         write::rename_same_length(&self.image, old_path, new_name).map_err(Error::from)
     }
 
+    /// Rename `old_path` to `new_basename` in the same directory, replacing
+    /// an existing destination name; see [`rename_replace_with`].
+    pub fn rename_replace(&self, old_path: &str, new_basename: &str) -> Result<(), Error> {
+        self.rename_replace_with(old_path, new_basename, &AccessConfig::default())
+    }
+
+    /// Rename `old_path` to `new_basename`, replacing an existing destination
+    /// entry, with an optional authenticated caller token; see [`AccessConfig`].
+    pub fn rename_replace_with(
+        &self,
+        old_path: &str,
+        new_basename: &str,
+        config: &AccessConfig,
+    ) -> Result<(), Error> {
+        let _ = (old_path, new_basename, config);
+        Err(Error(
+            "rename_replace is not implemented".into(),
+            crate::error::Kind::Io,
+        ))
+    }
+
     pub fn truncate(&self, path: &str, new_size: u64) -> Result<u64, Error> {
         self.truncate_with(path, new_size, &AccessConfig::default())
     }
