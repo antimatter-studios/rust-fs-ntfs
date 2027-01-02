@@ -175,6 +175,7 @@ mod logfile_write;
 mod long_names;
 mod manyfiles;
 mod mapping_pairs_grow;
+mod metadata_manifest;
 mod metafiles_refuse_writes;
 mod mft_fragmented_growth;
 mod mft_inventory_windows_oracle;
