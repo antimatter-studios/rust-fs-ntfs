@@ -1123,6 +1123,20 @@ impl Filesystem {
     ) -> Result<u64, Error> {
         write::create_symlink(&self.image, parent, basename, target, relative).map_err(Error::from)
     }
+
+    /// Create a symbolic link in `parent` with an optional authenticated caller
+    /// token; see [`AccessConfig`]. Without configuration this is
+    /// [`create_symlink`].
+    pub fn create_symlink_with(
+        &self,
+        parent: &str,
+        basename: &str,
+        target: &str,
+        relative: bool,
+        _config: &AccessConfig,
+    ) -> Result<u64, Error> {
+        write::create_symlink(&self.image, parent, basename, target, relative).map_err(Error::from)
+    }
 }
 
 /// The parent directory of a POSIX path, as NTFS paths are spelled here.

@@ -1964,3 +1964,89 @@ fn configured_resident_contents_writes_enforce_the_explicit_unix_mode_with_the_n
         .expect("without a mapping and token the default path enforces no POSIX mode or DACL");
     assert_eq!(contents(&fs), b"default");
 }
+
+#[test]
+fn configured_symlink_creation_enforces_the_explicit_unix_mode_with_the_native_dacl() {
+    let img = volume("symlink_mode_together");
+    let root_user = sid(&[21, 1, 2, 3, 1], 5);
+    let root_group = sid(&[21, 1, 2, 3, 2], 5);
+    let owner = AccessConfig::default()
+        .with_mapping(
+            SidMapping::new()
+                .with_user(0, root_user)
+                .with_group(0, root_group)
+                .with_user(1000, mapped_user())
+                .with_group(100, mapped_group()),
+        )
+        .with_token(token_for_user(mapped_user()));
+    let create_sd = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(0, 0, FILE_GENERIC_READ | 0x2 | 0x4, &everyone_sid())],
+    );
+    attach_descriptor(&img, "/", &create_sd);
+    write::set_unix_metadata(
+        Path::new(&img),
+        "/",
+        &UnixMetadata {
+            uid: Some(0),
+            gid: Some(0),
+            mode: Some(0o040_755),
+        },
+    )
+    .expect("set root metadata");
+
+    let fs = Filesystem::mount(&img).unwrap();
+    assert_eq!(
+        fs.create_symlink_with("/", "link", "/target", false, &owner)
+            .unwrap_err()
+            .kind(),
+        Kind::Refused,
+        "POSIX symlink creation needs write and execute on the parent directory, and the other class has no write bit"
+    );
+    assert!(
+        fs.stat("/link").is_err(),
+        "a refused symlink leaves nothing behind"
+    );
+
+    write::set_unix_metadata(
+        Path::new(&img),
+        "/",
+        &UnixMetadata {
+            uid: None,
+            gid: None,
+            mode: Some(0o040_777),
+        },
+    )
+    .expect("set world-writable root mode");
+    fs.create_symlink_with("/", "link", "/target", false, &owner)
+        .expect(
+            "the parent's write and execute bits and the native FILE_ADD_FILE right allow creation",
+        );
+    let rp = write::read_reparse_point(Path::new(&img), "/link")
+        .expect("read reparse point")
+        .expect("the new symlink carries a reparse point");
+    assert_eq!(
+        rp.reparse_tag,
+        fs_ntfs::record_build::reparse_tag::SYMLINK,
+        "the configured create makes a symbolic link"
+    );
+
+    let read_only = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(0, 0, FILE_GENERIC_READ, &everyone_sid())],
+    );
+    attach_descriptor(&img, "/", &read_only);
+    assert_eq!(
+        fs.create_symlink_with("/", "denied", "/target", false, &owner)
+            .unwrap_err()
+            .kind(),
+        Kind::Refused,
+        "the parent's mode allows creation, but the native DACL does not grant FILE_ADD_FILE"
+    );
+    assert!(fs.stat("/denied").is_err());
+    fs.create_symlink("/", "default", "/target", false)
+        .expect("without a mapping and token the default symlink path is unchanged");
+    assert!(fs.stat("/default").is_ok());
+}
