@@ -1634,6 +1634,68 @@ fn configured_data_writes_strip_set_id_bits_from_the_explicit_mode() {
 }
 
 #[test]
+fn configured_growth_enforces_the_explicit_unix_mode_with_the_native_dacl() {
+    let img = volume("grow_enforces");
+    {
+        let mut io = PathIo::open_rw(Path::new(&img)).expect("open");
+        write::set_unix_metadata_io(
+            &mut io,
+            "/file",
+            &UnixMetadata {
+                uid: Some(1000),
+                gid: Some(100),
+                mode: Some(0o106_770),
+            },
+        )
+        .expect("set explicit mode");
+    }
+    let read_write = ace(
+        0,
+        0,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+        &everyone_sid(),
+    );
+    let sd = descriptor(&descriptor_owner(), &descriptor_group(), &[read_write]);
+    attach_descriptor(&img, "/file", &sd);
+
+    let mapping = SidMapping::new()
+        .with_user(1000, mapped_user())
+        .with_group(100, mapped_group());
+    let owner = AccessConfig::default()
+        .with_mapping(mapping.clone())
+        .with_token(token_for_user(mapped_user()));
+    let other = AccessConfig::default()
+        .with_mapping(mapping)
+        .with_token(token_for_user(other_user()));
+    let fs = Filesystem::mount(&img).unwrap();
+
+    assert_eq!(
+        fs.grow_with("/file", 8192, &other).unwrap_err().kind(),
+        Kind::Refused,
+        "the other class has no write bit, so a configured grow must be refused even though the native DACL grants write"
+    );
+    assert_eq!(
+        fs.stat("/file").unwrap().size,
+        7,
+        "a refused configured grow changed the file"
+    );
+
+    assert_eq!(
+        fs.grow_with("/file", 8192, &owner).unwrap(),
+        8192,
+        "the owner class can grow an allowed file"
+    );
+    assert_eq!(fs.stat("/file").unwrap().size, 8192);
+    assert_eq!(
+        write::read_unix_metadata(Path::new(&img), "/file")
+            .expect("read unix metadata")
+            .mode,
+        Some(0o100_770),
+        "a configured grow strips set-user-ID and group-executable set-group-ID, as Linux does without CAP_FSETID"
+    );
+}
+
+#[test]
 fn configured_truncate_strips_set_id_bits_from_the_explicit_mode() {
     let img = volume("truncate_strips_set_id");
     {

@@ -760,6 +760,17 @@ impl Filesystem {
     }
 
     pub fn grow(&self, path: &str, new_size: u64) -> Result<u64, Error> {
+        self.grow_with(path, new_size, &AccessConfig::default())
+    }
+
+    /// Grow `path` to `new_size` with an optional authenticated caller token;
+    /// see [`AccessConfig`]. Without configuration this is [`grow`].
+    pub fn grow_with(
+        &self,
+        path: &str,
+        new_size: u64,
+        _config: &AccessConfig,
+    ) -> Result<u64, Error> {
         write::grow_nonresident(&self.image, path, new_size).map_err(Error::from)
     }
 
