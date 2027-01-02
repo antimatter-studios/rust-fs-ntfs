@@ -1660,6 +1660,9 @@ pub fn read_stat_with<T: BlockIo + ?Sized>(
             crate::posix_mode::FILE_READ_ATTRIBUTES,
         )?;
     }
+    if config.mapping.is_some() {
+        crate::posix_mode::refuse_unsupported_policy_io(io, record_number)?;
+    }
     let is_dir = record_flags(&record) & MFT_FLAG_DIRECTORY != 0;
     let link_count = u16::from_le_bytes([record[0x12], record[0x13]]);
 
