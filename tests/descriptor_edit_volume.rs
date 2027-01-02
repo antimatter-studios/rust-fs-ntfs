@@ -298,3 +298,28 @@ fn a_preview_is_refused_as_stale_after_the_descriptor_changes() {
     );
     assert!(current.before() != first.before());
 }
+
+/// An ownership change whose file carries a malformed explicit `$LXMOD`
+/// refuses before anything is added to `$Secure`, so the refusal leaves the
+/// descriptor, `$Secure` and the file unchanged.
+#[test]
+fn an_ownership_change_with_a_malformed_lxmod_leaves_secure_unchanged() {
+    let (img, mut io) = fresh_volume("malformed_lxmod_refusal");
+    write::write_ea_io(&mut io, "/f", b"$LXMOD", &[0x77, 0x77, 0x77], 0)
+        .expect("write malformed $LXMOD");
+    <PathIo as BlockIo>::sync(&mut io).expect("sync before refusal");
+    let snapshot = common::snapshot_image(&img).expect("snapshot image");
+    let plan = plan_io(&mut io, "/f", &[Edit::SetOwner(SYSTEM.to_vec())]).expect("plan owner edit");
+    assert!(
+        write_io(&mut io, "/f", &plan).is_err(),
+        "a malformed $LXMOD refuses the ownership change"
+    );
+    <PathIo as BlockIo>::sync(&mut io).expect("sync after refusal");
+    assert!(
+        common::first_image_difference(snapshot.path(), &img)
+            .expect("compare images")
+            .is_none(),
+        "a refused ownership change changed the image"
+    );
+    drop(snapshot);
+}
