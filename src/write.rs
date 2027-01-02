@@ -4598,8 +4598,32 @@ pub fn set_inode_flags(
     file_path: &str,
     flags: crate::unix_metadata::InodeFlags,
 ) -> Result<(), Error> {
-    let _ = (image, file_path, flags);
-    Err(Error::refused("inode flags are not implemented"))
+    let mut io = open_for_write(image)?;
+    set_inode_flags_io(&mut io, file_path, flags)
+}
+
+/// [`set_inode_flags`] over a block device. The flags are stored in
+/// `$LINUXFLAGS`; an older `$LXFLAGS` store is removed so two stores cannot
+/// disagree, and unrelated EAs are kept.
+pub fn set_inode_flags_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    file_path: &str,
+    flags: crate::unix_metadata::InodeFlags,
+) -> Result<(), Error> {
+    let rec = resolve_path_to_record_number_io(io, file_path)?;
+    refuse_metafile_io(io, rec, &format!("set_inode_flags {file_path}"))?;
+    change_eas_io(io, rec, |eas| {
+        crate::ea_io::remove_by_name(eas, crate::unix_metadata::LXFLAGS);
+        crate::ea_io::upsert(
+            eas,
+            crate::ea_io::Ea {
+                flags: 0,
+                name: crate::unix_metadata::LINUXFLAGS.to_vec(),
+                value: crate::unix_metadata::encode_inode_flags(flags).to_vec(),
+            },
+        );
+        Ok(())
+    })
 }
 
 /// Read a file's supported Linux inode flags, or `None` when absent.
@@ -4607,8 +4631,17 @@ pub fn read_inode_flags(
     image: &Path,
     file_path: &str,
 ) -> Result<Option<crate::unix_metadata::InodeFlags>, Error> {
-    let _ = (image, file_path);
-    Ok(None)
+    let mut io = PathIo::open_ro(image)?;
+    read_inode_flags_io(&mut io, file_path)
+}
+
+/// [`read_inode_flags`] over a block device.
+pub fn read_inode_flags_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    file_path: &str,
+) -> Result<Option<crate::unix_metadata::InodeFlags>, Error> {
+    let eas = list_eas_io(io, file_path)?;
+    crate::unix_metadata::inode_flags_from_eas(&eas)
 }
 
 /// Read the 4-byte `$LXDEV` of `file_path` as `(major, minor)`, or `None`

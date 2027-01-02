@@ -424,37 +424,86 @@ pub struct InodeFlags {
     pub append_only: bool,
 }
 
+/// The private inode-flags bit for immutable (bit 0 of the stored bitmask).
+pub const INODE_FLAG_IMMUTABLE: u32 = 1 << 0;
+/// The private inode-flags bit for append-only (bit 1 of the stored bitmask).
+pub const INODE_FLAG_APPEND_ONLY: u32 = 1 << 1;
+/// The inode-flags bits this crate stores.
+pub const INODE_FLAG_SUPPORTED: u32 = INODE_FLAG_IMMUTABLE | INODE_FLAG_APPEND_ONLY;
+
 impl InodeFlags {
     /// Decode the supported bits, refusing bits this crate does not store.
     pub fn from_bits(bits: u32) -> Result<Self, Error> {
-        let _ = bits;
-        Err(Error::refused("inode flags are not implemented"))
+        let unknown = bits & !INODE_FLAG_SUPPORTED;
+        if unknown != 0 {
+            return Err(Error::refused(format!(
+                "inode flags {unknown:#x} are not supported; only immutable and append-only are stored"
+            )));
+        }
+        Ok(Self {
+            immutable: bits & INODE_FLAG_IMMUTABLE != 0,
+            append_only: bits & INODE_FLAG_APPEND_ONLY != 0,
+        })
     }
 
     /// The little-endian bitmask stored in `$LINUXFLAGS`.
     pub fn bits(self) -> u32 {
-        let _ = self;
-        0
+        (if self.immutable {
+            INODE_FLAG_IMMUTABLE
+        } else {
+            0
+        }) | (if self.append_only {
+            INODE_FLAG_APPEND_ONLY
+        } else {
+            0
+        })
     }
+}
+
+fn decode_inode_flags_named(name: &[u8], bytes: &[u8]) -> Result<InodeFlags, Error> {
+    let bytes: [u8; 4] = bytes.try_into().map_err(|_| {
+        Error::invalid(format!(
+            "{} holds {} bytes; an inode-flags attribute holds 4",
+            String::from_utf8_lossy(name),
+            bytes.len()
+        ))
+    })?;
+    InodeFlags::from_bits(u32::from_le_bytes(bytes))
 }
 
 /// Decode an inode-flags attribute value into supported flags.
 pub fn decode_inode_flags(bytes: &[u8]) -> Result<InodeFlags, Error> {
-    let _ = bytes;
-    Err(Error::refused("inode flags are not implemented"))
+    decode_inode_flags_named(LINUXFLAGS, bytes)
 }
 
 /// Encode supported inode flags into the attribute value.
 pub fn encode_inode_flags(flags: InodeFlags) -> [u8; 4] {
-    let _ = flags;
-    [0; 4]
+    flags.bits().to_le_bytes()
 }
 
 /// The supported inode flags carried by a file's EAs, or `None` when it
-/// carries neither `$LXFLAGS` nor `$LINUXFLAGS`.
+/// carries neither `$LXFLAGS` nor `$LINUXFLAGS`. Two stores that disagree
+/// are refused rather than silently choosing one.
 pub fn inode_flags_from_eas(eas: &[Ea]) -> Result<Option<InodeFlags>, Error> {
-    let _ = eas;
-    Ok(None)
+    let mut found: Option<(&[u8], InodeFlags)> = None;
+    for ea in eas {
+        if !ea.name.eq_ignore_ascii_case(LXFLAGS) && !ea.name.eq_ignore_ascii_case(LINUXFLAGS) {
+            continue;
+        }
+        let decoded = decode_inode_flags_named(&ea.name, &ea.value)?;
+        if let Some((previous_name, previous)) = found {
+            if previous != decoded {
+                return Err(Error::invalid(format!(
+                    "{} and {} disagree on inode flags",
+                    String::from_utf8_lossy(previous_name),
+                    String::from_utf8_lossy(&ea.name)
+                )));
+            }
+        } else {
+            found = Some((&ea.name, decoded));
+        }
+    }
+    Ok(found.map(|(_, flags)| flags))
 }
 
 /// The ownership and mode a file's EAs carry.
