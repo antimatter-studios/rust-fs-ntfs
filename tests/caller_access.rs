@@ -3400,3 +3400,79 @@ fn configured_reparse_point_edits_enforce_the_explicit_unix_mode_with_the_native
         );
     assert_eq!(reparse(&img), Some((REPARSE_TAG, b"default".to_vec())));
 }
+
+#[test]
+fn configured_unix_metadata_ownership_edits_strip_set_id_bits() {
+    let img = volume("unix_metadata_ownership_strips");
+    {
+        let mut io = PathIo::open_rw(Path::new(&img)).expect("open");
+        write::set_unix_metadata_io(
+            &mut io,
+            "/file",
+            &UnixMetadata {
+                uid: Some(1000),
+                gid: Some(100),
+                mode: Some(0o106_755),
+            },
+        )
+        .expect("set unix metadata");
+    }
+    let p = Path::new(&img);
+    write::write_ea(p, "/file", b"USER.KEEP", b"kept", 0).expect("unrelated ea");
+    let write_ea_ace = ace(
+        0,
+        0,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_WRITE_EA,
+        &everyone_sid(),
+    );
+    let sd = descriptor(&descriptor_owner(), &descriptor_group(), &[write_ea_ace]);
+    attach_descriptor(&img, "/file", &sd);
+    let mapping = SidMapping::new()
+        .with_user(1000, mapped_user())
+        .with_group(100, mapped_group())
+        .with_user(1001, other_user());
+    let owner = AccessConfig::default()
+        .with_mapping(mapping)
+        .with_token(token_for_user(mapped_user()));
+    let fs = Filesystem::mount(&img).unwrap();
+
+    fs.set_unix_metadata_with(
+        "/file",
+        &UnixMetadata {
+            uid: None,
+            gid: None,
+            mode: Some(0o106_750),
+        },
+        &owner,
+    )
+    .expect("a mode-only edit is allowed");
+    assert_eq!(
+        write::read_unix_metadata(p, "/file").unwrap().mode,
+        Some(0o106_750),
+        "a mode-only edit keeps the explicit set-ID bits"
+    );
+
+    fs.set_unix_metadata_with(
+        "/file",
+        &UnixMetadata {
+            uid: Some(1001),
+            gid: None,
+            mode: None,
+        },
+        &owner,
+    )
+    .expect("an ownership edit is allowed");
+    let meta = write::read_unix_metadata(p, "/file").unwrap();
+    assert_eq!(meta.uid, Some(1001));
+    assert_eq!(
+        meta.mode,
+        Some(0o100_750),
+        "an ownership change strips set-user-ID and group-executable set-group-ID from $LXMOD, as Linux chown does"
+    );
+    let eas = write::list_eas(p, "/file").unwrap();
+    assert!(
+        eas.iter()
+            .any(|ea| ea.name == b"USER.KEEP" && ea.value == b"kept"),
+        "unrelated EAs survive the ownership edit"
+    );
+}
