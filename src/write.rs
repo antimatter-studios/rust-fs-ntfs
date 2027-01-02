@@ -4644,36 +4644,94 @@ pub fn read_inode_flags_io<T: BlockIo + ?Sized>(
     crate::unix_metadata::inode_flags_from_eas(&eas)
 }
 
-/// Store a Linux `security.capability` value byte for byte.
+/// Store a Linux `security.capability` value byte for byte in the EA named
+/// `security.capability`, keeping unrelated EAs and the native descriptor.
 pub fn set_security_capability(image: &Path, file_path: &str, value: &[u8]) -> Result<(), Error> {
-    let _ = (image, file_path, value);
-    Err(Error::refused(
-        "security.capability storage is not implemented",
-    ))
+    let mut io = open_for_write(image)?;
+    set_security_capability_io(&mut io, file_path, value)
+}
+
+/// [`set_security_capability`] over a block device. The value is validated
+/// before the EAs change, and a malformed one leaves the volume unchanged.
+pub fn set_security_capability_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    file_path: &str,
+    value: &[u8],
+) -> Result<(), Error> {
+    let rec = resolve_path_to_record_number_io(io, file_path)?;
+    refuse_metafile_io(io, rec, &format!("set_security_capability {file_path}"))?;
+    crate::unix_metadata::validate_security_capability(value)?;
+    change_eas_io(io, rec, |eas| {
+        crate::ea_io::upsert(
+            eas,
+            crate::ea_io::Ea {
+                flags: 0,
+                name: crate::unix_metadata::SECURITY_CAPABILITY.to_vec(),
+                value: value.to_vec(),
+            },
+        );
+        Ok(())
+    })
 }
 
 /// Read a file's Linux `security.capability` value, or `None` when absent.
 pub fn read_security_capability(image: &Path, file_path: &str) -> Result<Option<Vec<u8>>, Error> {
-    let _ = (image, file_path);
-    Err(Error::refused(
-        "security.capability storage is not implemented",
-    ))
+    let mut io = PathIo::open_ro(image)?;
+    read_security_capability_io(&mut io, file_path)
 }
 
-/// Store a Linux `security.selinux` label byte for byte.
+/// [`read_security_capability`] over a block device.
+pub fn read_security_capability_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    file_path: &str,
+) -> Result<Option<Vec<u8>>, Error> {
+    let eas = list_eas_io(io, file_path)?;
+    crate::unix_metadata::security_capability_from_eas(&eas)
+}
+
+/// Store a Linux `security.selinux` label byte for byte in the EA named
+/// `security.selinux`, keeping unrelated EAs and the native descriptor.
 pub fn set_security_selinux(image: &Path, file_path: &str, value: &[u8]) -> Result<(), Error> {
-    let _ = (image, file_path, value);
-    Err(Error::refused(
-        "security.selinux storage is not implemented",
-    ))
+    let mut io = open_for_write(image)?;
+    set_security_selinux_io(&mut io, file_path, value)
+}
+
+/// [`set_security_selinux`] over a block device. The label is validated
+/// before the EAs change, and a malformed one leaves the volume unchanged.
+pub fn set_security_selinux_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    file_path: &str,
+    value: &[u8],
+) -> Result<(), Error> {
+    let rec = resolve_path_to_record_number_io(io, file_path)?;
+    refuse_metafile_io(io, rec, &format!("set_security_selinux {file_path}"))?;
+    crate::unix_metadata::validate_security_selinux(value)?;
+    change_eas_io(io, rec, |eas| {
+        crate::ea_io::upsert(
+            eas,
+            crate::ea_io::Ea {
+                flags: 0,
+                name: crate::unix_metadata::SECURITY_SELINUX.to_vec(),
+                value: value.to_vec(),
+            },
+        );
+        Ok(())
+    })
 }
 
 /// Read a file's Linux `security.selinux` label, or `None` when absent.
 pub fn read_security_selinux(image: &Path, file_path: &str) -> Result<Option<Vec<u8>>, Error> {
-    let _ = (image, file_path);
-    Err(Error::refused(
-        "security.selinux storage is not implemented",
-    ))
+    let mut io = PathIo::open_ro(image)?;
+    read_security_selinux_io(&mut io, file_path)
+}
+
+/// [`read_security_selinux`] over a block device.
+pub fn read_security_selinux_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    file_path: &str,
+) -> Result<Option<Vec<u8>>, Error> {
+    let eas = list_eas_io(io, file_path)?;
+    crate::unix_metadata::security_selinux_from_eas(&eas)
 }
 
 /// Read the 4-byte `$LXDEV` of `file_path` as `(major, minor)`, or `None`

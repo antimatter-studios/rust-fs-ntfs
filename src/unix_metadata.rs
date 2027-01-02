@@ -506,6 +506,98 @@ pub fn inode_flags_from_eas(eas: &[Ea]) -> Result<Option<InodeFlags>, Error> {
     Ok(found.map(|(_, flags)| flags))
 }
 
+/// The revision bits of Linux's `vfs_cap_data` `magic_etc` field.
+const VFS_CAP_REVISION_MASK: u32 = 0xFF00_0000;
+/// Linux's revision 2 `vfs_cap_data`: a 4-byte magic and two 8-byte data
+/// sets, 20 bytes.
+const VFS_CAP_REVISION_2: u32 = 0x0200_0000;
+/// Linux's revision 3 `vfs_ns_cap_data`: revision 2 with a 4-byte root id,
+/// 24 bytes.
+const VFS_CAP_REVISION_3: u32 = 0x0300_0000;
+/// The only defined flag in `magic_etc`: the capability is effective.
+const VFS_CAP_FLAGS_EFFECTIVE: u32 = 0x0000_0001;
+
+/// Validate a Linux `security.capability` value: revision 2 (20 bytes) or
+/// revision 3 (24 bytes), with no flag other than the effective bit set.
+pub fn validate_security_capability(bytes: &[u8]) -> Result<(), Error> {
+    if bytes.len() < 4 {
+        return Err(Error::invalid(format!(
+            "security.capability holds {} bytes; its magic needs 4",
+            bytes.len()
+        )));
+    }
+    let magic = u32::from_le_bytes(bytes[..4].try_into().expect("4 bytes"));
+    let revision = magic & VFS_CAP_REVISION_MASK;
+    let expected = match revision {
+        VFS_CAP_REVISION_2 => 20,
+        VFS_CAP_REVISION_3 => 24,
+        other => {
+            return Err(Error::invalid(format!(
+                "security.capability revision {other:#010x} is not revision 2 or 3"
+            )))
+        }
+    };
+    if bytes.len() != expected {
+        return Err(Error::invalid(format!(
+            "security.capability revision {} holds {} bytes; it holds {expected}",
+            revision >> 24,
+            bytes.len()
+        )));
+    }
+    let flags = magic & !VFS_CAP_REVISION_MASK;
+    if flags & !VFS_CAP_FLAGS_EFFECTIVE != 0 {
+        return Err(Error::invalid(format!(
+            "security.capability flags {flags:#x} name bits other than the effective flag"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate a Linux `security.selinux` label: a non-empty string with an
+/// optional single trailing NUL and no embedded NUL.
+pub fn validate_security_selinux(bytes: &[u8]) -> Result<(), Error> {
+    let body = bytes.strip_suffix(b"\0").unwrap_or(bytes);
+    if body.is_empty() {
+        return Err(Error::invalid("security.selinux label is empty"));
+    }
+    if body.contains(&0) {
+        return Err(Error::invalid(
+            "security.selinux label holds an embedded NUL",
+        ));
+    }
+    Ok(())
+}
+
+/// A file's Linux `security.capability` value from its EAs, or `None` when
+/// it carries none. A malformed stored value is refused by name.
+pub fn security_capability_from_eas(eas: &[Ea]) -> Result<Option<Vec<u8>>, Error> {
+    match eas
+        .iter()
+        .find(|ea| ea.name.eq_ignore_ascii_case(SECURITY_CAPABILITY))
+    {
+        Some(ea) => {
+            validate_security_capability(&ea.value)?;
+            Ok(Some(ea.value.clone()))
+        }
+        None => Ok(None),
+    }
+}
+
+/// A file's Linux `security.selinux` label from its EAs, or `None` when it
+/// carries none. A malformed stored label is refused by name.
+pub fn security_selinux_from_eas(eas: &[Ea]) -> Result<Option<Vec<u8>>, Error> {
+    match eas
+        .iter()
+        .find(|ea| ea.name.eq_ignore_ascii_case(SECURITY_SELINUX))
+    {
+        Some(ea) => {
+            validate_security_selinux(&ea.value)?;
+            Ok(Some(ea.value.clone()))
+        }
+        None => Ok(None),
+    }
+}
+
 /// The ownership and mode a file's EAs carry.
 ///
 /// A value of the wrong length is refused, naming the attribute: read as a
