@@ -632,6 +632,9 @@ impl Filesystem {
                 let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
                 let rec = read::resolve_path(&mut io, path).map_err(Error::from)?;
                 crate::posix_mode::refuse_unsupported_policy_io(&mut io, rec)?;
+                let parent_rec =
+                    read::resolve_path(&mut io, &parent_path_of(path)).map_err(Error::from)?;
+                crate::posix_mode::refuse_unsupported_policy_io(&mut io, parent_rec)?;
             }
             return Ok(());
         }
