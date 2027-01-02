@@ -2199,3 +2199,76 @@ fn configured_special_file_creation_enforces_the_explicit_unix_mode_with_the_nat
         .expect("without a mapping and token the default special-file path is unchanged");
     assert!(fs.stat("/default").is_ok());
 }
+
+#[test]
+fn configured_access_refuses_an_unsupported_linux_policy_attribute() {
+    let img = volume("unsupported_linux_policy");
+    {
+        let mut io = PathIo::open_rw(Path::new(&img)).expect("open");
+        write::set_unix_metadata_io(
+            &mut io,
+            "/file",
+            &UnixMetadata {
+                uid: Some(1000),
+                gid: Some(100),
+                mode: Some(0o100_640),
+            },
+        )
+        .expect("set unix metadata");
+    }
+    let sd = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(
+            0,
+            0,
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            &everyone_sid(),
+        )],
+    );
+    attach_descriptor(&img, "/file", &sd);
+    let mapping = SidMapping::new()
+        .with_user(1000, mapped_user())
+        .with_group(100, mapped_group());
+    let owner = AccessConfig::default()
+        .with_mapping(mapping)
+        .with_token(token_for_user(mapped_user()));
+    let fs = Filesystem::mount(&img).unwrap();
+    let names: [&[u8]; 4] = [
+        b"system.posix_acl_access",
+        b"system.posix_acl_default",
+        b"security.capability",
+        b"security.selinux",
+    ];
+    for name in names {
+        let label = String::from_utf8_lossy(name).into_owned();
+        write::write_ea(Path::new(&img), "/file", name, b"policy", 0).unwrap();
+        let mut buf = [0u8; 64];
+        let n = fs
+            .read_file("/file", 0, &mut buf)
+            .expect("the default path leaves the native descriptor and $LXMOD alone");
+        assert_eq!(&buf[..n], b"payload");
+        let err = fs
+            .read_file_with("/file", 0, &mut buf, &owner)
+            .expect_err("configured access must not ignore an unevaluated Linux policy attribute");
+        assert_eq!(err.kind(), Kind::Refused, "{label}: {}", err.message());
+        assert!(
+            err.message().contains(&label),
+            "the refusal names the attribute: {label}: {}",
+            err.message()
+        );
+        let err = fs
+            .write_file_contents_with("/file", b"changed", &owner)
+            .expect_err(
+                "configured write refuses while an unevaluated Linux policy attribute is present",
+            );
+        assert_eq!(err.kind(), Kind::Refused, "{label}: {}", err.message());
+        let n = fs.read_file("/file", 0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"payload", "{label}: a refusal changes nothing");
+        write::remove_ea(Path::new(&img), "/file", name).unwrap();
+        let n = fs
+            .read_file_with("/file", 0, &mut buf, &owner)
+            .expect("without an unsupported policy attribute the explicit mode and DACL decide");
+        assert_eq!(&buf[..n], b"payload");
+    }
+}
