@@ -1208,7 +1208,29 @@ impl Filesystem {
             crate::posix_mode::FILE_WRITE_EA,
             crate::posix_mode::CLASS_WRITE,
         )?;
-        write::set_unix_metadata(&self.image, path, meta).map_err(Error::from)
+        let before = write::read_unix_metadata(&self.image, path).map_err(Error::from)?;
+        let ownership_changed = meta.uid.is_some_and(|uid| before.uid != Some(uid))
+            || meta.gid.is_some_and(|gid| before.gid != Some(gid));
+        write::set_unix_metadata(&self.image, path, meta).map_err(Error::from)?;
+        if config.token.is_some() && ownership_changed {
+            let current = write::read_unix_metadata(&self.image, path).map_err(Error::from)?;
+            if let Some(mode) = current.mode {
+                let stripped = crate::unix_metadata::strip_set_id(mode);
+                if stripped != mode {
+                    write::set_unix_metadata(
+                        &self.image,
+                        path,
+                        &UnixMetadata {
+                            uid: None,
+                            gid: None,
+                            mode: Some(stripped),
+                        },
+                    )
+                    .map_err(Error::from)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn write_reparse_point(&self, path: &str, tag: u32, data: &[u8]) -> Result<(), Error> {
