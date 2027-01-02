@@ -764,14 +764,25 @@ impl Filesystem {
     }
 
     /// Grow `path` to `new_size` with an optional authenticated caller token;
-    /// see [`AccessConfig`]. Without configuration this is [`grow`].
+    /// see [`AccessConfig`]. Without configuration this is [`grow`]. A token
+    /// must satisfy the native DACL for `FILE_WRITE_DATA`; with a mapping
+    /// configured as well, an explicit `$LXMOD` must also grant its class the
+    /// write bit.
     pub fn grow_with(
         &self,
         path: &str,
         new_size: u64,
-        _config: &AccessConfig,
+        config: &AccessConfig,
     ) -> Result<u64, Error> {
-        write::grow_nonresident(&self.image, path, new_size).map_err(Error::from)
+        self.authorize_data_write(
+            path,
+            config,
+            crate::posix_mode::FILE_WRITE_DATA,
+            crate::posix_mode::CLASS_WRITE,
+        )?;
+        let grown = write::grow_nonresident(&self.image, path, new_size).map_err(Error::from)?;
+        self.strip_set_id_after_configured_data_write(path, config)?;
+        Ok(grown)
     }
 
     pub fn write_file_contents(&self, path: &str, data: &[u8]) -> Result<u64, Error> {
