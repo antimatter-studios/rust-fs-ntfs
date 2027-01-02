@@ -1088,7 +1088,9 @@ impl Filesystem {
     /// protection change and `WRITE_OWNER` for an owner or group change, with
     /// any new owner one the token may assign. With a mapping configured as
     /// well, an explicit `$LXMOD` must also grant its class the write bit. A
-    /// refusal leaves the descriptor, `$Secure` and the file unchanged.
+    /// file carrying an unevaluated Linux policy attribute is refused before
+    /// the descriptor changes. A refusal leaves the descriptor, `$Secure` and
+    /// the file unchanged.
     pub fn edit_security_descriptor_with(
         &self,
         path: &str,
@@ -1097,6 +1099,8 @@ impl Filesystem {
     ) -> Result<u32, Error> {
         let mut io = PathIo::open_rw(&self.image).map_err(Error::from)?;
         if let Some(token) = &config.token {
+            let rec = read::resolve_path(&mut io, path).map_err(Error::from)?;
+            crate::posix_mode::refuse_unsupported_policy_io(&mut io, rec)?;
             let current = crate::sds::file_descriptor_io(&mut io, path).map_err(Error::from)?;
             let sd =
                 crate::security_descriptor::SecurityDescriptor::parse(&current).map_err(|e| {
@@ -1110,7 +1114,6 @@ impl Filesystem {
                 )))
             })?;
             if let Some(mapping) = &config.mapping {
-                let rec = read::resolve_path(&mut io, path).map_err(Error::from)?;
                 crate::posix_mode::check_unix_permission_record_io(
                     &mut io,
                     rec,

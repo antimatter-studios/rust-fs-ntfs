@@ -335,7 +335,7 @@ pub fn check_access_record_io<T: BlockIo + ?Sized>(
 /// native DACL alone while ignoring one would report that policy as effective.
 /// A missing `$EA`, or one that does not decode, also refuses because the
 /// policy cannot be shown absent.
-fn refuse_unsupported_policy_io<T: BlockIo + ?Sized>(
+pub(crate) fn refuse_unsupported_policy_io<T: BlockIo + ?Sized>(
     io: &mut T,
     record_number: u64,
 ) -> Result<(), Error> {
