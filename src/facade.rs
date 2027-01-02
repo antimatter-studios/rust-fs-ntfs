@@ -1162,41 +1162,84 @@ impl Filesystem {
     }
 
     pub fn write_reparse_point(&self, path: &str, tag: u32, data: &[u8]) -> Result<(), Error> {
-        write::write_reparse_point(&self.image, path, tag, data).map_err(Error::from)
+        self.write_reparse_point_with(path, tag, data, &AccessConfig::default())
     }
 
     /// Write a reparse point on `path` with an optional authenticated caller
     /// token; see [`AccessConfig`]. Without configuration this is
     /// [`write_reparse_point`]. A token must satisfy the file's native DACL
-    /// for a writing right; with a mapping configured as well, an explicit
-    /// `$LXMOD` must also grant its class the write bit. A refusal leaves the
-    /// file's previous reparse state unchanged.
+    /// for `FILE_WRITE_DATA` or `FILE_WRITE_ATTRIBUTES`, either of which
+    /// Windows' `FSCTL_SET_REPARSE_POINT` gate accepts; with a mapping
+    /// configured as well, an explicit `$LXMOD` must also grant its class the
+    /// write bit. A refusal leaves the file's previous reparse state
+    /// unchanged.
     pub fn write_reparse_point_with(
         &self,
         path: &str,
         tag: u32,
         data: &[u8],
-        _config: &AccessConfig,
+        config: &AccessConfig,
     ) -> Result<(), Error> {
+        self.authorize_reparse_edit(path, config)?;
         write::write_reparse_point(&self.image, path, tag, data).map_err(Error::from)
     }
 
     pub fn remove_reparse_point(&self, path: &str) -> Result<(), Error> {
-        write::remove_reparse_point(&self.image, path).map_err(Error::from)
+        self.remove_reparse_point_with(path, &AccessConfig::default())
     }
 
     /// Remove a reparse point from `path` with an optional authenticated caller
     /// token; see [`AccessConfig`]. Without configuration this is
     /// [`remove_reparse_point`]. A token must satisfy the file's native DACL
-    /// for a writing right; with a mapping configured as well, an explicit
-    /// `$LXMOD` must also grant its class the write bit. A refusal leaves the
-    /// file's reparse point in place.
+    /// for `FILE_WRITE_DATA` or `FILE_WRITE_ATTRIBUTES`, either of which
+    /// Windows' `FSCTL_DELETE_REPARSE_POINT` gate accepts; with a mapping
+    /// configured as well, an explicit `$LXMOD` must also grant its class the
+    /// write bit. A refusal leaves the file's reparse point in place.
     pub fn remove_reparse_point_with(
         &self,
         path: &str,
-        _config: &AccessConfig,
+        config: &AccessConfig,
     ) -> Result<(), Error> {
+        self.authorize_reparse_edit(path, config)?;
         write::remove_reparse_point(&self.image, path).map_err(Error::from)
+    }
+
+    /// Enforce `config` on writing or removing `path`'s reparse point: a
+    /// supplied token must be granted `FILE_WRITE_DATA` or
+    /// `FILE_WRITE_ATTRIBUTES` by the file's native DACL, and with a mapping
+    /// supplied as well the file's explicit `$LXMOD` must grant the caller's
+    /// class the write bit. Without a token the default path enforces neither.
+    fn authorize_reparse_edit(&self, path: &str, config: &AccessConfig) -> Result<(), Error> {
+        let Some(token) = &config.token else {
+            return Ok(());
+        };
+        let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
+        let rec = read::resolve_path(&mut io, path).map_err(Error::from)?;
+        if crate::posix_mode::check_access_record_io(
+            &mut io,
+            rec,
+            token,
+            crate::posix_mode::FILE_WRITE_DATA,
+        )
+        .is_err()
+        {
+            crate::posix_mode::check_access_record_io(
+                &mut io,
+                rec,
+                token,
+                crate::access_check::FILE_WRITE_ATTRIBUTES,
+            )?;
+        }
+        if let Some(mapping) = &config.mapping {
+            crate::posix_mode::check_unix_permission_record_io(
+                &mut io,
+                rec,
+                mapping,
+                token,
+                crate::posix_mode::CLASS_WRITE,
+            )?;
+        }
+        Ok(())
     }
 
     /// Read the file's 16-byte `$OBJECT_ID` (GUID). Returns `Ok(None)`
