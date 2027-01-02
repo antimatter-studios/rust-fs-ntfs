@@ -2626,6 +2626,52 @@ fn a_token_only_configured_access_refuses_an_unsupported_linux_policy_attribute(
 }
 
 #[test]
+fn a_mapping_only_configured_stat_refuses_an_unsupported_linux_policy_attribute() {
+    let img = volume("unsupported_linux_policy_mapping_only");
+    let sd = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(
+            0,
+            0,
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            &everyone_sid(),
+        )],
+    );
+    attach_descriptor(&img, "/file", &sd);
+    let config = AccessConfig::default().with_mapping(
+        SidMapping::new()
+            .with_user(1000, mapped_user())
+            .with_group(100, mapped_group()),
+    );
+    let fs = Filesystem::mount(&img).unwrap();
+    assert_eq!(
+        fs.stat_with("/file", &config).unwrap().size,
+        7,
+        "without a Linux policy attribute the descriptor-derived mode is reported"
+    );
+    write::write_ea(
+        Path::new(&img),
+        "/file",
+        b"system.posix_acl_default",
+        b"policy",
+        0,
+    )
+    .unwrap();
+    let err = fs
+        .stat_with("/file", &config)
+        .expect_err("a configured stat must not ignore an unevaluated Linux policy attribute");
+    assert_eq!(err.kind(), Kind::Refused, "{}", err.message());
+    assert!(
+        err.message().contains("system.posix_acl_default"),
+        "the refusal names the attribute: {}",
+        err.message()
+    );
+    write::remove_ea(Path::new(&img), "/file", b"system.posix_acl_default").unwrap();
+    assert_eq!(fs.stat_with("/file", &config).unwrap().size, 7);
+}
+
+#[test]
 fn a_token_only_configured_access_refuses_a_malformed_explicit_lxmod() {
     let img = volume("malformed_lxmod_token_only");
     let sd = descriptor(
