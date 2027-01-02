@@ -915,3 +915,129 @@ fn ntfs3_reads_files_in_records_mft_grew_to_hold() {
     );
     std::fs::remove_file(&img).unwrap();
 }
+
+#[test]
+fn ntfs3_grades_a_wsl_metadata_manifest_restore_and_replacement() {
+    // ACCESS-11: the metadata manifest's restored bytes are graded by an
+    // independent reader. ntfs3 takes a file's owner, group and mode from
+    // `$LXUID`/`$LXGID`/`$LXMOD`, so it must report the restored values, must
+    // not report them before the restore (the negative control), and after
+    // ntfs3 replaces the file the stale manifest must refuse unchanged while
+    // prune drops the old identity and a new snapshot round-trips ntfs3's own
+    // metadata.
+    use fs_ntfs::metadata_manifest as manifest;
+    let img = fresh_volume("kernel_manifest", 4096);
+    let path = Path::new(&img);
+    {
+        let mut io = PathIo::open_rw(path).expect("open");
+        write::create_file_io(&mut io, "/", "kept").expect("create");
+        write::write_file_contents_io(&mut io, "/kept", b"kept\n").expect("write");
+        write::set_unix_metadata_io(
+            &mut io,
+            "/kept",
+            &UnixMetadata {
+                uid: Some(1234),
+                gid: Some(5678),
+                mode: Some(0o640),
+            },
+        )
+        .expect("metadata");
+        write::write_ea_io(&mut io, "/kept", b"USER.KEEP", b"kept", 0).expect("unrelated ea");
+    }
+    let before_restore = manifest::snapshot(path, "/").expect("snapshot");
+    assert_eq!(before_restore.entries.len(), 1, "only /kept has metadata");
+    // A Windows visit strips the supported EAs; the unrelated EA stays.
+    for name in [b"$LXUID".as_slice(), b"$LXGID", b"$LXMOD"] {
+        write::remove_ea(path, "/kept", name).expect("strip supported metadata");
+    }
+    let release = kernel_release();
+    let (owners, dmesg) = kernel_owners(&img, &["kept"]);
+    assert_eq!(dmesg, Vec::<String>::new(), "ntfs3 complained about {img}");
+    let plain = owners.get("kept").expect("ntfs3 stat of /kept");
+    assert!(
+        !plain.starts_with("1234 "),
+        "ntfs3 ({release}) reports the old owner for /kept after its EAs were \
+         stripped, so the restore would prove nothing: {plain}"
+    );
+
+    let report = manifest::restore(path, &before_restore).expect("restore manifest");
+    assert_eq!(report.restored.len(), 1, "the missing metadata is restored");
+    let (owners, dmesg) = kernel_owners(&img, &["kept"]);
+    assert_eq!(dmesg, Vec::<String>::new(), "ntfs3 complained about {img}");
+    assert_eq!(
+        owners.get("kept").map(String::as_str),
+        Some("1234 5678 640 regular file"),
+        "ntfs3 ({release}) does not report the owner, group and mode the manifest restored"
+    );
+    assert!(
+        write::list_eas(path, "/kept")
+            .expect("list eas")
+            .iter()
+            .any(|ea| ea.name == b"USER.KEEP" && ea.value == b"kept"),
+        "the unrelated EA survived the restore"
+    );
+
+    // ntfs3 replaces the file: its new identity must not accept the old entry.
+    let (replaced, dmesg) = kernel_write(
+        &img,
+        "cd \"$MNT\"\n\
+         rm kept\n\
+         printf 'replaced\\n' > kept\n\
+         chown 2001:2002 kept\n\
+         chmod 0604 kept",
+    );
+    assert_eq!(dmesg, Vec::<String>::new(), "ntfs3 complained about {img}");
+    assert_eq!(
+        replaced
+            .get(&("type".into(), "kept".into()))
+            .map(String::as_str),
+        Some("regular-file")
+    );
+    let unchanged = common::ImageBytes::snapshot(&img).expect("snapshot image");
+    assert!(
+        manifest::restore(path, &before_restore).is_err(),
+        "the stale manifest must refuse the file ntfs3 replaced"
+    );
+    assert_eq!(
+        common::ImageBytes::snapshot(&img).expect("snapshot image"),
+        unchanged,
+        "a refused stale manifest writes nothing"
+    );
+    let (pruned, prune_report) = manifest::prune(path, &before_restore).expect("prune");
+    assert!(pruned.entries.is_empty(), "the replaced identity is pruned");
+    assert_eq!(prune_report.kept, Vec::<u64>::new());
+    assert_eq!(
+        prune_report.pruned_deleted.len() + prune_report.pruned_reused.len(),
+        1,
+        "the replaced record is pruned as deleted or reused"
+    );
+
+    // A fresh snapshot captures the metadata ntfs3 wrote, and restoring it
+    // after another loss is again graded by ntfs3, not by our own reader.
+    let after_replace = manifest::snapshot(path, "/").expect("snapshot replacement");
+    assert_eq!(after_replace.entries.len(), 1);
+    assert_ne!(
+        after_replace.entries[0].file_reference, before_restore.entries[0].file_reference,
+        "the replacement has a new file reference"
+    );
+    for name in [b"$LXUID".as_slice(), b"$LXGID", b"$LXMOD"] {
+        write::remove_ea(path, "/kept", name).expect("strip supported metadata");
+    }
+    let (owners, dmesg) = kernel_owners(&img, &["kept"]);
+    assert_eq!(dmesg, Vec::<String>::new(), "ntfs3 complained about {img}");
+    let plain = owners.get("kept").expect("ntfs3 stat of /kept");
+    assert!(
+        !plain.starts_with("2001 "),
+        "ntfs3 ({release}) reports the replacement's old owner after its EAs were \
+         stripped, so the restore would prove nothing: {plain}"
+    );
+    manifest::restore(path, &after_replace).expect("restore replacement manifest");
+    let (owners, dmesg) = kernel_owners(&img, &["kept"]);
+    assert_eq!(dmesg, Vec::<String>::new(), "ntfs3 complained about {img}");
+    assert_eq!(
+        owners.get("kept").map(String::as_str),
+        Some("2001 2002 604 regular file"),
+        "ntfs3 ({release}) does not report the metadata ntfs3 wrote and the manifest restored"
+    );
+    std::fs::remove_file(&img).unwrap();
+}
