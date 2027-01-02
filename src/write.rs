@@ -6326,7 +6326,12 @@ pub fn create_special_io<T: BlockIo + ?Sized>(
     mode: u32,
 ) -> Result<u64, Error> {
     let mode = crate::unix_metadata::checked_special_mode(mode, kind)?;
-    let rec = create_file_io(io, parent_path, basename)?;
+    let rec = create_file_mode_io(
+        io,
+        parent_path,
+        basename,
+        mode & crate::unix_metadata::PERMISSION_BITS,
+    )?;
     let child_path = if parent_path == "/" {
         format!("/{basename}")
     } else {
