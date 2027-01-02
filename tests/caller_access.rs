@@ -2544,3 +2544,88 @@ fn configured_access_refuses_an_unsupported_linux_policy_attribute() {
         assert_eq!(&buf[..n], b"payload");
     }
 }
+
+#[test]
+fn configured_hard_link_enforces_the_explicit_unix_mode_with_the_native_dacl() {
+    let img = volume("hard_link_mode_together");
+    let root_user = sid(&[21, 1, 2, 3, 1], 5);
+    let root_group = sid(&[21, 1, 2, 3, 2], 5);
+    let owner = AccessConfig::default()
+        .with_mapping(
+            SidMapping::new()
+                .with_user(0, root_user)
+                .with_group(0, root_group)
+                .with_user(1000, mapped_user())
+                .with_group(100, mapped_group()),
+        )
+        .with_token(token_for_user(mapped_user()));
+    let create_sd = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(0, 0, FILE_GENERIC_READ | 0x2 | 0x4, &everyone_sid())],
+    );
+    attach_descriptor(&img, "/", &create_sd);
+    write::set_unix_metadata(
+        Path::new(&img),
+        "/",
+        &UnixMetadata {
+            uid: Some(0),
+            gid: Some(0),
+            mode: Some(0o040_755),
+        },
+    )
+    .expect("set root metadata");
+
+    let fs = Filesystem::mount(&img).unwrap();
+    assert_eq!(
+        fs.link_with("/file", "/", "hard", &owner)
+            .unwrap_err()
+            .kind(),
+        Kind::Refused,
+        "POSIX hard-link creation needs write and execute on the target parent directory, and the other class has no write bit"
+    );
+    assert!(
+        fs.stat("/hard").is_err(),
+        "a refused hard link leaves no name behind"
+    );
+
+    write::set_unix_metadata(
+        Path::new(&img),
+        "/",
+        &UnixMetadata {
+            uid: None,
+            gid: None,
+            mode: Some(0o040_777),
+        },
+    )
+    .expect("set world-writable root mode");
+    fs.link_with("/file", "/", "hard", &owner).expect(
+        "the parent's write and execute bits and the native FILE_ADD_FILE right allow linking",
+    );
+    assert_eq!(
+        fs.stat("/hard").unwrap().link_count,
+        2,
+        "the hard link shares the source file record"
+    );
+    let mut buf = [0u8; 16];
+    let n = fs.read_file("/hard", 0, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"payload");
+
+    let read_only = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(0, 0, FILE_GENERIC_READ, &everyone_sid())],
+    );
+    attach_descriptor(&img, "/", &read_only);
+    assert_eq!(
+        fs.link_with("/file", "/", "denied", &owner)
+            .unwrap_err()
+            .kind(),
+        Kind::Refused,
+        "the parent's mode allows linking, but the native DACL does not grant FILE_ADD_FILE"
+    );
+    assert!(fs.stat("/denied").is_err());
+    fs.link("/file", "/", "default")
+        .expect("without a mapping and token the default hard-link path is unchanged");
+    assert!(fs.stat("/default").is_ok());
+}

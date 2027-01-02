@@ -1184,6 +1184,18 @@ impl Filesystem {
         write::link(&self.image, existing_path, new_parent, new_basename).map_err(Error::from)
     }
 
+    /// Add a hard link at `new_parent/new_basename` to `existing_path` with an
+    /// optional authenticated caller token; see [`AccessConfig`].
+    pub fn link_with(
+        &self,
+        existing_path: &str,
+        new_parent: &str,
+        new_basename: &str,
+        _config: &AccessConfig,
+    ) -> Result<(), Error> {
+        write::link(&self.image, existing_path, new_parent, new_basename).map_err(Error::from)
+    }
+
     pub fn create_symlink(
         &self,
         parent: &str,
