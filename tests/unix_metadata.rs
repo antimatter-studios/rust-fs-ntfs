@@ -282,3 +282,118 @@ fn inode_flags_are_stored_in_the_documented_attribute_and_unknown_bits_refused()
         Kind::Invalid
     );
 }
+
+#[test]
+fn security_capability_and_selinux_labels_round_trip_byte_for_byte() {
+    let img = volume("security_eas");
+    let p = Path::new(&img);
+    let before = write::read_security_id(p, "/file").unwrap();
+
+    assert_eq!(write::read_security_capability(p, "/file").unwrap(), None);
+    assert_eq!(write::read_security_selinux(p, "/file").unwrap(), None);
+
+    // A revision 2 capability with the effective flag and one permitted bit.
+    let mut capability = vec![0u8; 20];
+    capability[..4].copy_from_slice(&0x0200_0001u32.to_le_bytes());
+    capability[4..8].copy_from_slice(&1u32.to_le_bytes());
+    write::set_security_capability(p, "/file", &capability).unwrap();
+    assert_eq!(
+        write::read_security_capability(p, "/file").unwrap(),
+        Some(capability.clone())
+    );
+
+    let label = b"unconfined_u:object_r:user_home_t:s0\0";
+    write::set_security_selinux(p, "/file", label).unwrap();
+    assert_eq!(
+        write::read_security_selinux(p, "/file").unwrap(),
+        Some(label.to_vec())
+    );
+
+    // Both are stored under their documented EA names, keeping unrelated EAs
+    // and the native security descriptor.
+    let eas = write::list_eas(p, "/file").unwrap();
+    assert_eq!(
+        eas.iter()
+            .find(|ea| ea.name == b"security.capability")
+            .map(|ea| ea.value.as_slice()),
+        Some(capability.as_slice())
+    );
+    assert_eq!(
+        eas.iter()
+            .find(|ea| ea.name == b"security.selinux")
+            .map(|ea| ea.value.as_slice()),
+        Some(label.as_slice())
+    );
+    assert_eq!(
+        eas.iter()
+            .find(|ea| ea.name == b"USER.KEEP")
+            .map(|ea| ea.value.as_slice()),
+        Some(b"kept".as_slice())
+    );
+    assert_eq!(write::read_security_id(p, "/file").unwrap(), before);
+
+    // A revision 3 capability (with its root id) round-trips too.
+    let mut capability_v3 = vec![0u8; 24];
+    capability_v3[..4].copy_from_slice(&0x0300_0000u32.to_le_bytes());
+    capability_v3[4..8].copy_from_slice(&1000u32.to_le_bytes());
+    capability_v3[8..16].copy_from_slice(&0x10u64.to_le_bytes());
+    write::set_security_capability(p, "/file", &capability_v3).unwrap();
+    assert_eq!(
+        write::read_security_capability(p, "/file").unwrap(),
+        Some(capability_v3.clone())
+    );
+
+    // Malformed capabilities are refused before writing and leave the stored
+    // one unchanged.
+    let mut bad_flag = capability_v3.clone();
+    bad_flag[..4].copy_from_slice(&0x0200_0002u32.to_le_bytes());
+    for bad in [
+        Vec::new(),
+        vec![0u8; 19],
+        vec![0u8; 20],
+        vec![0u8; 24],
+        bad_flag,
+    ] {
+        let err = write::set_security_capability(p, "/file", &bad).unwrap_err();
+        assert_eq!(err.kind(), Kind::Invalid, "{}", err.message());
+    }
+    let err = write::set_security_capability(p, "/file", &[0u8; 24]).unwrap_err();
+    assert!(
+        err.message().contains("security.capability"),
+        "{}",
+        err.message()
+    );
+    assert_eq!(
+        write::read_security_capability(p, "/file").unwrap(),
+        Some(capability_v3)
+    );
+
+    // An empty label or one with an embedded NUL is refused unchanged.
+    for bad in [&b""[..], &b"a\0b"[..], &b"a\0b\0"[..]] {
+        let err = write::set_security_selinux(p, "/file", bad).unwrap_err();
+        assert_eq!(err.kind(), Kind::Invalid, "{}", err.message());
+    }
+    assert_eq!(
+        write::read_security_selinux(p, "/file").unwrap(),
+        Some(label.to_vec())
+    );
+
+    // A malformed stored value is refused by name on read.
+    write::write_ea(p, "/file", b"security.capability", &[0u8; 20], 0).unwrap();
+    let err = write::read_security_capability(p, "/file").unwrap_err();
+    assert_eq!(err.kind(), Kind::Invalid);
+    assert!(
+        err.message().contains("security.capability"),
+        "{}",
+        err.message()
+    );
+
+    write::write_ea(p, "/file", b"security.selinux", b"a\0b", 0).unwrap();
+    let err = write::read_security_selinux(p, "/file").unwrap_err();
+    assert_eq!(err.kind(), Kind::Invalid);
+    assert!(
+        err.message().contains("security.selinux"),
+        "{}",
+        err.message()
+    );
+}

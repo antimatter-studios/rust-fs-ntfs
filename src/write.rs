@@ -4644,6 +4644,38 @@ pub fn read_inode_flags_io<T: BlockIo + ?Sized>(
     crate::unix_metadata::inode_flags_from_eas(&eas)
 }
 
+/// Store a Linux `security.capability` value byte for byte.
+pub fn set_security_capability(image: &Path, file_path: &str, value: &[u8]) -> Result<(), Error> {
+    let _ = (image, file_path, value);
+    Err(Error::refused(
+        "security.capability storage is not implemented",
+    ))
+}
+
+/// Read a file's Linux `security.capability` value, or `None` when absent.
+pub fn read_security_capability(image: &Path, file_path: &str) -> Result<Option<Vec<u8>>, Error> {
+    let _ = (image, file_path);
+    Err(Error::refused(
+        "security.capability storage is not implemented",
+    ))
+}
+
+/// Store a Linux `security.selinux` label byte for byte.
+pub fn set_security_selinux(image: &Path, file_path: &str, value: &[u8]) -> Result<(), Error> {
+    let _ = (image, file_path, value);
+    Err(Error::refused(
+        "security.selinux storage is not implemented",
+    ))
+}
+
+/// Read a file's Linux `security.selinux` label, or `None` when absent.
+pub fn read_security_selinux(image: &Path, file_path: &str) -> Result<Option<Vec<u8>>, Error> {
+    let _ = (image, file_path);
+    Err(Error::refused(
+        "security.selinux storage is not implemented",
+    ))
+}
+
 /// Read the 4-byte `$LXDEV` of `file_path` as `(major, minor)`, or `None`
 /// when the file carries none.
 pub fn read_lxdev(image: &Path, file_path: &str) -> Result<Option<(u32, u32)>, Error> {
