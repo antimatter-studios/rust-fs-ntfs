@@ -85,15 +85,140 @@ pub struct PosixAclEntry {
 /// permission bits, a tag out of canonical order, an id where Linux requires
 /// the undefined id (or the reverse), or a missing required entry refuses.
 pub fn decode_posix_acl(bytes: &[u8]) -> Result<Vec<PosixAclEntry>, Error> {
-    let _ = bytes;
-    Err(Error::invalid("POSIX ACL decoding is not implemented"))
+    if bytes.len() < 4 {
+        return Err(Error::invalid(format!(
+            "POSIX ACL holds {} bytes; its version header needs 4",
+            bytes.len()
+        )));
+    }
+    let version = u32::from_le_bytes(bytes[..4].try_into().expect("4 bytes"));
+    if version != POSIX_ACL_VERSION {
+        return Err(Error::invalid(format!(
+            "POSIX ACL version {version} is not {POSIX_ACL_VERSION}"
+        )));
+    }
+    if !(bytes.len() - 4).is_multiple_of(8) {
+        return Err(Error::invalid(format!(
+            "POSIX ACL payload holds {} bytes after its header; entries hold 8",
+            bytes.len() - 4
+        )));
+    }
+    let mut entries = Vec::with_capacity((bytes.len() - 4) / 8);
+    for (index, chunk) in bytes[4..].chunks_exact(8).enumerate() {
+        entries.push(PosixAclEntry {
+            tag: u16::from_le_bytes(chunk[..2].try_into().expect("2 bytes")),
+            perm: u16::from_le_bytes(chunk[2..4].try_into().expect("2 bytes")),
+            id: u32::from_le_bytes(chunk[4..8].try_into().expect("4 bytes")),
+        });
+        let _ = index;
+    }
+    validate_posix_acl(&entries)?;
+    Ok(entries)
+}
+
+/// Linux's `posix_acl_valid` rules: every entry's tag and permissions are
+/// well formed, the tags appear in canonical concatenation order with named
+/// entries sorted by ascending id, required entries appear once, and a named
+/// entry requires the mask.
+fn validate_posix_acl(entries: &[PosixAclEntry]) -> Result<(), Error> {
+    let mut seen = [false; 6];
+    let mut seen_named = false;
+    let mut previous_tag = 0u16;
+    let mut previous_id = 0u32;
+    for (index, entry) in entries.iter().enumerate() {
+        let slot = match entry.tag {
+            ACL_USER_OBJ => 0,
+            ACL_USER => 1,
+            ACL_GROUP_OBJ => 2,
+            ACL_GROUP => 3,
+            ACL_MASK => 4,
+            ACL_OTHER => 5,
+            other => {
+                return Err(Error::invalid(format!(
+                    "POSIX ACL entry {index} has unknown tag {other:#x}"
+                )))
+            }
+        };
+        if seen[slot] && !matches!(entry.tag, ACL_USER | ACL_GROUP) {
+            return Err(Error::invalid(format!(
+                "POSIX ACL entry {index} repeats tag {:#x}",
+                entry.tag
+            )));
+        }
+        if entry.tag < previous_tag {
+            return Err(Error::invalid(format!(
+                "POSIX ACL entry {index} has tag {:#x} after {previous_tag:#x}",
+                entry.tag
+            )));
+        }
+        if entry.tag == previous_tag {
+            if !matches!(entry.tag, ACL_USER | ACL_GROUP) {
+                return Err(Error::invalid(format!(
+                    "POSIX ACL entry {index} repeats tag {:#x}",
+                    entry.tag
+                )));
+            }
+            if entry.id <= previous_id {
+                return Err(Error::invalid(format!(
+                    "POSIX ACL entry {index} id {} is not above {previous_id}",
+                    entry.id
+                )));
+            }
+        }
+        if entry.perm & !7 != 0 {
+            return Err(Error::invalid(format!(
+                "POSIX ACL entry {index} has permission bits {:#x} beyond 7",
+                entry.perm
+            )));
+        }
+        let undefined_ok = matches!(
+            entry.tag,
+            ACL_USER_OBJ | ACL_GROUP_OBJ | ACL_MASK | ACL_OTHER
+        );
+        if undefined_ok && entry.id != POSIX_ACL_UNDEFINED_ID {
+            return Err(Error::invalid(format!(
+                "POSIX ACL entry {index} tag {:#x} must hold the undefined id, not {}",
+                entry.tag, entry.id
+            )));
+        }
+        if !undefined_ok && entry.id == POSIX_ACL_UNDEFINED_ID {
+            return Err(Error::invalid(format!(
+                "POSIX ACL entry {index} tag {:#x} names no user or group",
+                entry.tag
+            )));
+        }
+        if matches!(entry.tag, ACL_USER | ACL_GROUP) {
+            seen_named = true;
+        }
+        seen[slot] = true;
+        previous_tag = entry.tag;
+        previous_id = entry.id;
+    }
+    for (slot, name) in [(0usize, "owner"), (2usize, "group"), (5usize, "other")] {
+        if !seen[slot] {
+            return Err(Error::invalid(format!("POSIX ACL has no {name} entry")));
+        }
+    }
+    if seen_named && !seen[4] {
+        return Err(Error::invalid(
+            "POSIX ACL names a user or group without its mask entry",
+        ));
+    }
+    Ok(())
 }
 
 /// Encode POSIX ACL entries into Linux's xattr value after validating them
 /// with the same rules [`decode_posix_acl`] applies to stored bytes.
 pub fn encode_posix_acl(entries: &[PosixAclEntry]) -> Result<Vec<u8>, Error> {
-    let _ = entries;
-    Err(Error::invalid("POSIX ACL encoding is not implemented"))
+    validate_posix_acl(entries)?;
+    let mut out = Vec::with_capacity(4 + entries.len() * 8);
+    out.extend_from_slice(&POSIX_ACL_VERSION.to_le_bytes());
+    for entry in entries {
+        out.extend_from_slice(&entry.tag.to_le_bytes());
+        out.extend_from_slice(&entry.perm.to_le_bytes());
+        out.extend_from_slice(&entry.id.to_le_bytes());
+    }
+    Ok(out)
 }
 
 /// The first unevaluated Linux policy attribute among `eas`, named as the
