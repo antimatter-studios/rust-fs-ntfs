@@ -4415,7 +4415,7 @@ pub(crate) fn restore_unix_metadata_record_io<T: BlockIo + ?Sized>(
                 crate::ea_io::Ea {
                     flags: 0,
                     name: crate::unix_metadata::LXDEV.to_vec(),
-                    value: crate::unix_metadata::encode_lxdev(major, minor).to_vec(),
+                    value: crate::unix_metadata::encode_lxdev(major, minor)?.to_vec(),
                 },
             );
         }
@@ -4441,7 +4441,7 @@ pub fn read_unix_metadata_io<T: BlockIo + ?Sized>(
     crate::unix_metadata::from_eas(&list_eas_io(io, file_path)?)
 }
 
-/// Read the 8-byte `$LXDEV` of `file_path` as `(major, minor)`, or `None`
+/// Read the 4-byte `$LXDEV` of `file_path` as `(major, minor)`, or `None`
 /// when the file carries none.
 pub fn read_lxdev(image: &Path, file_path: &str) -> Result<Option<(u32, u32)>, Error> {
     let eas = list_eas(image, file_path)?;
@@ -6199,7 +6199,7 @@ pub fn create_special_io<T: BlockIo + ?Sized>(
                     crate::ea_io::Ea {
                         flags: 0,
                         name: crate::unix_metadata::LXDEV.to_vec(),
-                        value: crate::unix_metadata::encode_lxdev(major, minor).to_vec(),
+                        value: crate::unix_metadata::encode_lxdev(major, minor)?.to_vec(),
                     },
                 );
             }

@@ -31,7 +31,8 @@ pub const LXUID: &[u8] = b"$LXUID";
 pub const LXGID: &[u8] = b"$LXGID";
 /// The file mode: type and permission bits, as `st_mode`.
 pub const LXMOD: &[u8] = b"$LXMOD";
-/// A device's major and minor numbers: two little-endian `u32`s, major first.
+/// A device's number as Linux's 32-bit `dev_t`: a little-endian `u32` holding
+/// major in its high 12 bits and minor in its low 20 bits.
 pub const LXDEV: &[u8] = b"$LXDEV";
 
 /// The type bits of a mode.
@@ -127,26 +128,40 @@ pub fn checked_special_mode(mode: u32, kind: SpecialKind) -> Result<u32, Error> 
     }
 }
 
-/// `$LXDEV`'s 8 bytes for `major` and `minor`, major first.
-pub fn encode_lxdev(major: u32, minor: u32) -> [u8; 8] {
-    let mut out = [0u8; 8];
-    out[..4].copy_from_slice(&major.to_le_bytes());
-    out[4..].copy_from_slice(&minor.to_le_bytes());
-    out
+/// The bits `$LXDEV` reserves for a minor number, as Linux's `dev_t` does.
+pub const LXDEV_MINOR_BITS: u32 = 20;
+/// The largest major number `$LXDEV` can hold.
+pub const LXDEV_MAX_MAJOR: u32 = (1 << (32 - LXDEV_MINOR_BITS)) - 1;
+/// The largest minor number `$LXDEV` can hold.
+pub const LXDEV_MAX_MINOR: u32 = (1 << LXDEV_MINOR_BITS) - 1;
+
+/// `$LXDEV`'s 4 bytes for `major` and `minor`, Linux's device-number layout
+/// (`MKDEV`): a little-endian `u32` with the major in the high 12 bits and
+/// the minor in the low 20, as ntfs3 writes and reads it.
+pub fn encode_lxdev(major: u32, minor: u32) -> Result<[u8; 4], Error> {
+    if major > LXDEV_MAX_MAJOR {
+        return Err(Error::invalid(format!(
+            "device major {major} exceeds the {LXDEV_MAX_MAJOR} $LXDEV can hold"
+        )));
+    }
+    if minor > LXDEV_MAX_MINOR {
+        return Err(Error::invalid(format!(
+            "device minor {minor} exceeds the {LXDEV_MAX_MINOR} $LXDEV can hold"
+        )));
+    }
+    Ok((major.checked_shl(LXDEV_MINOR_BITS).unwrap_or(0) | minor).to_le_bytes())
 }
 
-/// Decode `$LXDEV`'s 8 bytes as `(major, minor)`; a wrong length is refused.
+/// Decode `$LXDEV`'s 4 bytes as `(major, minor)`; a wrong length is refused.
 pub fn decode_lxdev(bytes: &[u8]) -> Result<(u32, u32), Error> {
-    let bytes: [u8; 8] = bytes.try_into().map_err(|_| {
+    let bytes: [u8; 4] = bytes.try_into().map_err(|_| {
         Error::invalid(format!(
-            "$LXDEV holds {} bytes; a device number holds 8 (major then minor, each u32)",
+            "$LXDEV holds {} bytes; a device number holds 4 (major in the high 12 bits, minor in the low 20)",
             bytes.len()
         ))
     })?;
-    Ok((
-        u32::from_le_bytes(bytes[..4].try_into().unwrap()),
-        u32::from_le_bytes(bytes[4..].try_into().unwrap()),
-    ))
+    let value = u32::from_le_bytes(bytes);
+    Ok((value >> LXDEV_MINOR_BITS, value & LXDEV_MAX_MINOR))
 }
 
 /// A file's Linux ownership and mode. `None` is an attribute the file does

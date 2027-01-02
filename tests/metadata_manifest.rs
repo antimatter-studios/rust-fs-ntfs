@@ -255,7 +255,7 @@ fn a_reparse_point_and_special_file_manifest_restores_kind_and_device_metadata()
         p,
         "/device",
         b"$LXDEV",
-        &fs_ntfs::unix_metadata::encode_lxdev(9, 2),
+        &fs_ntfs::unix_metadata::encode_lxdev(9, 2).unwrap(),
         0,
     )
     .unwrap();
