@@ -43,15 +43,23 @@ pub const POSIX_ACL_DEFAULT: &[u8] = b"system.posix_acl_default";
 pub const SECURITY_CAPABILITY: &[u8] = b"security.capability";
 /// Linux's optional SELinux label extended attribute.
 pub const SECURITY_SELINUX: &[u8] = b"security.selinux";
+/// The private Linux inode-flags extended attribute earlier ntfs3 revisions
+/// used, a little-endian 32-bit bitmask (bit 0 immutable, bit 1 append-only).
+pub const LXFLAGS: &[u8] = b"$LXFLAGS";
+/// The private Linux inode-flags extended attribute ntfs3 settles on, a
+/// little-endian 32-bit bitmask.
+pub const LINUXFLAGS: &[u8] = b"$LINUXFLAGS";
 
 /// The optional Linux policy extended attributes this crate stores but does
 /// not evaluate. A configured access decision refuses a file carrying one
 /// instead of reporting the `$LXMOD` and native DACL decision as effective.
-pub const UNSUPPORTED_POLICY_EAS: [&[u8]; 4] = [
+pub const UNSUPPORTED_POLICY_EAS: [&[u8]; 6] = [
     POSIX_ACL_ACCESS,
     POSIX_ACL_DEFAULT,
     SECURITY_CAPABILITY,
     SECURITY_SELINUX,
+    LXFLAGS,
+    LINUXFLAGS,
 ];
 
 /// Linux's `posix_acl_xattr_header` version.
