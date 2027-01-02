@@ -1126,16 +1126,23 @@ impl Filesystem {
 
     /// Create a symbolic link in `parent` with an optional authenticated caller
     /// token; see [`AccessConfig`]. Without configuration this is
-    /// [`create_symlink`].
+    /// [`create_symlink`]. A token must satisfy the parent directory's native
+    /// DACL for `FILE_ADD_FILE`; with a mapping configured as well, an
+    /// explicit `$LXMOD` on the parent directory must also grant its class
+    /// write and execute.
     pub fn create_symlink_with(
         &self,
         parent: &str,
         basename: &str,
         target: &str,
         relative: bool,
-        _config: &AccessConfig,
+        config: &AccessConfig,
     ) -> Result<u64, Error> {
-        write::create_symlink(&self.image, parent, basename, target, relative).map_err(Error::from)
+        self.authorize_create(parent, config, crate::posix_mode::FILE_ADD_FILE)?;
+        let rec = write::create_symlink(&self.image, parent, basename, target, relative)
+            .map_err(Error::from)?;
+        self.inherit_setgid_after_configured_create(parent, basename, config, false)?;
+        Ok(rec)
     }
 }
 
