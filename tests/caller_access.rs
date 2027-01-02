@@ -2823,6 +2823,79 @@ fn a_mapping_only_configured_operation_refuses_an_unsupported_linux_policy_attri
 }
 
 #[test]
+fn a_mapping_only_configured_delete_refuses_an_unsupported_parent_policy_attribute() {
+    let img = volume("unsupported_linux_policy_mapping_only_delete_parent");
+    let sd = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(
+            0,
+            0,
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            &everyone_sid(),
+        )],
+    );
+    attach_descriptor(&img, "/file", &sd);
+    let config = AccessConfig::default().with_mapping(
+        SidMapping::new()
+            .with_user(1000, mapped_user())
+            .with_group(100, mapped_group()),
+    );
+    let fs = Filesystem::mount(&img).unwrap();
+    fs.mkdir("/", "dir").expect("mkdir /dir");
+    {
+        let mut io = PathIo::open_rw(Path::new(&img)).expect("open");
+        write::create_file_io(&mut io, "/dir", "child").expect("create /dir/child");
+        write::write_resident_contents_io(&mut io, "/dir/child", b"payload").expect("write child");
+        write::mkdir_io(&mut io, "/dir", "sub").expect("mkdir /dir/sub");
+    }
+    write::write_ea(
+        Path::new(&img),
+        "/dir",
+        b"system.posix_acl_default",
+        b"policy",
+        0,
+    )
+    .unwrap();
+    for (operation, err) in [
+        (
+            "unlink",
+            fs.unlink_with("/dir/child", &config).expect_err(
+                "a configured delete must not ignore an unevaluated policy attribute on the parent directory",
+            ),
+        ),
+        (
+            "rmdir",
+            fs.rmdir_with("/dir/sub", &config).expect_err(
+                "a configured directory delete must not ignore an unevaluated policy attribute on the parent directory",
+            ),
+        ),
+    ] {
+        assert_eq!(err.kind(), Kind::Refused, "{operation}: {}", err.message());
+        assert!(
+            err.message().contains("system.posix_acl_default"),
+            "{operation}: the refusal names the attribute: {}",
+            err.message()
+        );
+    }
+    assert!(
+        fs.stat("/dir/child").is_ok(),
+        "a refused unlink leaves the file in place"
+    );
+    assert!(
+        fs.stat("/dir/sub").is_ok(),
+        "a refused rmdir leaves the directory in place"
+    );
+    write::remove_ea(Path::new(&img), "/dir", b"system.posix_acl_default").unwrap();
+    fs.unlink_with("/dir/child", &config)
+        .expect("removing the policy attribute restores the configured unlink");
+    fs.rmdir_with("/dir/sub", &config)
+        .expect("removing the policy attribute restores the configured rmdir");
+    assert!(fs.stat("/dir/child").is_err());
+    assert!(fs.stat("/dir/sub").is_err());
+}
+
+#[test]
 fn a_token_only_configured_access_refuses_a_malformed_explicit_lxmod() {
     let img = volume("malformed_lxmod_token_only");
     let sd = descriptor(
