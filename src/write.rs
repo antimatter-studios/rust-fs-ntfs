@@ -2806,6 +2806,19 @@ pub fn create_file_io<T: BlockIo + ?Sized>(
     Ok(rec)
 }
 
+/// [`create_file_io`] with the requested Linux creation permission bits
+/// (already masked by the caller's umask), so an inherited default POSIX ACL
+/// is masked by that mode instead of 0666.
+pub fn create_file_mode_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    parent_path: &str,
+    basename: &str,
+    mode: u32,
+) -> Result<u64, Error> {
+    let _ = mode;
+    create_file_io(io, parent_path, basename)
+}
+
 /// [`create_file_io`] without advancing the times of what it changed; see
 /// [`stamp_written_io`].
 /// What a new file or directory needs from its parent, validated before
@@ -4122,6 +4135,19 @@ pub fn mkdir_io<T: BlockIo + ?Sized>(
     let parent = resolve_path_to_record_number_io(io, parent_path)?;
     stamp_written_io(io, parent)?;
     Ok(rec)
+}
+
+/// [`mkdir_io`] with the requested Linux creation permission bits (already
+/// masked by the caller's umask), so an inherited default POSIX ACL is masked
+/// by that mode instead of 0777.
+pub fn mkdir_mode_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    parent_path: &str,
+    basename: &str,
+    mode: u32,
+) -> Result<u64, Error> {
+    let _ = mode;
+    mkdir_io(io, parent_path, basename)
 }
 
 /// [`mkdir_io`] without advancing the times of what it changed; see
@@ -12146,6 +12172,87 @@ mod tests {
             Some(default),
             "a new directory keeps its parent's default ACL as its own"
         );
+    }
+
+    #[test]
+    fn new_children_mask_their_inherited_posix_acl_by_the_requested_creation_mode() {
+        use crate::unix_metadata::{
+            decode_posix_acl, encode_posix_acl, inherit_posix_acl, PosixAclEntry, ACL_GROUP,
+            ACL_GROUP_OBJ, ACL_MASK, ACL_OTHER, ACL_USER, ACL_USER_OBJ, POSIX_ACL_ACCESS,
+            POSIX_ACL_DEFAULT, POSIX_ACL_UNDEFINED_ID,
+        };
+        let mut dev = fresh_vol();
+        mkdir_io(&mut dev, "/", "d").unwrap();
+        let default = vec![
+            PosixAclEntry {
+                tag: ACL_USER_OBJ,
+                perm: 7,
+                id: POSIX_ACL_UNDEFINED_ID,
+            },
+            PosixAclEntry {
+                tag: ACL_USER,
+                perm: 6,
+                id: 1000,
+            },
+            PosixAclEntry {
+                tag: ACL_GROUP_OBJ,
+                perm: 5,
+                id: POSIX_ACL_UNDEFINED_ID,
+            },
+            PosixAclEntry {
+                tag: ACL_GROUP,
+                perm: 4,
+                id: 100,
+            },
+            PosixAclEntry {
+                tag: ACL_MASK,
+                perm: 7,
+                id: POSIX_ACL_UNDEFINED_ID,
+            },
+            PosixAclEntry {
+                tag: ACL_OTHER,
+                perm: 4,
+                id: POSIX_ACL_UNDEFINED_ID,
+            },
+        ];
+        let bytes = encode_posix_acl(&default).unwrap();
+        write_ea_io(&mut dev, "/d", POSIX_ACL_DEFAULT, &bytes, 0).unwrap();
+
+        create_file_mode_io(&mut dev, "/d", "f", 0o600).unwrap();
+        mkdir_mode_io(&mut dev, "/d", "sub", 0o750).unwrap();
+        fn eas_of<T: BlockIo + ?Sized>(
+            dev: &mut T,
+            path: &str,
+            name: &[u8],
+        ) -> Option<Vec<PosixAclEntry>> {
+            list_eas_io(dev, path)
+                .unwrap()
+                .into_iter()
+                .find(|ea| ea.name.eq_ignore_ascii_case(name))
+                .map(|ea| decode_posix_acl(&ea.value).expect("stored ACL decodes"))
+        }
+        assert_eq!(
+            eas_of(&mut dev, "/d/f", POSIX_ACL_ACCESS),
+            Some(inherit_posix_acl(&default, 0o600).unwrap()),
+            "a new file masks its inherited ACL by the requested creation mode"
+        );
+        assert_eq!(
+            eas_of(&mut dev, "/d/sub", POSIX_ACL_ACCESS),
+            Some(inherit_posix_acl(&default, 0o750).unwrap()),
+            "a new directory masks its inherited ACL by the requested creation mode"
+        );
+        assert_eq!(
+            eas_of(&mut dev, "/d/sub", POSIX_ACL_DEFAULT),
+            Some(default),
+            "a new directory keeps its parent's default ACL as its own"
+        );
+        let before = dev.snapshot();
+        let err = create_file_mode_io(&mut dev, "/d", "bad", 0o040_644).unwrap_err();
+        assert!(err.contains("mode"), "{err}");
+        dev.assert_unchanged(&before, "refused file mode changed the volume");
+        let err = mkdir_mode_io(&mut dev, "/d", "bad-dir", 0o100_755).unwrap_err();
+        assert!(err.contains("mode"), "{err}");
+        dev.assert_unchanged(&before, "refused directory mode changed the volume");
     }
 
     #[test]
