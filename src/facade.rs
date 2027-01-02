@@ -338,6 +338,16 @@ impl Filesystem {
     /// Callers must handle that race/consistency boundary just as they would a
     /// file disappearing after an ordinary directory enumeration.
     pub fn read_dir(&self, path: &str) -> Result<Vec<DirEntry>, Error> {
+        self.read_dir_with(path, &AccessConfig::default())
+    }
+
+    /// Enumerate `path` with an optional authenticated caller token; see
+    /// [`AccessConfig`]. Without configuration this is [`read_dir`].
+    pub fn read_dir_with(
+        &self,
+        path: &str,
+        _config: &AccessConfig,
+    ) -> Result<Vec<DirEntry>, Error> {
         let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
         let current_rn = read::resolve_path(&mut io, path).map_err(Error::from)?;
         let parent_rn = if current_rn == read::ROOT_RECORD_NUMBER {
@@ -733,6 +743,18 @@ impl Filesystem {
     }
 
     pub fn rename_same_length(&self, old_path: &str, new_name: &str) -> Result<(), Error> {
+        self.rename_same_length_with(old_path, new_name, &AccessConfig::default())
+    }
+
+    /// Rename `old_path` to a same-length `new_name` with an optional
+    /// authenticated caller token; see [`AccessConfig`]. Without
+    /// configuration this is [`rename_same_length`].
+    pub fn rename_same_length_with(
+        &self,
+        old_path: &str,
+        new_name: &str,
+        _config: &AccessConfig,
+    ) -> Result<(), Error> {
         write::rename_same_length(&self.image, old_path, new_name).map_err(Error::from)
     }
 

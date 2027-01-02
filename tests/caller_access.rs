@@ -114,6 +114,7 @@ fn token_for_user(user: Vec<u8>) -> Token {
 
 const FILE_WRITE_DATA: u32 = 0x2;
 const FILE_WRITE_EA: u32 = 0x10;
+const FILE_READ_ATTRIBUTES: u32 = 0x80;
 const DELETE: u32 = 0x0001_0000;
 const WRITE_DAC: u32 = 0x0004_0000;
 const WRITE_OWNER: u32 = 0x0008_0000;
@@ -1218,6 +1219,174 @@ fn configured_rename_enforces_the_explicit_unix_mode_with_the_native_dacl() {
     fs.rename("/dest/moved", "default")
         .expect("without a mapping and token the default rename path is unchanged");
     assert!(fs.stat("/dest/default").is_ok());
+}
+
+#[test]
+fn configured_same_length_rename_enforces_the_explicit_unix_mode_with_the_native_dacl() {
+    let img = volume("same_length_rename_mode_together");
+    let root_user = sid(&[21, 1, 2, 3, 1], 5);
+    let root_group = sid(&[21, 1, 2, 3, 2], 5);
+    let mapping = SidMapping::new()
+        .with_user(0, root_user.clone())
+        .with_group(0, root_group);
+    let other = AccessConfig::default()
+        .with_mapping(mapping)
+        .with_token(token_for_user(other_user()));
+    let parent_sd = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(0, 0, FILE_GENERIC_READ | 0x2 | 0x4, &everyone_sid())],
+    );
+    let delete_sd = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(0, 0, FILE_GENERIC_READ | DELETE, &everyone_sid())],
+    );
+    attach_descriptor(&img, "/", &parent_sd);
+    attach_descriptor(&img, "/file", &delete_sd);
+    write::set_unix_metadata(
+        Path::new(&img),
+        "/",
+        &UnixMetadata {
+            uid: Some(0),
+            gid: Some(0),
+            mode: Some(0o040_755),
+        },
+    )
+    .expect("set root metadata");
+    write::set_unix_metadata(
+        Path::new(&img),
+        "/file",
+        &UnixMetadata {
+            uid: Some(0),
+            gid: Some(0),
+            mode: Some(0o100_600),
+        },
+    )
+    .expect("set file metadata");
+
+    let fs = Filesystem::mount(&img).unwrap();
+    assert_eq!(
+        fs.rename_same_length_with("/file", "fyle", &other)
+            .unwrap_err()
+            .kind(),
+        Kind::Refused,
+        "a same-length rename needs write and execute on the parent, and the other class has no write bit"
+    );
+    assert!(fs.stat("/file").is_ok());
+    assert!(fs.stat("/fyle").is_err());
+
+    write::set_unix_metadata(
+        Path::new(&img),
+        "/",
+        &UnixMetadata {
+            uid: None,
+            gid: None,
+            mode: Some(0o040_777),
+        },
+    )
+    .expect("set world-writable root mode");
+    fs.rename_same_length_with("/file", "fyle", &other)
+        .expect("the parent's write and execute bits and the native DELETE right allow the rename");
+    assert!(fs.stat("/fyle").is_ok());
+    assert!(fs.stat("/file").is_err());
+
+    let read_only = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(0, 0, FILE_GENERIC_READ, &everyone_sid())],
+    );
+    attach_descriptor(&img, "/fyle", &read_only);
+    assert_eq!(
+        fs.rename_same_length_with("/fyle", "fyli", &other)
+            .unwrap_err()
+            .kind(),
+        Kind::Refused,
+        "the parent's mode allows the rename, but the native DACL does not grant DELETE"
+    );
+    assert!(fs.stat("/fyle").is_ok());
+    assert!(fs.stat("/fyli").is_err());
+
+    fs.rename_same_length("/fyle", "fyli")
+        .expect("without a mapping and token the default same-length rename path is unchanged");
+    assert!(fs.stat("/fyli").is_ok());
+}
+
+#[test]
+fn configured_directory_listing_enforces_the_explicit_unix_mode_with_the_native_dacl() {
+    let img = volume("read_dir_mode_together");
+    let root_user = sid(&[21, 1, 2, 3, 1], 5);
+    let root_group = sid(&[21, 1, 2, 3, 2], 5);
+    let list_sd = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(0, 0, FILE_GENERIC_READ, &everyone_sid())],
+    );
+    attach_descriptor(&img, "/", &list_sd);
+    write::set_unix_metadata(
+        Path::new(&img),
+        "/",
+        &UnixMetadata {
+            uid: Some(0),
+            gid: Some(0),
+            mode: Some(0o040_700),
+        },
+    )
+    .expect("set root metadata");
+    let mapping = SidMapping::new()
+        .with_user(0, root_user.clone())
+        .with_group(0, root_group);
+    let owner = AccessConfig::default()
+        .with_mapping(mapping.clone())
+        .with_token(token_for_user(root_user));
+    let other = AccessConfig::default()
+        .with_mapping(mapping)
+        .with_token(token_for_user(other_user()));
+    let fs = Filesystem::mount(&img).unwrap();
+
+    assert_eq!(
+        fs.read_dir_with("/", &other).unwrap_err().kind(),
+        Kind::Refused,
+        "the explicit mode grants the other class no read bit"
+    );
+    assert!(fs
+        .read_dir_with("/", &owner)
+        .expect("the owner class has the read bit and the DACL grants list directory")
+        .iter()
+        .any(|entry| entry.name == "file"));
+
+    write::set_unix_metadata(
+        Path::new(&img),
+        "/",
+        &UnixMetadata {
+            uid: None,
+            gid: None,
+            mode: Some(0o040_704),
+        },
+    )
+    .expect("set world-readable root mode");
+    assert!(fs
+        .read_dir_with("/", &other)
+        .expect("the other class's read bit and the native DACL allow listing")
+        .iter()
+        .any(|entry| entry.name == "file"));
+
+    let attributes_only = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(0, 0, FILE_READ_ATTRIBUTES, &everyone_sid())],
+    );
+    attach_descriptor(&img, "/", &attributes_only);
+    assert_eq!(
+        fs.read_dir_with("/", &owner).unwrap_err().kind(),
+        Kind::Refused,
+        "the native DACL grants attributes read but not FILE_LIST_DIRECTORY"
+    );
+    assert!(fs
+        .read_dir("/")
+        .expect("without a mapping and token the default read_dir path is unchanged")
+        .iter()
+        .any(|entry| entry.name == "file"));
 }
 
 #[test]
