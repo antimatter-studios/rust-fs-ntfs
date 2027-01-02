@@ -1185,14 +1185,19 @@ impl Filesystem {
     }
 
     /// Add a hard link at `new_parent/new_basename` to `existing_path` with an
-    /// optional authenticated caller token; see [`AccessConfig`].
+    /// optional authenticated caller token; see [`AccessConfig`]. Without
+    /// configuration this is [`link`]. A token must satisfy the target parent
+    /// directory's native DACL for `FILE_ADD_FILE`; with a mapping configured
+    /// as well, an explicit `$LXMOD` on the target parent directory must also
+    /// grant its class write and execute.
     pub fn link_with(
         &self,
         existing_path: &str,
         new_parent: &str,
         new_basename: &str,
-        _config: &AccessConfig,
+        config: &AccessConfig,
     ) -> Result<(), Error> {
+        self.authorize_create(new_parent, config, crate::posix_mode::FILE_ADD_FILE)?;
         write::link(&self.image, existing_path, new_parent, new_basename).map_err(Error::from)
     }
 
