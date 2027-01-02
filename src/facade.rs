@@ -1096,13 +1096,22 @@ impl Filesystem {
 
     /// Store the Linux owner, group and mode in the file's WSL attributes
     /// with an optional authenticated caller token; see [`AccessConfig`].
-    /// Without configuration this is [`set_unix_metadata`].
+    /// Without configuration this is [`set_unix_metadata`]. A token must
+    /// satisfy the native DACL for `FILE_WRITE_EA`; with a mapping configured
+    /// as well, an explicit `$LXMOD` must also grant its class the write bit.
+    /// A refusal leaves the file's attributes and metadata unchanged.
     pub fn set_unix_metadata_with(
         &self,
         path: &str,
         meta: &UnixMetadata,
-        _config: &AccessConfig,
+        config: &AccessConfig,
     ) -> Result<(), Error> {
+        self.authorize_data_write(
+            path,
+            config,
+            crate::posix_mode::FILE_WRITE_EA,
+            crate::posix_mode::CLASS_WRITE,
+        )?;
         write::set_unix_metadata(&self.image, path, meta).map_err(Error::from)
     }
 
