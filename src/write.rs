@@ -431,25 +431,26 @@ pub(crate) fn set_security_id_stripping_set_id_io<T: BlockIo + ?Sized>(
     Ok(changed)
 }
 
-/// Clear the set-ID bits in the resident `$EA` list `eas`; true when the
-/// explicit `$LXMOD` changed. A malformed `$LXMOD` is refused unchanged.
+/// Clear the set-ID bits in the resident `$EA` list `eas` and remove a stored
+/// `security.capability`; true when the explicit `$LXMOD` changed or the
+/// capability was removed. A malformed `$LXMOD` is refused unchanged.
 fn strip_set_id_in_eas(eas: &mut Vec<crate::ea_io::Ea>) -> Result<bool, Error> {
     let meta = crate::unix_metadata::from_eas(eas)?;
-    let Some(mode) = meta.mode else {
-        return Ok(false);
-    };
-    let stripped = crate::unix_metadata::strip_set_id(mode);
-    if stripped == mode {
-        return Ok(false);
+    let mut changed = crate::ea_io::remove_by_name(eas, crate::unix_metadata::SECURITY_CAPABILITY);
+    if let Some(mode) = meta.mode {
+        let stripped = crate::unix_metadata::strip_set_id(mode);
+        if stripped != mode {
+            crate::unix_metadata::apply(
+                &crate::unix_metadata::UnixMetadata {
+                    mode: Some(stripped),
+                    ..meta
+                },
+                eas,
+            );
+            changed = true;
+        }
     }
-    crate::unix_metadata::apply(
-        &crate::unix_metadata::UnixMetadata {
-            mode: Some(stripped),
-            ..meta
-        },
-        eas,
-    );
-    Ok(true)
+    Ok(changed)
 }
 
 /// [`strip_set_id_in_eas`] for a record whose `$EA` may be listed or
