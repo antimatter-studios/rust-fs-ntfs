@@ -603,6 +603,178 @@ fn ntfs3_reports_the_set_id_bits_the_configured_operations_strip() {
 }
 
 #[test]
+fn ntfs3_reports_the_wsl_special_files_and_whiteout_this_crate_wrote() {
+    // WSL special files carry their kind in a reparse tag beside their
+    // explicit `$LXMOD` and, for devices, `$LXDEV` (#1196, ACCESS-11).
+    // ntfs3 is the independent reader: it must report each kind, its owner,
+    // group and mode, and each device number, including the 0:0 whiteout.
+    let img = fresh_volume("kernel_wsl_special", 4096);
+    let files: [(
+        &str,
+        fs_ntfs::unix_metadata::SpecialKind,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+    ); 5] = [
+        (
+            "fifo",
+            fs_ntfs::unix_metadata::SpecialKind::Fifo,
+            0,
+            0,
+            0o640,
+            1234,
+            5678,
+        ),
+        (
+            "socket",
+            fs_ntfs::unix_metadata::SpecialKind::Socket,
+            0,
+            0,
+            0o660,
+            1234,
+            5678,
+        ),
+        (
+            "char-device",
+            fs_ntfs::unix_metadata::SpecialKind::CharacterDevice,
+            1,
+            3,
+            0o600,
+            1234,
+            5678,
+        ),
+        (
+            "whiteout",
+            fs_ntfs::unix_metadata::SpecialKind::CharacterDevice,
+            0,
+            0,
+            0o000,
+            0,
+            0,
+        ),
+        (
+            "block-device",
+            fs_ntfs::unix_metadata::SpecialKind::BlockDevice,
+            8,
+            1,
+            0o660,
+            1234,
+            5678,
+        ),
+    ];
+    {
+        let mut io = PathIo::open_rw(Path::new(&img)).expect("open");
+        for (name, kind, major, minor, mode, uid, gid) in files {
+            let at = format!("/{name}");
+            write::create_special_io(&mut io, "/", name, kind, major, minor, mode)
+                .unwrap_or_else(|e| panic!("create {at}: {e:?}"));
+            write::set_unix_metadata_io(
+                &mut io,
+                &at,
+                &UnixMetadata {
+                    uid: Some(uid),
+                    gid: Some(gid),
+                    mode: None,
+                },
+            )
+            .unwrap_or_else(|e| panic!("set owner of {at}: {e:?}"));
+        }
+    }
+    for (name, _kind, major, minor, ..) in files {
+        let at = format!("/{name}");
+        let dev = write::read_lxdev(Path::new(&img), &at).expect("read back written device");
+        let want = if name == "fifo" || name == "socket" {
+            None
+        } else {
+            Some((major, minor))
+        };
+        assert_eq!(dev, want, "written device number of {at}");
+    }
+    let script = files
+        .iter()
+        .map(|(name, ..)| format!("stat -c '%n\t%u %g %a %F' '{name}'"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut stats = BTreeMap::new();
+    let mut dmesg = Vec::new();
+    for line in kernel_run(&img, false, &script).lines() {
+        if let Some(log) = line.strip_prefix("dmesg\t\t") {
+            dmesg.push(log.to_string());
+        } else if let Some((path, rest)) = line.split_once('\t') {
+            stats.insert(path.to_string(), rest.to_string());
+        }
+    }
+    let release = kernel_release();
+    for (name, want) in [
+        ("fifo", "1234 5678 640 fifo"),
+        ("socket", "1234 5678 660 socket"),
+        ("char-device", "1234 5678 600 character special file"),
+        ("whiteout", "0 0 0 character special file"),
+        ("block-device", "1234 5678 660 block special file"),
+    ] {
+        assert_eq!(
+            stats.get(name).map(String::as_str),
+            Some(want),
+            "ntfs3 ({release}) reports {name} as {:?}, want {want}",
+            stats.get(name)
+        );
+    }
+    assert_eq!(
+        dmesg,
+        Vec::<String>::new(),
+        "ntfs3 ({release}) complained about {img}"
+    );
+    std::fs::remove_file(&img).unwrap();
+
+    // The other direction: ntfs3's own mkfifo and mknod encode a special
+    // file's kind in `$LXMOD` and its device number in `$LXDEV`, with no
+    // WSL reparse tag. This crate must read back the same mode and device.
+    let img = fresh_volume("kernel_wsl_special_back", 4096);
+    let (_, dmesg) = kernel_write(
+        &img,
+        "cd \"$MNT\"\n\
+         umask 022\n\
+         mkfifo made-fifo\n\
+         mknod made-char c 1 3\n\
+         chmod 0600 made-char\n\
+         mknod made-block b 8 1\n\
+         chmod 0660 made-block\n\
+         mknod made-whiteout c 0 0\n\
+         chmod 0000 made-whiteout",
+    );
+    assert_eq!(
+        dmesg,
+        Vec::<String>::new(),
+        "ntfs3 ({release}) complained while making special files on {img}"
+    );
+    let release = kernel_release();
+    for (path, want_mode, want_dev) in [
+        ("/made-fifo", 0o010_644, None),
+        ("/made-char", 0o020_600, Some((1, 3))),
+        ("/made-block", 0o060_660, Some((8, 1))),
+        ("/made-whiteout", 0o020_000, Some((0, 0))),
+    ] {
+        let meta = write::read_unix_metadata(Path::new(&img), path)
+            .unwrap_or_else(|e| panic!("read {path} metadata ntfs3 ({release}) wrote: {e:?}"));
+        assert_eq!(
+            meta.mode,
+            Some(want_mode),
+            "this crate reads {path}'s mode ntfs3 ({release}) wrote as {:?}, want {want_mode:#o}",
+            meta.mode
+        );
+        let dev = write::read_lxdev(Path::new(&img), path)
+            .unwrap_or_else(|e| panic!("read {path} device ntfs3 ({release}) wrote: {e:?}"));
+        assert_eq!(
+            dev, want_dev,
+            "this crate reads {path}'s device number ntfs3 ({release}) wrote as {dev:?}, want {want_dev:?}"
+        );
+    }
+    std::fs::remove_file(&img).unwrap();
+}
+
+#[test]
 fn this_crate_reads_the_owner_group_and_mode_ntfs3_wrote() {
     let img = fresh_volume("kernel_unix_metadata_back", 4096);
     let (_, dmesg) = kernel_write(
