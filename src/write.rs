@@ -4314,16 +4314,22 @@ pub(crate) fn set_unix_metadata_record_io<T: BlockIo + ?Sized>(
     refuse_metafile_io(io, rec, &format!("set_unix_metadata {name}"))?;
     let mut meta = *meta;
     if let Some(mode) = meta.mode {
-        if crate::read::read_attribute_value_if_present(io, rec, AttrType::ReparsePoint, None)?
-            .is_some()
-        {
-            return Err(Error::refused(format!(
-                "{name} is a reparse point; its mode must agree with its reparse tag, \
-                 which this crate does not write yet (#1196)"
-            )));
+        match read_reparse_tag_record_io(io, rec)? {
+            Some(tag) => match crate::unix_metadata::SpecialKind::from_reparse_tag(tag) {
+                Some(kind) => {
+                    meta.mode = Some(crate::unix_metadata::checked_special_mode(mode, kind)?);
+                }
+                None => {
+                    return Err(Error::refused(format!(
+                        "{name} is a reparse point whose mode must agree with its reparse tag"
+                    )));
+                }
+            },
+            None => {
+                let is_dir = crate::read::read_stat(io, rec)?.is_dir;
+                meta.mode = Some(crate::unix_metadata::checked_mode(mode, is_dir)?);
+            }
         }
-        let is_dir = crate::read::read_stat(io, rec)?.is_dir;
-        meta.mode = Some(crate::unix_metadata::checked_mode(mode, is_dir)?);
     }
     change_eas_io(io, rec, |eas| {
         crate::unix_metadata::apply(&meta, eas);
@@ -4391,14 +4397,22 @@ pub(crate) fn restore_unix_metadata_record_io<T: BlockIo + ?Sized>(
                 meta.mode = Some(crate::unix_metadata::checked_special_mode(mode, kind)?);
             }
             None => {
-                if tag.is_some() {
-                    return Err(Error::refused(format!(
-                        "{name} is a reparse point; its mode must agree with its reparse tag, \
-                         which this crate does not write yet (#1196)"
-                    )));
+                if let Some(tag) = tag {
+                    match crate::unix_metadata::SpecialKind::from_reparse_tag(tag) {
+                        Some(kind) => {
+                            meta.mode =
+                                Some(crate::unix_metadata::checked_special_mode(mode, kind)?);
+                        }
+                        None => {
+                            return Err(Error::refused(format!(
+                                "{name} is a reparse point whose mode must agree with its reparse tag"
+                            )));
+                        }
+                    }
+                } else {
+                    let is_dir = crate::read::read_stat(io, rec)?.is_dir;
+                    meta.mode = Some(crate::unix_metadata::checked_mode(mode, is_dir)?);
                 }
-                let is_dir = crate::read::read_stat(io, rec)?.is_dir;
-                meta.mode = Some(crate::unix_metadata::checked_mode(mode, is_dir)?);
             }
         }
     }

@@ -317,6 +317,9 @@ impl Filesystem {
                 attr.file_type = match tag {
                     0xA000_000C => FileType::Symlink,
                     0xA000_0003 => FileType::Junction,
+                    tag if crate::unix_metadata::SpecialKind::from_reparse_tag(tag).is_some() => {
+                        FileType::Other
+                    }
                     _ => attr.file_type,
                 };
                 if attr.file_type == FileType::Symlink {

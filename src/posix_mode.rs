@@ -129,7 +129,11 @@ pub(crate) fn mode_for_record_io_configured<T: BlockIo + ?Sized>(
     match explicit_mode_io(io, record_number, is_dir) {
         ExplicitMode::Valid(mode) => return mode,
         ExplicitMode::Invalid => {
-            return if is_dir { S_IFDIR } else { S_IFREG };
+            return match special_kind_io(io, record_number) {
+                Some(kind) => kind.type_bits() as u16,
+                None if is_dir => S_IFDIR,
+                None => S_IFREG,
+            };
         }
         ExplicitMode::Absent => {}
     }
@@ -153,8 +157,23 @@ pub(crate) fn mode_for_record_io_configured<T: BlockIo + ?Sized>(
     if file_attributes & crate::write::file_attr::READONLY != 0 {
         perms &= !MODE_WRITE;
     }
-    let kind = if is_dir { S_IFDIR } else { S_IFREG };
+    let kind = match special_kind_io(io, record_number) {
+        Some(kind) => kind.type_bits() as u16,
+        None if is_dir => S_IFDIR,
+        None => S_IFREG,
+    };
     kind | (perms & (MODE_READ | MODE_WRITE | 0o111))
+}
+
+/// The WSL special-file kind named by the record's reparse tag, if any.
+fn special_kind_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    record_number: u64,
+) -> Option<crate::unix_metadata::SpecialKind> {
+    crate::write::read_reparse_tag_record_io(io, record_number)
+        .ok()
+        .flatten()
+        .and_then(crate::unix_metadata::SpecialKind::from_reparse_tag)
 }
 
 /// What a file's explicit `$LXMOD` says: absent, a usable mode, or present
@@ -195,10 +214,11 @@ fn explicit_mode_io<T: BlockIo + ?Sized>(
     let Some(mode) = meta.mode else {
         return ExplicitMode::Absent;
     };
-    match crate::unix_metadata::checked_mode(mode, is_dir)
-        .ok()
-        .and_then(|checked| u16::try_from(checked).ok())
-    {
+    let checked = match special_kind_io(io, record_number) {
+        Some(kind) => crate::unix_metadata::checked_special_mode(mode, kind).ok(),
+        None => crate::unix_metadata::checked_mode(mode, is_dir).ok(),
+    };
+    match checked.and_then(|checked| u16::try_from(checked).ok()) {
         Some(checked) => ExplicitMode::Valid(checked),
         None => ExplicitMode::Invalid,
     }
