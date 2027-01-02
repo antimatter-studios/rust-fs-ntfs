@@ -35,6 +35,36 @@ pub const LXMOD: &[u8] = b"$LXMOD";
 /// major in its high 12 bits and minor in its low 20 bits.
 pub const LXDEV: &[u8] = b"$LXDEV";
 
+/// Linux's optional POSIX access ACL extended attribute.
+pub const POSIX_ACL_ACCESS: &[u8] = b"system.posix_acl_access";
+/// Linux's optional POSIX default ACL extended attribute.
+pub const POSIX_ACL_DEFAULT: &[u8] = b"system.posix_acl_default";
+/// Linux's optional file-capability extended attribute.
+pub const SECURITY_CAPABILITY: &[u8] = b"security.capability";
+/// Linux's optional SELinux label extended attribute.
+pub const SECURITY_SELINUX: &[u8] = b"security.selinux";
+
+/// The optional Linux policy extended attributes this crate stores but does
+/// not evaluate. A configured access decision refuses a file carrying one
+/// instead of reporting the `$LXMOD` and native DACL decision as effective.
+pub const UNSUPPORTED_POLICY_EAS: [&[u8]; 4] = [
+    POSIX_ACL_ACCESS,
+    POSIX_ACL_DEFAULT,
+    SECURITY_CAPABILITY,
+    SECURITY_SELINUX,
+];
+
+/// The first unevaluated Linux policy attribute among `eas`, named as the
+/// error or feature row names it.
+pub fn unsupported_policy_ea(eas: &[Ea]) -> Option<&'static str> {
+    for known in UNSUPPORTED_POLICY_EAS {
+        if eas.iter().any(|ea| ea.name.eq_ignore_ascii_case(known)) {
+            return std::str::from_utf8(known).ok();
+        }
+    }
+    None
+}
+
 /// The type bits of a mode.
 pub const S_IFMT: u32 = 0o170_000;
 /// A regular file's type bits.

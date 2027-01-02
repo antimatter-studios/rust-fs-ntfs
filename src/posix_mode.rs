@@ -328,6 +328,43 @@ pub fn check_access_record_io<T: BlockIo + ?Sized>(
     check_access_io(io, record_number, &record, token, desired)
 }
 
+/// Refuse a file that carries an optional Linux policy attribute this crate
+/// does not evaluate (`system.posix_acl_access`, `system.posix_acl_default`,
+/// `security.capability`, `security.selinux`). Deciding from `$LXMOD` and the
+/// native DACL alone while ignoring one would report that policy as effective.
+/// A missing `$EA`, or one that does not decode, also refuses because the
+/// policy cannot be shown absent.
+fn refuse_unsupported_policy_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    record_number: u64,
+) -> Result<(), Error> {
+    let raw = match read::read_attribute_value_if_present(
+        io,
+        record_number,
+        AttrType::ExtendedAttribute,
+        None,
+    ) {
+        Ok(Some(raw)) => raw,
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            return Err(Error::refused(format!(
+                "access denied: cannot read the file's extended attributes: {error}"
+            )));
+        }
+    };
+    let eas = crate::ea_io::decode(&raw).map_err(|error| {
+        Error::refused(format!(
+            "access denied: the file's extended attributes do not parse: {error}"
+        ))
+    })?;
+    if let Some(name) = crate::unix_metadata::unsupported_policy_ea(&eas) {
+        return Err(Error::refused(format!(
+            "access denied: the file carries Linux policy attribute {name}, which this crate does not enforce"
+        )));
+    }
+    Ok(())
+}
+
 /// Enforce the file's explicit POSIX mode (`$LXMOD`) for `token` under
 /// `mapping`, requiring the caller's class to hold `desired` permission bits.
 ///
@@ -336,7 +373,9 @@ pub fn check_access_record_io<T: BlockIo + ?Sized>(
 /// the owner when its user SID equals the SID `mapping` gives the file's
 /// `$LXUID`, a group member when an enabled token group equals the SID for
 /// `$LXGID`, and otherwise other. A file with an explicit mode whose
-/// `$LXUID` or `$LXGID` does not map is refused rather than allowed.
+/// `$LXUID` or `$LXGID` does not map is refused rather than allowed. A file
+/// carrying an optional Linux policy attribute this crate does not evaluate is
+/// refused before either rule applies.
 pub fn check_unix_permission_io<T: BlockIo + ?Sized>(
     io: &mut T,
     record_number: u64,
@@ -345,6 +384,7 @@ pub fn check_unix_permission_io<T: BlockIo + ?Sized>(
     token: &Token,
     desired: u16,
 ) -> Result<(), Error> {
+    refuse_unsupported_policy_io(io, record_number)?;
     let mode = match explicit_mode_io(io, record_number, is_dir) {
         ExplicitMode::Absent => return Ok(()),
         ExplicitMode::Valid(mode) => mode,
@@ -393,6 +433,7 @@ pub fn check_sticky_entry_io<T: BlockIo + ?Sized>(
     mapping: &SidMapping,
     token: &Token,
 ) -> Result<(), Error> {
+    refuse_unsupported_policy_io(io, parent_record)?;
     let mode = match explicit_mode_io(io, parent_record, true) {
         ExplicitMode::Absent => return Ok(()),
         ExplicitMode::Valid(mode) => mode,
