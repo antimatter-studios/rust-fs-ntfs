@@ -203,17 +203,17 @@ fn explicit_mode_io<T: BlockIo + ?Sized>(
         Ok(eas) => eas,
         Err(_) => return ExplicitMode::Absent,
     };
-    let carries_lxmod = eas
+    let Some(lxmod) = eas
         .iter()
-        .any(|ea| ea.name.eq_ignore_ascii_case(crate::unix_metadata::LXMOD));
-    let meta = match crate::unix_metadata::from_eas(&eas) {
-        Ok(meta) => meta,
-        Err(_) if carries_lxmod => return ExplicitMode::Invalid,
-        Err(_) => return ExplicitMode::Absent,
-    };
-    let Some(mode) = meta.mode else {
+        .find(|ea| ea.name.eq_ignore_ascii_case(crate::unix_metadata::LXMOD))
+    else {
         return ExplicitMode::Absent;
     };
+    let bytes: [u8; 4] = match lxmod.value.as_slice().try_into() {
+        Ok(bytes) => bytes,
+        Err(_) => return ExplicitMode::Invalid,
+    };
+    let mode = u32::from_le_bytes(bytes);
     let checked = match special_kind_io(io, record_number) {
         Some(kind) => crate::unix_metadata::checked_special_mode(mode, kind).ok(),
         None => crate::unix_metadata::checked_mode(mode, is_dir).ok(),
@@ -362,6 +362,22 @@ pub(crate) fn refuse_unsupported_policy_io<T: BlockIo + ?Sized>(
         return Err(Error::refused(format!(
             "access denied: the file carries Linux policy attribute {name}, which this crate does not enforce"
         )));
+    }
+    for name in [
+        crate::unix_metadata::LXUID,
+        crate::unix_metadata::LXGID,
+        crate::unix_metadata::LXMOD,
+        crate::unix_metadata::LXDEV,
+    ] {
+        if let Some(ea) = eas.iter().find(|ea| ea.name.eq_ignore_ascii_case(name)) {
+            if ea.value.len() != 4 {
+                return Err(Error::refused(format!(
+                    "access denied: the file's {} holds {} bytes; a WSL attribute holds 4",
+                    String::from_utf8_lossy(name),
+                    ea.value.len()
+                )));
+            }
+        }
     }
     let (_, record) = crate::mft_io::read_mft_record_io(io, record_number)?;
     let is_dir = crate::mft_io::record_flags(&record) & crate::mft_io::MFT_FLAG_DIRECTORY != 0;
