@@ -2626,6 +2626,93 @@ fn a_token_only_configured_access_refuses_an_unsupported_linux_policy_attribute(
 }
 
 #[test]
+fn a_token_only_configured_access_refuses_a_malformed_explicit_lxmod() {
+    let img = volume("malformed_lxmod_token_only");
+    let sd = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(
+            0,
+            0,
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            &everyone_sid(),
+        )],
+    );
+    attach_descriptor(&img, "/file", &sd);
+    let config = AccessConfig::default().with_token(token_for_user(mapped_user()));
+    let fs = Filesystem::mount(&img).unwrap();
+    let mut buf = [0u8; 64];
+    assert_eq!(
+        fs.read_file_with("/file", 0, &mut buf, &config).unwrap(),
+        7,
+        "without a malformed $LXMOD the native DACL allows the token"
+    );
+    assert_eq!(fs.stat_with("/file", &config).unwrap().size, 7);
+
+    fs.write_ea("/file", b"$LXMOD", &[0x77, 0x77, 0x77], 0)
+        .expect("write a three-byte $LXMOD label");
+    for (operation, err) in [
+        (
+            "stat",
+            fs.stat_with("/file", &config)
+                .map(|_| ())
+                .expect_err("configured stat must not ignore a malformed explicit $LXMOD"),
+        ),
+        (
+            "read",
+            fs.read_file_with("/file", 0, &mut buf, &config)
+                .map(|_| ())
+                .expect_err("configured read must not ignore a malformed explicit $LXMOD"),
+        ),
+        (
+            "truncate",
+            fs.truncate_with("/file", 3, &config)
+                .map(|_| ())
+                .expect_err("configured truncate must not ignore a malformed explicit $LXMOD"),
+        ),
+    ] {
+        assert_eq!(err.kind(), Kind::Refused, "{operation}: {}", err.message());
+        assert!(
+            err.message().contains("$LXMOD"),
+            "{operation}: the refusal names $LXMOD: {}",
+            err.message()
+        );
+    }
+    assert_eq!(
+        fs.stat("/file").unwrap().size,
+        7,
+        "a refusal leaves the file unchanged"
+    );
+    assert_eq!(
+        fs.stat("/file").unwrap().mode,
+        0o100000,
+        "the default path still reports the malformed $LXMOD as type bits only"
+    );
+    assert_eq!(
+        fs.read_file("/file", 0, &mut buf)
+            .expect("the default path leaves the native descriptor and $LXMOD alone"),
+        7
+    );
+
+    fs.write_ea("/file", b"$LXMOD", &0o040_600u32.to_le_bytes(), 0)
+        .expect("write a directory-typed $LXMOD on a regular file");
+    let err = fs
+        .stat_with("/file", &config)
+        .expect_err("configured stat must not ignore a kind-mismatched explicit $LXMOD");
+    assert_eq!(err.kind(), Kind::Refused, "{}", err.message());
+    assert!(err.message().contains("$LXMOD"), "{}", err.message());
+
+    fs.write_ea("/file", b"$LXMOD", &0o100_640u32.to_le_bytes(), 0)
+        .expect("restore a valid explicit mode");
+    assert_eq!(
+        fs.stat_with("/file", &config).unwrap().mode,
+        0o100640,
+        "a valid explicit mode is reported and the token-only access is allowed again"
+    );
+    assert_eq!(fs.read_file_with("/file", 0, &mut buf, &config).unwrap(), 7);
+}
+
+#[test]
 fn a_token_only_configured_security_descriptor_edit_refuses_an_unsupported_linux_policy_attribute()
 {
     let img = volume("security_edit_policy_token_only");
