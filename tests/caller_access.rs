@@ -2626,6 +2626,87 @@ fn a_token_only_configured_access_refuses_an_unsupported_linux_policy_attribute(
 }
 
 #[test]
+fn a_token_only_configured_security_descriptor_edit_refuses_an_unsupported_linux_policy_attribute()
+{
+    let img = volume("security_edit_policy_token_only");
+    let edit_ace = ace(
+        0,
+        0,
+        FILE_GENERIC_READ | WRITE_DAC | WRITE_OWNER,
+        &everyone_sid(),
+    );
+    let sd = descriptor(&descriptor_owner(), &descriptor_group(), &[edit_ace]);
+    attach_descriptor(&img, "/file", &sd);
+    let config = AccessConfig::default().with_token(token_for_user(mapped_user()));
+    let fs = Filesystem::mount(&img).unwrap();
+    let current = || sds::file_descriptor(Path::new(&img), "/file").expect("read descriptor");
+    let protect = [Edit::SetDaclProtected(true)];
+    let unprotect = [Edit::SetDaclProtected(false)];
+
+    fs.edit_security_descriptor_with("/file", &protect, &config)
+        .expect("without a Linux policy attribute the native DACL allows the token's edit");
+    let protected = current();
+    fs.edit_security_descriptor_with("/file", &unprotect, &config)
+        .expect("the native DACL allows the token's reverse edit");
+    assert_eq!(
+        current(),
+        sd,
+        "the descriptor is back to its original bytes"
+    );
+
+    write::write_ea(
+        Path::new(&img),
+        "/file",
+        b"security.capability",
+        b"policy",
+        0,
+    )
+    .unwrap();
+    let err = fs
+        .edit_security_descriptor_with("/file", &protect, &config)
+        .expect_err("a configured token-only descriptor edit must not ignore an unevaluated Linux policy attribute");
+    assert_eq!(err.kind(), Kind::Refused, "{}", err.message());
+    assert!(
+        err.message().contains("security.capability"),
+        "the refusal names the attribute: {}",
+        err.message()
+    );
+    assert_eq!(
+        current(),
+        sd,
+        "a refused descriptor edit with an unevaluated policy attribute leaves $Secure and the file unchanged"
+    );
+
+    fs.edit_security_descriptor("/file", &protect)
+        .expect("the default path leaves the native descriptor and the policy attribute alone");
+    assert_eq!(
+        current(),
+        protected,
+        "the default edit is still applied with the policy attribute present"
+    );
+    assert!(
+        write::list_ea_keys(Path::new(&img), "/file")
+            .unwrap()
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(b"security.capability")),
+        "the default edit leaves the attribute alone"
+    );
+
+    write::remove_ea(Path::new(&img), "/file", b"security.capability").unwrap();
+    fs.edit_security_descriptor_with("/file", &unprotect, &config)
+        .expect("removing the policy attribute restores the native DACL decision");
+    assert_eq!(
+        current(),
+        sd,
+        "the configured edit is applied again and restores the original descriptor bytes"
+    );
+    assert!(!write::list_ea_keys(Path::new(&img), "/file")
+        .unwrap()
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(b"security.capability")));
+}
+
+#[test]
 fn configured_hard_link_enforces_the_explicit_unix_mode_with_the_native_dacl() {
     let img = volume("hard_link_mode_together");
     let root_user = sid(&[21, 1, 2, 3, 1], 5);
