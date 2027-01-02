@@ -363,6 +363,16 @@ pub(crate) fn refuse_unsupported_policy_io<T: BlockIo + ?Sized>(
             "access denied: the file carries Linux policy attribute {name}, which this crate does not enforce"
         )));
     }
+    let (_, record) = crate::mft_io::read_mft_record_io(io, record_number)?;
+    let is_dir = crate::mft_io::record_flags(&record) & crate::mft_io::MFT_FLAG_DIRECTORY != 0;
+    if matches!(
+        explicit_mode_io(io, record_number, is_dir),
+        ExplicitMode::Invalid
+    ) {
+        return Err(Error::refused(
+            "access denied: the file's $LXMOD is malformed or names another kind",
+        ));
+    }
     Ok(())
 }
 
