@@ -323,3 +323,52 @@ fn an_ownership_change_with_a_malformed_lxmod_leaves_secure_unchanged() {
     );
     drop(snapshot);
 }
+
+/// Changing the owner or group SID clears the stored Linux file capability,
+/// as Linux's `chown`/`chgrp` clears `security.capability`; a DACL-only edit
+/// keeps it, and unrelated EAs and file data survive either edit.
+#[test]
+fn an_ownership_change_clears_the_stored_file_capability() {
+    let (img, mut io) = fresh_volume("ownership_clears_capability");
+    write::write_at_io(&mut io, "/f", 0, b"kept").expect("write /f data");
+    write::write_ea_io(&mut io, "/f", b"USER.KEEP", b"kept", 0).expect("write unrelated EA");
+    let mut capability = vec![0u8; 20];
+    capability[..4].copy_from_slice(&0x0200_0001u32.to_le_bytes());
+    capability[4..8].copy_from_slice(&1u32.to_le_bytes());
+
+    write::set_security_capability_io(&mut io, "/f", &capability).expect("set capability");
+    let protect = plan_io(&mut io, "/f", &[Edit::SetDaclProtected(true)]).expect("plan DACL edit");
+    write_io(&mut io, "/f", &protect).expect("write DACL edit");
+    assert_eq!(
+        write::read_security_capability_io(&mut io, "/f").expect("read capability"),
+        Some(capability.clone()),
+        "a DACL-only edit is not an ownership change and keeps the capability"
+    );
+
+    let owner = plan_io(&mut io, "/f", &[Edit::SetOwner(SYSTEM.to_vec())]).expect("plan owner");
+    write_io(&mut io, "/f", &owner).expect("write owner change");
+    assert_eq!(
+        write::read_security_capability_io(&mut io, "/f").expect("read capability after chown"),
+        None,
+        "changing the owner SID clears the file capability as chown does"
+    );
+    assert!(
+        write::list_eas_io(&mut io, "/f")
+            .expect("list EAs")
+            .iter()
+            .any(|ea| ea.name == b"USER.KEEP" && ea.value == b"kept"),
+        "the unrelated EA survives the ownership change"
+    );
+    assert_eq!(data_contents(&mut io, "/f"), b"kept");
+
+    write::set_security_capability_io(&mut io, "/f", &capability).expect("set capability again");
+    let group = plan_io(&mut io, "/f", &[Edit::SetGroup(EVERYONE.to_vec())]).expect("plan group");
+    write_io(&mut io, "/f", &group).expect("write group change");
+    assert_eq!(
+        write::read_security_capability_io(&mut io, "/f").expect("read capability after chgrp"),
+        None,
+        "changing the group SID clears the file capability as chgrp does"
+    );
+    assert_eq!(data_contents(&mut io, "/f"), b"kept");
+    let _ = img;
+}
