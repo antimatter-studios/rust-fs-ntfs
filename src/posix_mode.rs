@@ -295,6 +295,7 @@ pub fn check_access_io<T: BlockIo + ?Sized>(
     token: &Token,
     desired: u32,
 ) -> Result<Decision, Error> {
+    refuse_unsupported_policy_io(io, record_number)?;
     let bytes = descriptor_io(io, record_number, record)
         .ok_or_else(|| Error::refused("access denied: the file has no security descriptor"))?;
     let sd = SecurityDescriptor::parse(&bytes).map_err(|e| {
