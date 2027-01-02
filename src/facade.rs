@@ -1155,9 +1155,13 @@ impl Filesystem {
         major: u32,
         minor: u32,
         mode: u32,
-        _config: &AccessConfig,
+        config: &AccessConfig,
     ) -> Result<u64, Error> {
-        self.create_special(parent, basename, kind, major, minor, mode)
+        self.authorize_create(parent, config, crate::posix_mode::FILE_ADD_FILE)?;
+        let rec = write::create_special(&self.image, parent, basename, kind, major, minor, mode)
+            .map_err(Error::from)?;
+        self.inherit_setgid_after_configured_create(parent, basename, config, false)?;
+        Ok(rec)
     }
 
     /// Create a symbolic link in `parent` with an optional authenticated caller
