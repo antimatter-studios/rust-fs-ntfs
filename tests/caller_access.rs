@@ -2713,6 +2713,79 @@ fn a_token_only_configured_access_refuses_a_malformed_explicit_lxmod() {
 }
 
 #[test]
+fn a_malformed_wsl_attribute_is_refused_by_name_without_hiding_a_valid_explicit_mode() {
+    let img = volume("malformed_wsl_attribute");
+    let sd = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(
+            0,
+            0,
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            &everyone_sid(),
+        )],
+    );
+    attach_descriptor(&img, "/file", &sd);
+    let config = AccessConfig::default().with_token(token_for_user(mapped_user()));
+    let fs = Filesystem::mount(&img).unwrap();
+    let mut buf = [0u8; 64];
+    write::set_unix_metadata(
+        Path::new(&img),
+        "/file",
+        &UnixMetadata {
+            uid: Some(1000),
+            gid: Some(100),
+            mode: Some(0o100_640),
+        },
+    )
+    .expect("set unix metadata");
+    assert_eq!(fs.stat("/file").unwrap().mode, 0o100640);
+    assert_eq!(fs.read_file_with("/file", 0, &mut buf, &config).unwrap(), 7);
+
+    let cases: [(&[u8], Vec<u8>); 3] = [
+        (b"$LXUID", 1000u32.to_le_bytes().to_vec()),
+        (b"$LXGID", 100u32.to_le_bytes().to_vec()),
+        (b"$LXDEV", 0u32.to_le_bytes().to_vec()),
+    ];
+    for (name, valid) in cases {
+        let label = String::from_utf8_lossy(name).into_owned();
+        fs.write_ea("/file", name, &[0xaa, 0xbb, 0xcc], 0)
+            .expect("write a malformed WSL attribute");
+        assert_eq!(
+            fs.stat("/file").unwrap().mode,
+            0o100640,
+            "{label}: a malformed other WSL attribute must not discard the valid explicit $LXMOD"
+        );
+        let err = fs
+            .stat_with("/file", &config)
+            .expect_err("configured stat must refuse a malformed WSL attribute explicitly");
+        assert_eq!(err.kind(), Kind::Refused, "{label}: {}", err.message());
+        assert!(
+            err.message().contains(&label),
+            "{label}: the refusal names the malformed attribute: {}",
+            err.message()
+        );
+        let err = fs
+            .read_file_with("/file", 0, &mut buf, &config)
+            .expect_err("configured access must refuse a malformed WSL attribute explicitly");
+        assert_eq!(err.kind(), Kind::Refused, "{label}: {}", err.message());
+        assert!(
+            err.message().contains(&label),
+            "{label}: the refusal names the malformed attribute: {}",
+            err.message()
+        );
+        fs.write_ea("/file", name, &valid, 0)
+            .expect("restore the valid WSL attribute");
+    }
+    assert_eq!(
+        fs.stat_with("/file", &config).unwrap().mode,
+        0o100640,
+        "valid WSL attributes leave the configured access and explicit mode in force"
+    );
+    assert_eq!(fs.read_file_with("/file", 0, &mut buf, &config).unwrap(), 7);
+}
+
+#[test]
 fn a_token_only_configured_security_descriptor_edit_refuses_an_unsupported_linux_policy_attribute()
 {
     let img = volume("security_edit_policy_token_only");
