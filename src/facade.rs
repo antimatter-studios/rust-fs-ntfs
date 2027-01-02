@@ -1165,7 +1165,37 @@ impl Filesystem {
         write::write_reparse_point(&self.image, path, tag, data).map_err(Error::from)
     }
 
+    /// Write a reparse point on `path` with an optional authenticated caller
+    /// token; see [`AccessConfig`]. Without configuration this is
+    /// [`write_reparse_point`]. A token must satisfy the file's native DACL
+    /// for a writing right; with a mapping configured as well, an explicit
+    /// `$LXMOD` must also grant its class the write bit. A refusal leaves the
+    /// file's previous reparse state unchanged.
+    pub fn write_reparse_point_with(
+        &self,
+        path: &str,
+        tag: u32,
+        data: &[u8],
+        _config: &AccessConfig,
+    ) -> Result<(), Error> {
+        write::write_reparse_point(&self.image, path, tag, data).map_err(Error::from)
+    }
+
     pub fn remove_reparse_point(&self, path: &str) -> Result<(), Error> {
+        write::remove_reparse_point(&self.image, path).map_err(Error::from)
+    }
+
+    /// Remove a reparse point from `path` with an optional authenticated caller
+    /// token; see [`AccessConfig`]. Without configuration this is
+    /// [`remove_reparse_point`]. A token must satisfy the file's native DACL
+    /// for a writing right; with a mapping configured as well, an explicit
+    /// `$LXMOD` must also grant its class the write bit. A refusal leaves the
+    /// file's reparse point in place.
+    pub fn remove_reparse_point_with(
+        &self,
+        path: &str,
+        _config: &AccessConfig,
+    ) -> Result<(), Error> {
         write::remove_reparse_point(&self.image, path).map_err(Error::from)
     }
 

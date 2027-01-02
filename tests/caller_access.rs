@@ -2629,3 +2629,119 @@ fn configured_hard_link_enforces_the_explicit_unix_mode_with_the_native_dacl() {
         .expect("without a mapping and token the default hard-link path is unchanged");
     assert!(fs.stat("/default").is_ok());
 }
+
+#[test]
+fn configured_reparse_point_edits_enforce_the_explicit_unix_mode_with_the_native_dacl() {
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+    const REPARSE_TAG: u32 = 0xA000_000C;
+
+    let img = volume("reparse_point_edit_mode_together");
+    {
+        let mut io = PathIo::open_rw(Path::new(&img)).expect("open");
+        write::set_unix_metadata_io(
+            &mut io,
+            "/file",
+            &UnixMetadata {
+                uid: Some(1000),
+                gid: Some(100),
+                mode: Some(0o100_600),
+            },
+        )
+        .expect("set unix metadata");
+    }
+    let write_attributes_ace = ace(
+        0,
+        0,
+        FILE_GENERIC_READ | FILE_WRITE_ATTRIBUTES,
+        &everyone_sid(),
+    );
+    let sd = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[write_attributes_ace],
+    );
+    attach_descriptor(&img, "/file", &sd);
+
+    let mapping = SidMapping::new()
+        .with_user(1000, mapped_user())
+        .with_group(100, mapped_group());
+    let owner = AccessConfig::default()
+        .with_mapping(mapping.clone())
+        .with_token(token_for_user(mapped_user()));
+    let other = AccessConfig::default()
+        .with_mapping(mapping)
+        .with_token(token_for_user(other_user()));
+
+    let fs = Filesystem::mount(&img).unwrap();
+    let reparse = |img: &str| {
+        write::read_reparse_point(Path::new(img), "/file")
+            .expect("read reparse point")
+            .map(|rp| (rp.reparse_tag, rp.data))
+    };
+    assert_eq!(reparse(&img), None);
+
+    fs.write_reparse_point_with("/file", REPARSE_TAG, b"owner", &other)
+        .expect_err("the other class has no mode write bit");
+    assert_eq!(
+        reparse(&img),
+        None,
+        "a refused reparse-point write leaves no reparse point"
+    );
+
+    fs.write_reparse_point_with("/file", REPARSE_TAG, b"owner", &owner)
+        .expect("the mapped owner's write bit and the native FILE_WRITE_ATTRIBUTES right both allow writing the reparse point");
+    assert_eq!(reparse(&img), Some((REPARSE_TAG, b"owner".to_vec())));
+
+    fs.remove_reparse_point_with("/file", &other)
+        .expect_err("the other class has no mode write bit");
+    assert!(
+        reparse(&img).is_some(),
+        "a refused reparse-point removal leaves the reparse point in place"
+    );
+
+    let write_data_ace = ace(0, 0, FILE_GENERIC_READ | FILE_WRITE_DATA, &everyone_sid());
+    let write_data_sd = descriptor(&descriptor_owner(), &descriptor_group(), &[write_data_ace]);
+    attach_descriptor(&img, "/file", &write_data_sd);
+    fs.remove_reparse_point_with("/file", &owner)
+        .expect("the native FILE_WRITE_DATA right also allows removing a reparse point, as Windows' FSCTL gate accepts either right");
+    assert_eq!(reparse(&img), None);
+
+    fs.write_reparse_point_with("/file", REPARSE_TAG, b"again", &owner)
+        .expect("the native FILE_WRITE_DATA right also allows writing a reparse point");
+    assert_eq!(reparse(&img), Some((REPARSE_TAG, b"again".to_vec())));
+
+    let read_only = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(0, 0, FILE_GENERIC_READ, &everyone_sid())],
+    );
+    attach_descriptor(&img, "/file", &read_only);
+    fs.write_reparse_point_with("/file", REPARSE_TAG, b"denied", &owner)
+        .expect_err(
+            "the mode grants write to the owner, but the native DACL grants neither FILE_WRITE_DATA nor FILE_WRITE_ATTRIBUTES",
+        );
+    assert_eq!(
+        reparse(&img),
+        Some((REPARSE_TAG, b"again".to_vec())),
+        "a refused native-DACL reparse-point write leaves the reparse point unchanged"
+    );
+    fs.remove_reparse_point_with("/file", &owner)
+        .expect_err(
+            "the mode grants write to the owner, but the native DACL grants neither FILE_WRITE_DATA nor FILE_WRITE_ATTRIBUTES",
+        );
+    assert_eq!(
+        reparse(&img),
+        Some((REPARSE_TAG, b"again".to_vec())),
+        "a refused native-DACL reparse-point removal leaves the reparse point unchanged"
+    );
+
+    fs.remove_reparse_point("/file").expect(
+        "without a mapping and token the default removal path enforces no POSIX mode or DACL",
+    );
+    assert_eq!(reparse(&img), None);
+    fs.write_reparse_point("/file", REPARSE_TAG, b"default")
+        .expect(
+            "without a mapping and token the default write path enforces no POSIX mode or DACL",
+        );
+    assert_eq!(reparse(&img), Some((REPARSE_TAG, b"default".to_vec())));
+}
