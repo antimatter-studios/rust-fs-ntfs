@@ -872,16 +872,30 @@ impl Filesystem {
     }
 
     pub fn write_resident_contents(&self, path: &str, data: &[u8]) -> Result<u64, Error> {
-        write::write_resident_contents(&self.image, path, data).map_err(Error::from)
+        self.write_resident_contents_with(path, data, &AccessConfig::default())
     }
 
+    /// Replace a file's resident unnamed `$DATA` with `data` under an optional
+    /// authenticated caller token; see [`AccessConfig`]. Without configuration
+    /// this is [`write_resident_contents`]. A token must satisfy the native
+    /// DACL for `FILE_WRITE_DATA`; with a mapping configured as well, an
+    /// explicit `$LXMOD` must also grant its class the write bit.
     pub fn write_resident_contents_with(
         &self,
         path: &str,
         data: &[u8],
-        _config: &AccessConfig,
+        config: &AccessConfig,
     ) -> Result<u64, Error> {
-        write::write_resident_contents(&self.image, path, data).map_err(Error::from)
+        self.authorize_data_write(
+            path,
+            config,
+            crate::posix_mode::FILE_WRITE_DATA,
+            crate::posix_mode::CLASS_WRITE,
+        )?;
+        let written =
+            write::write_resident_contents(&self.image, path, data).map_err(Error::from)?;
+        self.strip_set_id_after_configured_data_write(path, config)?;
+        Ok(written)
     }
 
     pub fn write_named_stream(
