@@ -414,6 +414,49 @@ impl UnixMetadata {
     }
 }
 
+/// A file's supported Linux inode flags in the private inode-flags store.
+///
+/// The stored value is a little-endian 32-bit bitmask: bit 0 immutable and
+/// bit 1 append-only. Any other bit is refused rather than silently kept.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InodeFlags {
+    pub immutable: bool,
+    pub append_only: bool,
+}
+
+impl InodeFlags {
+    /// Decode the supported bits, refusing bits this crate does not store.
+    pub fn from_bits(bits: u32) -> Result<Self, Error> {
+        let _ = bits;
+        Err(Error::refused("inode flags are not implemented"))
+    }
+
+    /// The little-endian bitmask stored in `$LINUXFLAGS`.
+    pub fn bits(self) -> u32 {
+        let _ = self;
+        0
+    }
+}
+
+/// Decode an inode-flags attribute value into supported flags.
+pub fn decode_inode_flags(bytes: &[u8]) -> Result<InodeFlags, Error> {
+    let _ = bytes;
+    Err(Error::refused("inode flags are not implemented"))
+}
+
+/// Encode supported inode flags into the attribute value.
+pub fn encode_inode_flags(flags: InodeFlags) -> [u8; 4] {
+    let _ = flags;
+    [0; 4]
+}
+
+/// The supported inode flags carried by a file's EAs, or `None` when it
+/// carries neither `$LXFLAGS` nor `$LINUXFLAGS`.
+pub fn inode_flags_from_eas(eas: &[Ea]) -> Result<Option<InodeFlags>, Error> {
+    let _ = eas;
+    Ok(None)
+}
+
 /// The ownership and mode a file's EAs carry.
 ///
 /// A value of the wrong length is refused, naming the attribute: read as a

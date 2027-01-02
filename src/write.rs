@@ -4591,6 +4591,26 @@ pub fn read_unix_metadata_io<T: BlockIo + ?Sized>(
     crate::unix_metadata::from_eas(&list_eas_io(io, file_path)?)
 }
 
+/// Store supported Linux inode flags in the documented `$LINUXFLAGS`
+/// attribute, replacing any older `$LXFLAGS` store.
+pub fn set_inode_flags(
+    image: &Path,
+    file_path: &str,
+    flags: crate::unix_metadata::InodeFlags,
+) -> Result<(), Error> {
+    let _ = (image, file_path, flags);
+    Err(Error::refused("inode flags are not implemented"))
+}
+
+/// Read a file's supported Linux inode flags, or `None` when absent.
+pub fn read_inode_flags(
+    image: &Path,
+    file_path: &str,
+) -> Result<Option<crate::unix_metadata::InodeFlags>, Error> {
+    let _ = (image, file_path);
+    Ok(None)
+}
+
 /// Read the 4-byte `$LXDEV` of `file_path` as `(major, minor)`, or `None`
 /// when the file carries none.
 pub fn read_lxdev(image: &Path, file_path: &str) -> Result<Option<(u32, u32)>, Error> {

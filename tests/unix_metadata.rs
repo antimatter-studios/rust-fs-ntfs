@@ -206,3 +206,79 @@ fn a_wsl_special_files_stat_and_mode_update_agree_with_its_reparse_tag() {
         Some(0o010_600)
     );
 }
+
+#[test]
+fn inode_flags_are_stored_in_the_documented_attribute_and_unknown_bits_refused() {
+    use fs_ntfs::unix_metadata::InodeFlags;
+
+    let img = volume("inode_flags");
+    let p = Path::new(&img);
+    let before = write::read_security_id(p, "/file").unwrap();
+    assert_eq!(write::read_inode_flags(p, "/file").unwrap(), None);
+
+    let both = InodeFlags {
+        immutable: true,
+        append_only: true,
+    };
+    write::set_inode_flags(p, "/file", both).unwrap();
+    assert_eq!(write::read_inode_flags(p, "/file").unwrap(), Some(both));
+    let eas = write::list_eas(p, "/file").unwrap();
+    let stored = eas
+        .iter()
+        .find(|ea| ea.name == b"$LINUXFLAGS")
+        .expect("the inode flags are stored in $LINUXFLAGS");
+    assert_eq!(stored.value, 3u32.to_le_bytes());
+    assert!(eas
+        .iter()
+        .all(|ea| !ea.name.eq_ignore_ascii_case(b"$LXFLAGS")));
+    assert_eq!(
+        eas.iter()
+            .find(|ea| ea.name == b"USER.KEEP")
+            .map(|ea| ea.value.as_slice()),
+        Some(b"kept".as_slice()),
+        "an unrelated EA is kept"
+    );
+    assert_eq!(
+        write::read_security_id(p, "/file").unwrap(),
+        before,
+        "the native security descriptor is untouched"
+    );
+
+    // Setting flags replaces an older $LXFLAGS store instead of leaving two
+    // stores that could disagree.
+    write::write_ea(p, "/file", b"$LXFLAGS", &1u32.to_le_bytes(), 0).unwrap();
+    let only_append = InodeFlags {
+        immutable: false,
+        append_only: true,
+    };
+    write::set_inode_flags(p, "/file", only_append).unwrap();
+    assert_eq!(
+        write::read_inode_flags(p, "/file").unwrap(),
+        Some(only_append)
+    );
+    assert!(write::list_eas(p, "/file")
+        .unwrap()
+        .iter()
+        .all(|ea| !ea.name.eq_ignore_ascii_case(b"$LXFLAGS")));
+
+    // A wrong length is refused by name.
+    write::write_ea(p, "/file", b"$LINUXFLAGS", &[1, 0], 0).unwrap();
+    let err = write::read_inode_flags(p, "/file").unwrap_err();
+    assert!(err.message().contains("$LINUXFLAGS"), "{}", err.message());
+
+    // A bit this crate does not store is refused rather than silently kept.
+    write::write_ea(p, "/file", b"$LINUXFLAGS", &4u32.to_le_bytes(), 0).unwrap();
+    assert_eq!(
+        write::read_inode_flags(p, "/file").unwrap_err().kind(),
+        Kind::Refused
+    );
+    assert_eq!(InodeFlags::from_bits(4).unwrap_err().kind(), Kind::Refused);
+
+    // Two stores that disagree are refused rather than one silently winning.
+    write::write_ea(p, "/file", b"$LXFLAGS", &1u32.to_le_bytes(), 0).unwrap();
+    write::write_ea(p, "/file", b"$LINUXFLAGS", &2u32.to_le_bytes(), 0).unwrap();
+    assert_eq!(
+        write::read_inode_flags(p, "/file").unwrap_err().kind(),
+        Kind::Invalid
+    );
+}
