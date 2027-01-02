@@ -2815,6 +2815,7 @@ struct PreparedCreate {
     params: crate::mft_io::BootParams,
     parent_record_bytes: Vec<u8>,
     parent_has_overflow: bool,
+    parent_default_acl: Option<Vec<crate::unix_metadata::PosixAclEntry>>,
 }
 
 /// Validate a create in `parent_path` before anything is written: the
@@ -2873,11 +2874,80 @@ fn prepare_create_io<T: BlockIo + ?Sized>(
             &upcase,
         )?;
     }
+    let parent_default_acl = parent_default_acl_io(io, parent_rec, parent_path)?;
     Ok(PreparedCreate {
         parent_rec,
         params,
         parent_record_bytes,
         parent_has_overflow,
+        parent_default_acl,
+    })
+}
+
+/// The parent directory's `system.posix_acl_default` entries, or `None`
+/// when it carries none. A malformed value refuses the create by name
+/// before anything is written.
+fn parent_default_acl_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    parent_rec: u64,
+    parent_path: &str,
+) -> Result<Option<Vec<crate::unix_metadata::PosixAclEntry>>, Error> {
+    let eas = list_eas_record_io(io, parent_rec)?;
+    let Some(ea) = eas.iter().find(|ea| {
+        ea.name
+            .eq_ignore_ascii_case(crate::unix_metadata::POSIX_ACL_DEFAULT)
+    }) else {
+        return Ok(None);
+    };
+    crate::unix_metadata::decode_posix_acl(&ea.value)
+        .map(Some)
+        .map_err(|e| {
+            Error::invalid(format!(
+                "parent '{parent_path}' {}: {e}",
+                String::from_utf8_lossy(crate::unix_metadata::POSIX_ACL_DEFAULT)
+            ))
+        })
+}
+
+/// Apply a parent default ACL to the new record: the masked access ACL,
+/// and for a directory the parent's default ACL as its own default.
+fn inherit_posix_acl_into_new_record_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    rec: u64,
+    default: Option<&[crate::unix_metadata::PosixAclEntry]>,
+    is_dir: bool,
+) -> Result<(), Error> {
+    let Some(default) = default else {
+        return Ok(());
+    };
+    let mode = if is_dir { 0o777 } else { 0o666 };
+    let access = crate::unix_metadata::inherit_posix_acl(default, mode)?;
+    let access_bytes = crate::unix_metadata::encode_posix_acl(&access)?;
+    let default_bytes = if is_dir {
+        Some(crate::unix_metadata::encode_posix_acl(default)?)
+    } else {
+        None
+    };
+    change_eas_io(io, rec, |eas| {
+        crate::ea_io::upsert(
+            eas,
+            crate::ea_io::Ea {
+                flags: 0,
+                name: crate::unix_metadata::POSIX_ACL_ACCESS.to_ascii_uppercase(),
+                value: access_bytes.clone(),
+            },
+        );
+        if let Some(bytes) = &default_bytes {
+            crate::ea_io::upsert(
+                eas,
+                crate::ea_io::Ea {
+                    flags: 0,
+                    name: crate::unix_metadata::POSIX_ACL_DEFAULT.to_ascii_uppercase(),
+                    value: bytes.clone(),
+                },
+            );
+        }
+        Ok(())
     })
 }
 
@@ -2892,6 +2962,7 @@ fn create_file_unstamped_io<T: BlockIo + ?Sized>(
         params,
         parent_record_bytes,
         parent_has_overflow,
+        parent_default_acl,
     } = prepared;
 
     // Allocate a free MFT record.
@@ -2953,6 +3024,18 @@ fn create_file_unstamped_io<T: BlockIo + ?Sized>(
             new_rec,
             NewRecordState::BitmapOnly,
             Error::io(format!("fsync new record: {e}")),
+        ));
+    }
+
+    if let Err(e) =
+        inherit_posix_acl_into_new_record_io(io, new_rec, parent_default_acl.as_deref(), false)
+    {
+        return Err(undo_new_record_io(
+            io,
+            &mbm,
+            new_rec,
+            NewRecordState::RecordWritten,
+            e,
         ));
     }
 
@@ -4054,6 +4137,7 @@ fn mkdir_unstamped_io<T: BlockIo + ?Sized>(
         params,
         parent_record_bytes,
         parent_has_overflow,
+        parent_default_acl,
     } = prepared;
 
     let (mbm, new_rec) = crate::mft_bitmap::find_or_grow_free_record_io(io, 24)?;
@@ -4114,6 +4198,18 @@ fn mkdir_unstamped_io<T: BlockIo + ?Sized>(
             new_rec,
             NewRecordState::BitmapOnly,
             Error::io(format!("fsync new dir record: {e}")),
+        ));
+    }
+
+    if let Err(e) =
+        inherit_posix_acl_into_new_record_io(io, new_rec, parent_default_acl.as_deref(), true)
+    {
+        return Err(undo_new_record_io(
+            io,
+            &mbm,
+            new_rec,
+            NewRecordState::RecordWritten,
+            e,
         ));
     }
 

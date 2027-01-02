@@ -231,8 +231,23 @@ pub fn inherit_posix_acl(
     default: &[PosixAclEntry],
     mode: u32,
 ) -> Result<Vec<PosixAclEntry>, Error> {
-    let _ = (default, mode);
-    Err(Error::invalid("POSIX ACL inheritance is not implemented"))
+    validate_posix_acl(default)?;
+    let has_mask = default.iter().any(|entry| entry.tag == ACL_MASK);
+    let mode = mode & 0o777;
+    let owner = ((mode >> 6) & 7) as u16;
+    let group = ((mode >> 3) & 7) as u16;
+    let other = (mode & 7) as u16;
+    let mut inherited = default.to_vec();
+    for entry in &mut inherited {
+        match entry.tag {
+            ACL_USER_OBJ => entry.perm &= owner,
+            ACL_MASK => entry.perm &= group,
+            ACL_OTHER => entry.perm &= other,
+            ACL_GROUP_OBJ if !has_mask => entry.perm &= group,
+            _ => {}
+        }
+    }
+    Ok(inherited)
 }
 
 /// The first unevaluated Linux policy attribute among `eas`, named as the
