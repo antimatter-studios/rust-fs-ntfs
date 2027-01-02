@@ -50,8 +50,8 @@ fn strip_metadata(p: &Path, path: &str) {
     }
 }
 
-fn image_bytes(img: &str) -> Vec<u8> {
-    std::fs::read(img).unwrap()
+fn image_bytes(img: &str) -> common::ImageBytes {
+    common::ImageBytes::snapshot(img).unwrap()
 }
 
 #[test]
@@ -334,11 +334,11 @@ fn mounting_does_not_restore_metadata_automatically() {
     let fs = Filesystem::mount(&img).unwrap();
     assert!(fs.unix_metadata("/file").unwrap().is_empty());
     assert_eq!(
-        manifest::decode(&std::fs::read(&manifest_path).unwrap()).unwrap(),
+        manifest::decode(&common::read_small_file(&manifest_path).unwrap()).unwrap(),
         m
     );
     // Only an explicit restore applies it.
-    manifest::restore_bytes(p, &std::fs::read(&manifest_path).unwrap()).unwrap();
+    manifest::restore_bytes(p, &common::read_small_file(&manifest_path).unwrap()).unwrap();
     assert_eq!(
         write::read_unix_metadata(p, "/file").unwrap(),
         meta(Some(1000), Some(100), Some(0o100_640))
