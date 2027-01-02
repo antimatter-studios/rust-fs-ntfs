@@ -4255,6 +4255,16 @@ pub fn list_ea_keys_io<T: BlockIo + ?Sized>(
     Ok(eas.into_iter().map(|ea| ea.name).collect())
 }
 
+/// Return all EAs of the record `rec`, following its `$ATTRIBUTE_LIST`.
+pub(crate) fn list_eas_record_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    rec: u64,
+) -> Result<Vec<crate::ea_io::Ea>, Error> {
+    let value =
+        crate::read::read_attribute_value_if_present(io, rec, AttrType::ExtendedAttribute, None)?;
+    value.map_or(Ok(Vec::new()), |value| crate::ea_io::decode(&value))
+}
+
 /// Store a file's Linux owner, group and mode where WSL keeps them, in
 /// `$LXUID`, `$LXGID` and `$LXMOD` (#1195, part of #599), in one `$EA`
 /// update. A field that is `None` is left as it is; the native security
@@ -4284,14 +4294,31 @@ pub fn set_unix_metadata_io<T: BlockIo + ?Sized>(
         ));
     }
     let rec = resolve_path_to_record_number_io(io, file_path)?;
-    refuse_metafile_io(io, rec, &format!("set_unix_metadata {file_path}"))?;
+    set_unix_metadata_record_io(io, rec, meta, file_path)
+}
+
+/// [`set_unix_metadata_io`] addressed by MFT record number, so a restored
+/// manifest never resolves a pathname to find the object it already
+/// identified by its sequence-bearing reference and creation time.
+pub(crate) fn set_unix_metadata_record_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    rec: u64,
+    meta: &crate::unix_metadata::UnixMetadata,
+    name: &str,
+) -> Result<(), Error> {
+    if meta.is_empty() {
+        return Err(Error::invalid(
+            "set_unix_metadata was given no owner, group or mode",
+        ));
+    }
+    refuse_metafile_io(io, rec, &format!("set_unix_metadata {name}"))?;
     let mut meta = *meta;
     if let Some(mode) = meta.mode {
         if crate::read::read_attribute_value_if_present(io, rec, AttrType::ReparsePoint, None)?
             .is_some()
         {
             return Err(Error::refused(format!(
-                "{file_path} is a reparse point; its mode must agree with its reparse tag, \
+                "{name} is a reparse point; its mode must agree with its reparse tag, \
                  which this crate does not write yet (#1196)"
             )));
         }
