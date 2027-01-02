@@ -1389,6 +1389,109 @@ fn configured_ea_edits_enforce_the_explicit_unix_mode_with_the_native_dacl() {
 }
 
 #[test]
+fn configured_unix_metadata_edits_enforce_the_explicit_unix_mode_with_the_native_dacl() {
+    let img = volume("unix_metadata_edit_mode_together");
+    {
+        let mut io = PathIo::open_rw(Path::new(&img)).expect("open");
+        write::set_unix_metadata_io(
+            &mut io,
+            "/file",
+            &UnixMetadata {
+                uid: Some(1000),
+                gid: Some(100),
+                mode: Some(0o100_600),
+            },
+        )
+        .expect("set unix metadata");
+    }
+    let write_ea_ace = ace(0, 0, FILE_GENERIC_READ | FILE_WRITE_EA, &everyone_sid());
+    let sd = descriptor(&descriptor_owner(), &descriptor_group(), &[write_ea_ace]);
+    attach_descriptor(&img, "/file", &sd);
+
+    let mapping = SidMapping::new()
+        .with_user(1000, mapped_user())
+        .with_group(100, mapped_group());
+    let owner = AccessConfig::default()
+        .with_mapping(mapping.clone())
+        .with_token(token_for_user(mapped_user()));
+    let other = AccessConfig::default()
+        .with_mapping(mapping)
+        .with_token(token_for_user(other_user()));
+    let fs = Filesystem::mount(&img).unwrap();
+    let metadata =
+        |img: &str| write::read_unix_metadata(Path::new(img), "/file").expect("read unix metadata");
+    let before = metadata(&img);
+
+    fs.set_unix_metadata_with(
+        "/file",
+        &UnixMetadata {
+            uid: None,
+            gid: None,
+            mode: Some(0o100_644),
+        },
+        &other,
+    )
+    .expect_err("the other class has no explicit mode write bit");
+    assert_eq!(
+        metadata(&img),
+        before,
+        "a refused unix metadata edit changes nothing"
+    );
+
+    fs.set_unix_metadata_with(
+        "/file",
+        &UnixMetadata {
+            uid: None,
+            gid: None,
+            mode: Some(0o100_640),
+        },
+        &owner,
+    )
+    .expect("the mapped owner's write bit and the native DACL both allow the edit");
+    assert_eq!(
+        metadata(&img).mode,
+        Some(0o100_640),
+        "an authorized edit stores the new mode"
+    );
+
+    let read_only = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(0, 0, FILE_GENERIC_READ, &everyone_sid())],
+    );
+    attach_descriptor(&img, "/file", &read_only);
+    let kept = metadata(&img);
+    fs.set_unix_metadata_with(
+        "/file",
+        &UnixMetadata {
+            uid: Some(9),
+            gid: None,
+            mode: None,
+        },
+        &owner,
+    )
+    .expect_err(
+        "the mode grants write to the owner, but the native DACL does not grant FILE_WRITE_EA",
+    );
+    assert_eq!(
+        metadata(&img),
+        kept,
+        "a refused native-DACL unix metadata edit changes nothing"
+    );
+
+    fs.set_unix_metadata(
+        "/file",
+        &UnixMetadata {
+            uid: None,
+            gid: None,
+            mode: Some(0o100_660),
+        },
+    )
+    .expect("without a mapping and token the default path enforces no POSIX mode or DACL");
+    assert_eq!(metadata(&img).mode, Some(0o100_660));
+}
+
+#[test]
 fn configured_security_descriptor_edits_enforce_the_explicit_unix_mode_with_the_native_dacl() {
     let img = volume("security_edit_mode_together");
     {

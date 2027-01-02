@@ -1091,6 +1091,18 @@ impl Filesystem {
 
     /// Store the Linux owner, group and mode in the file's WSL attributes.
     pub fn set_unix_metadata(&self, path: &str, meta: &UnixMetadata) -> Result<(), Error> {
+        self.set_unix_metadata_with(path, meta, &AccessConfig::default())
+    }
+
+    /// Store the Linux owner, group and mode in the file's WSL attributes
+    /// with an optional authenticated caller token; see [`AccessConfig`].
+    /// Without configuration this is [`set_unix_metadata`].
+    pub fn set_unix_metadata_with(
+        &self,
+        path: &str,
+        meta: &UnixMetadata,
+        _config: &AccessConfig,
+    ) -> Result<(), Error> {
         write::set_unix_metadata(&self.image, path, meta).map_err(Error::from)
     }
 
