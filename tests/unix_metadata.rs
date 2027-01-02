@@ -156,3 +156,53 @@ fn a_value_of_the_wrong_length_is_refused_by_name() {
     let err = write::read_unix_metadata(p, "/file").unwrap_err();
     assert!(err.message().contains("$LXGID"), "{}", err.message());
 }
+
+#[test]
+fn a_wsl_special_files_stat_and_mode_update_agree_with_its_reparse_tag() {
+    use fs_ntfs::facade::FileType;
+    use fs_ntfs::unix_metadata::SpecialKind;
+
+    let img = volume("special_stat");
+    let p = Path::new(&img);
+    let cases: [(&str, SpecialKind, u32, u32, u32); 5] = [
+        ("fifo", SpecialKind::Fifo, 0, 0, 0o640),
+        ("socket", SpecialKind::Socket, 0, 0, 0o644),
+        ("chr", SpecialKind::CharacterDevice, 1, 3, 0o600),
+        ("blk", SpecialKind::BlockDevice, 8, 1, 0o660),
+        ("whiteout", SpecialKind::CharacterDevice, 0, 0, 0o000),
+    ];
+    for (name, kind, major, minor, mode) in cases {
+        write::create_special(p, "/", name, kind, major, minor, mode).unwrap();
+    }
+    let fs = Filesystem::mount(&img).unwrap();
+    for (name, kind, _, _, mode) in cases {
+        let path = format!("/{name}");
+        let st = fs.stat(&path).unwrap();
+        assert_eq!(
+            st.file_type,
+            FileType::Other,
+            "{path} is a WSL special file, not a regular file"
+        );
+        assert_eq!(
+            st.mode,
+            (kind.type_bits() | mode) as u16,
+            "{path} reports its WSL kind and permission bits"
+        );
+    }
+
+    // Updating a special file's mode is allowed only when it agrees with the
+    // reparse tag; a mismatched kind is refused and changes nothing.
+    write::set_unix_metadata(p, "/fifo", &meta(None, None, Some(0o010_600)))
+        .expect("the FIFO's explicit mode names its own kind");
+    assert_eq!(
+        write::read_unix_metadata(p, "/fifo").unwrap().mode,
+        Some(0o010_600)
+    );
+    let err = write::set_unix_metadata(p, "/fifo", &meta(None, None, Some(0o060_600)))
+        .expect_err("a block-device mode on a FIFO is refused");
+    assert_eq!(err.kind(), Kind::Invalid, "{}", err.message());
+    assert_eq!(
+        write::read_unix_metadata(p, "/fifo").unwrap().mode,
+        Some(0o010_600)
+    );
+}
