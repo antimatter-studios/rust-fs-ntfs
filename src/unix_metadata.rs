@@ -221,6 +221,20 @@ pub fn encode_posix_acl(entries: &[PosixAclEntry]) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
+/// The access ACL a new file or directory receives from its parent's
+/// default ACL under POSIX.1e create rules: the creation mode's owner,
+/// group and other permission bits mask the corresponding classes, a mask
+/// entry receives the mode's group bits (so named entries keep their
+/// default permissions behind it), and without a mask the owning group is
+/// masked instead.
+pub fn inherit_posix_acl(
+    default: &[PosixAclEntry],
+    mode: u32,
+) -> Result<Vec<PosixAclEntry>, Error> {
+    let _ = (default, mode);
+    Err(Error::invalid("POSIX ACL inheritance is not implemented"))
+}
+
 /// The first unevaluated Linux policy attribute among `eas`, named as the
 /// error or feature row names it.
 pub fn unsupported_policy_ea(eas: &[Ea]) -> Option<&'static str> {
@@ -927,5 +941,49 @@ mod tests {
                 "malformed ACL ({name}) must refuse"
             );
         }
+    }
+
+    #[test]
+    fn a_created_child_inherits_its_parents_default_acl_masked_by_its_mode() {
+        let named_mask = vec![
+            acl_entry(ACL_USER_OBJ, 7, POSIX_ACL_UNDEFINED_ID),
+            acl_entry(ACL_USER, 6, 1000),
+            acl_entry(ACL_GROUP_OBJ, 5, POSIX_ACL_UNDEFINED_ID),
+            acl_entry(ACL_GROUP, 4, 100),
+            acl_entry(ACL_MASK, 7, POSIX_ACL_UNDEFINED_ID),
+            acl_entry(ACL_OTHER, 4, POSIX_ACL_UNDEFINED_ID),
+        ];
+        let inherited = inherit_posix_acl(&named_mask, 0o640).expect("inherit");
+        assert_eq!(
+            inherited,
+            vec![
+                acl_entry(ACL_USER_OBJ, 6, POSIX_ACL_UNDEFINED_ID),
+                acl_entry(ACL_USER, 6, 1000),
+                acl_entry(ACL_GROUP_OBJ, 5, POSIX_ACL_UNDEFINED_ID),
+                acl_entry(ACL_GROUP, 4, 100),
+                acl_entry(ACL_MASK, 4, POSIX_ACL_UNDEFINED_ID),
+                acl_entry(ACL_OTHER, 0, POSIX_ACL_UNDEFINED_ID),
+            ],
+            "mode bits mask owner, mask and other; named entries stay behind the mask"
+        );
+        assert!(
+            decode_posix_acl(&encode_posix_acl(&inherited).expect("encode")).is_ok(),
+            "the inherited ACL is a valid stored value"
+        );
+
+        let no_mask = vec![
+            acl_entry(ACL_USER_OBJ, 7, POSIX_ACL_UNDEFINED_ID),
+            acl_entry(ACL_GROUP_OBJ, 7, POSIX_ACL_UNDEFINED_ID),
+            acl_entry(ACL_OTHER, 7, POSIX_ACL_UNDEFINED_ID),
+        ];
+        assert_eq!(
+            inherit_posix_acl(&no_mask, 0o604).expect("inherit without mask"),
+            vec![
+                acl_entry(ACL_USER_OBJ, 6, POSIX_ACL_UNDEFINED_ID),
+                acl_entry(ACL_GROUP_OBJ, 0, POSIX_ACL_UNDEFINED_ID),
+                acl_entry(ACL_OTHER, 4, POSIX_ACL_UNDEFINED_ID),
+            ],
+            "without a mask the owning group takes the mode's group bits"
+        );
     }
 }

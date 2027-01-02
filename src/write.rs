@@ -11972,6 +11972,87 @@ mod tests {
     }
 
     #[test]
+    fn new_children_inherit_their_parents_default_posix_acl() {
+        use crate::unix_metadata::{
+            decode_posix_acl, encode_posix_acl, inherit_posix_acl, PosixAclEntry, ACL_GROUP,
+            ACL_GROUP_OBJ, ACL_MASK, ACL_OTHER, ACL_USER, ACL_USER_OBJ, POSIX_ACL_ACCESS,
+            POSIX_ACL_DEFAULT, POSIX_ACL_UNDEFINED_ID,
+        };
+        let mut dev = fresh_vol();
+        mkdir_io(&mut dev, "/", "d").unwrap();
+        let default = vec![
+            PosixAclEntry {
+                tag: ACL_USER_OBJ,
+                perm: 7,
+                id: POSIX_ACL_UNDEFINED_ID,
+            },
+            PosixAclEntry {
+                tag: ACL_USER,
+                perm: 6,
+                id: 1000,
+            },
+            PosixAclEntry {
+                tag: ACL_GROUP_OBJ,
+                perm: 5,
+                id: POSIX_ACL_UNDEFINED_ID,
+            },
+            PosixAclEntry {
+                tag: ACL_GROUP,
+                perm: 4,
+                id: 100,
+            },
+            PosixAclEntry {
+                tag: ACL_MASK,
+                perm: 7,
+                id: POSIX_ACL_UNDEFINED_ID,
+            },
+            PosixAclEntry {
+                tag: ACL_OTHER,
+                perm: 4,
+                id: POSIX_ACL_UNDEFINED_ID,
+            },
+        ];
+        let bytes = encode_posix_acl(&default).unwrap();
+        write_ea_io(&mut dev, "/d", POSIX_ACL_DEFAULT, &bytes, 0).unwrap();
+
+        create_file_io(&mut dev, "/d", "f").unwrap();
+        mkdir_io(&mut dev, "/d", "sub").unwrap();
+        fn eas_of<T: BlockIo + ?Sized>(
+            dev: &mut T,
+            path: &str,
+            name: &[u8],
+        ) -> Option<Vec<PosixAclEntry>> {
+            list_eas_io(dev, path)
+                .unwrap()
+                .into_iter()
+                .find(|ea| ea.name.eq_ignore_ascii_case(name))
+                .map(|ea| decode_posix_acl(&ea.value).expect("stored ACL decodes"))
+        }
+        let expected_file = inherit_posix_acl(&default, 0o666).unwrap();
+        assert_eq!(
+            eas_of(&mut dev, "/d/f", POSIX_ACL_ACCESS),
+            Some(expected_file),
+            "a new file gets the default ACL masked by its creation mode"
+        );
+        assert_eq!(
+            eas_of(&mut dev, "/d/f", POSIX_ACL_DEFAULT),
+            None,
+            "a new file has no default ACL"
+        );
+        let expected_dir = inherit_posix_acl(&default, 0o777).unwrap();
+        assert_eq!(
+            eas_of(&mut dev, "/d/sub", POSIX_ACL_ACCESS),
+            Some(expected_dir),
+            "a new directory gets the default ACL masked by its creation mode"
+        );
+        assert_eq!(
+            eas_of(&mut dev, "/d/sub", POSIX_ACL_DEFAULT),
+            Some(default),
+            "a new directory keeps its parent's default ACL as its own"
+        );
+    }
+
+    #[test]
     fn creation_refuses_an_undefined_parent_security_id_without_writing() {
         let mut dev = fresh_vol();
         update_mft_record_io(&mut dev, 5, |record| {
