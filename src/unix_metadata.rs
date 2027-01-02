@@ -31,6 +31,8 @@ pub const LXUID: &[u8] = b"$LXUID";
 pub const LXGID: &[u8] = b"$LXGID";
 /// The file mode: type and permission bits, as `st_mode`.
 pub const LXMOD: &[u8] = b"$LXMOD";
+/// A device's major and minor numbers: two little-endian `u32`s, major first.
+pub const LXDEV: &[u8] = b"$LXDEV";
 
 /// The type bits of a mode.
 pub const S_IFMT: u32 = 0o170_000;
@@ -40,6 +42,100 @@ pub const S_IFREG: u32 = 0o100_000;
 pub const S_IFDIR: u32 = 0o040_000;
 /// The permission bits, with set-user-ID, set-group-ID and sticky.
 pub const PERMISSION_BITS: u32 = 0o7777;
+/// A FIFO's type bits.
+pub const S_IFIFO: u32 = 0o010_000;
+/// A character device's type bits.
+pub const S_IFCHR: u32 = 0o020_000;
+/// A block device's type bits.
+pub const S_IFBLK: u32 = 0o060_000;
+/// A socket's type bits.
+pub const S_IFSOCK: u32 = 0o140_000;
+
+/// The WSL special-file kinds a file's `$REPARSE_POINT` tag names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecialKind {
+    Fifo,
+    Socket,
+    CharacterDevice,
+    BlockDevice,
+}
+
+impl SpecialKind {
+    /// The WSL reparse tag that marks this special-file kind.
+    pub fn reparse_tag(self) -> u32 {
+        match self {
+            Self::Fifo => crate::record_build::reparse_tag::LX_FIFO,
+            Self::Socket => crate::record_build::reparse_tag::AF_UNIX,
+            Self::CharacterDevice => crate::record_build::reparse_tag::LX_CHR,
+            Self::BlockDevice => crate::record_build::reparse_tag::LX_BLK,
+        }
+    }
+
+    /// The `$LXMOD` type bits for this kind.
+    pub fn type_bits(self) -> u32 {
+        match self {
+            Self::Fifo => S_IFIFO,
+            Self::Socket => S_IFSOCK,
+            Self::CharacterDevice => S_IFCHR,
+            Self::BlockDevice => S_IFBLK,
+        }
+    }
+
+    /// Whether this kind carries a `$LXDEV` device number.
+    pub fn has_device(self) -> bool {
+        matches!(self, Self::CharacterDevice | Self::BlockDevice)
+    }
+
+    /// The kind's name as an error or a reader names it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Fifo => "FIFO",
+            Self::Socket => "socket",
+            Self::CharacterDevice => "character device",
+            Self::BlockDevice => "block device",
+        }
+    }
+}
+
+/// The explicit mode for a special file of `kind`: permission bits alone take
+/// the kind's type bits, and explicit type bits must name that kind.
+pub fn checked_special_mode(mode: u32, kind: SpecialKind) -> Result<u32, Error> {
+    if mode & !(S_IFMT | PERMISSION_BITS) != 0 {
+        return Err(Error::invalid(format!(
+            "mode {mode:#o} sets bits outside the file type and permissions"
+        )));
+    }
+    match mode & S_IFMT {
+        0 => Ok(mode | kind.type_bits()),
+        t if t == kind.type_bits() => Ok(mode),
+        t => Err(Error::invalid(format!(
+            "mode {mode:#o} names type {t:#o}, but the special file is a {}",
+            kind.name()
+        ))),
+    }
+}
+
+/// `$LXDEV`'s 8 bytes for `major` and `minor`, major first.
+pub fn encode_lxdev(major: u32, minor: u32) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    out[..4].copy_from_slice(&major.to_le_bytes());
+    out[4..].copy_from_slice(&minor.to_le_bytes());
+    out
+}
+
+/// Decode `$LXDEV`'s 8 bytes as `(major, minor)`; a wrong length is refused.
+pub fn decode_lxdev(bytes: &[u8]) -> Result<(u32, u32), Error> {
+    let bytes: [u8; 8] = bytes.try_into().map_err(|_| {
+        Error::invalid(format!(
+            "$LXDEV holds {} bytes; a device number holds 8 (major then minor, each u32)",
+            bytes.len()
+        ))
+    })?;
+    Ok((
+        u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+        u32::from_le_bytes(bytes[4..].try_into().unwrap()),
+    ))
+}
 
 /// A file's Linux ownership and mode. `None` is an attribute the file does
 /// not carry: a reader then falls back to its own default for that field.

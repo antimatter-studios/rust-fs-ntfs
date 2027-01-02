@@ -4322,6 +4322,19 @@ pub fn read_unix_metadata_io<T: BlockIo + ?Sized>(
     crate::unix_metadata::from_eas(&list_eas_io(io, file_path)?)
 }
 
+/// Read the 8-byte `$LXDEV` of `file_path` as `(major, minor)`, or `None`
+/// when the file carries none.
+pub fn read_lxdev(image: &Path, file_path: &str) -> Result<Option<(u32, u32)>, Error> {
+    let eas = list_eas(image, file_path)?;
+    let dev = eas
+        .iter()
+        .find(|ea| ea.name.eq_ignore_ascii_case(crate::unix_metadata::LXDEV));
+    match dev {
+        Some(ea) => crate::unix_metadata::decode_lxdev(&ea.value).map(Some),
+        None => Ok(None),
+    }
+}
+
 /// Apply `change` to the EAs of the file whose base record is `rec`, and
 /// write them back.
 ///
@@ -6010,6 +6023,73 @@ pub fn create_symlink_io<T: BlockIo + ?Sized>(
     ) {
         let _ = unlink_io(io, &child_path);
         return Err(e.context("write_reparse_point"));
+    }
+    Ok(rec)
+}
+
+/// Create a WSL special file at `parent_path/basename`: a FIFO, socket,
+/// character device or block device, carrying its WSL reparse tag, explicit
+/// `$LXMOD` and, for a device, `$LXDEV` (#1196).
+///
+/// `mode` either names permission bits alone, which take the kind's type
+/// bits, or names the same type bits. `major` and `minor` are stored in
+/// `$LXDEV` only for a character or block device.
+pub fn create_special(
+    image: &Path,
+    parent_path: &str,
+    basename: &str,
+    kind: crate::unix_metadata::SpecialKind,
+    major: u32,
+    minor: u32,
+    mode: u32,
+) -> Result<u64, Error> {
+    let mut io = open_for_write(image)?;
+    create_special_io(&mut io, parent_path, basename, kind, major, minor, mode)
+}
+
+pub fn create_special_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    parent_path: &str,
+    basename: &str,
+    kind: crate::unix_metadata::SpecialKind,
+    major: u32,
+    minor: u32,
+    mode: u32,
+) -> Result<u64, Error> {
+    let mode = crate::unix_metadata::checked_special_mode(mode, kind)?;
+    let rec = create_file_io(io, parent_path, basename)?;
+    let child_path = if parent_path == "/" {
+        format!("/{basename}")
+    } else {
+        format!("{parent_path}/{basename}")
+    };
+    let write_metadata = |io: &mut T| -> Result<(), Error> {
+        write_reparse_point_io(io, &child_path, kind.reparse_tag(), &[])?;
+        change_eas_io(io, rec, |eas| {
+            crate::unix_metadata::apply(
+                &crate::unix_metadata::UnixMetadata {
+                    uid: None,
+                    gid: None,
+                    mode: Some(mode),
+                },
+                eas,
+            );
+            if kind.has_device() {
+                crate::ea_io::upsert(
+                    eas,
+                    crate::ea_io::Ea {
+                        flags: 0,
+                        name: crate::unix_metadata::LXDEV.to_vec(),
+                        value: crate::unix_metadata::encode_lxdev(major, minor).to_vec(),
+                    },
+                );
+            }
+            Ok(())
+        })
+    };
+    if let Err(e) = write_metadata(io) {
+        let _ = unlink_io(io, &child_path);
+        return Err(e.context(format!("create_special {}", kind.name())));
     }
     Ok(rec)
 }

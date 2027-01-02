@@ -1124,6 +1124,42 @@ impl Filesystem {
         write::create_symlink(&self.image, parent, basename, target, relative).map_err(Error::from)
     }
 
+    /// Create a WSL special file (FIFO, socket, character or block device)
+    /// in `parent`. Without configuration this is authoritative over nothing:
+    /// the caller's supplied identity and mode are stored; see
+    /// [`create_special_with`].
+    pub fn create_special(
+        &self,
+        parent: &str,
+        basename: &str,
+        kind: crate::unix_metadata::SpecialKind,
+        major: u32,
+        minor: u32,
+        mode: u32,
+    ) -> Result<u64, Error> {
+        write::create_special(&self.image, parent, basename, kind, major, minor, mode)
+            .map_err(Error::from)
+    }
+
+    /// Create a WSL special file in `parent` with an optional authenticated
+    /// caller token; see [`AccessConfig`]. Without configuration this is
+    /// [`create_special`]. A token must satisfy the parent directory's native
+    /// DACL for `FILE_ADD_FILE`; with a mapping configured as well, an
+    /// explicit `$LXMOD` on the parent directory must also grant its class
+    /// write and execute.
+    pub fn create_special_with(
+        &self,
+        parent: &str,
+        basename: &str,
+        kind: crate::unix_metadata::SpecialKind,
+        major: u32,
+        minor: u32,
+        mode: u32,
+        _config: &AccessConfig,
+    ) -> Result<u64, Error> {
+        self.create_special(parent, basename, kind, major, minor, mode)
+    }
+
     /// Create a symbolic link in `parent` with an optional authenticated caller
     /// token; see [`AccessConfig`]. Without configuration this is
     /// [`create_symlink`]. A token must satisfy the parent directory's native

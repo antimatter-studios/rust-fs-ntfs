@@ -2050,3 +2050,152 @@ fn configured_symlink_creation_enforces_the_explicit_unix_mode_with_the_native_d
         .expect("without a mapping and token the default symlink path is unchanged");
     assert!(fs.stat("/default").is_ok());
 }
+
+#[test]
+fn configured_special_file_creation_enforces_the_explicit_unix_mode_with_the_native_dacl() {
+    use fs_ntfs::unix_metadata::{SpecialKind, LXDEV, LXMOD};
+
+    let img = volume("special_mode_together");
+    let root_user = sid(&[21, 1, 2, 3, 1], 5);
+    let root_group = sid(&[21, 1, 2, 3, 2], 5);
+    let owner = AccessConfig::default()
+        .with_mapping(
+            SidMapping::new()
+                .with_user(0, root_user)
+                .with_group(0, root_group)
+                .with_user(1000, mapped_user())
+                .with_group(100, mapped_group()),
+        )
+        .with_token(token_for_user(mapped_user()));
+    let create_sd = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(0, 0, FILE_GENERIC_READ | 0x2 | 0x4, &everyone_sid())],
+    );
+    attach_descriptor(&img, "/", &create_sd);
+    write::set_unix_metadata(
+        Path::new(&img),
+        "/",
+        &UnixMetadata {
+            uid: Some(0),
+            gid: Some(0),
+            mode: Some(0o042_755),
+        },
+    )
+    .expect("set root metadata");
+
+    let fs = Filesystem::mount(&img).unwrap();
+    assert_eq!(
+        fs.create_special_with("/", "fifo", SpecialKind::Fifo, 0, 0, 0o644, &owner)
+            .unwrap_err()
+            .kind(),
+        Kind::Refused,
+        "POSIX special-file creation needs write and execute on the parent directory, and the other class has no write bit"
+    );
+    assert!(
+        fs.stat("/fifo").is_err(),
+        "a refused special file leaves nothing behind"
+    );
+
+    write::set_unix_metadata(
+        Path::new(&img),
+        "/",
+        &UnixMetadata {
+            uid: None,
+            gid: None,
+            mode: Some(0o042_777),
+        },
+    )
+    .expect("set world-writable set-group-ID root mode");
+    fs.create_special_with("/", "fifo", SpecialKind::Fifo, 0, 0, 0o644, &owner)
+        .expect(
+            "the parent's write and execute bits, its set-group-ID bit and the native FILE_ADD_FILE right allow creation",
+        );
+    let rp = write::read_reparse_point(Path::new(&img), "/fifo")
+        .expect("read reparse point")
+        .expect("the new FIFO carries a reparse point");
+    assert_eq!(
+        rp.reparse_tag,
+        fs_ntfs::record_build::reparse_tag::LX_FIFO,
+        "the configured create makes a WSL FIFO"
+    );
+    assert!(
+        rp.data.is_empty(),
+        "a WSL special file's reparse data is empty"
+    );
+    let eas = write::list_eas(Path::new(&img), "/fifo").expect("list EAs");
+    let ea_value = |name: &[u8]| {
+        eas.iter()
+            .find(|ea| ea.name == name)
+            .unwrap_or_else(|| panic!("{} missing", String::from_utf8_lossy(name)))
+            .value
+            .clone()
+    };
+    assert_eq!(
+        u32::from_le_bytes(ea_value(LXMOD).try_into().unwrap()),
+        0o010_644,
+        "the FIFO's explicit mode names its type and permission bits"
+    );
+    assert!(
+        eas.iter().all(|ea| ea.name != LXDEV),
+        "a FIFO carries no $LXDEV"
+    );
+    let meta = write::read_unix_metadata(Path::new(&img), "/fifo").unwrap();
+    assert_eq!(
+        meta.gid,
+        Some(0),
+        "a configured create inherits the set-group-ID parent's group"
+    );
+    assert_eq!(
+        meta.uid, None,
+        "a configured special create does not invent an owner"
+    );
+
+    fs.create_special_with(
+        "/",
+        "whiteout",
+        SpecialKind::CharacterDevice,
+        0,
+        0,
+        0o000,
+        &owner,
+    )
+    .expect("the privileged whiteout is a character device 0:0 created under the same contract");
+    let rp = write::read_reparse_point(Path::new(&img), "/whiteout")
+        .expect("read whiteout reparse point")
+        .expect("the whiteout carries a reparse point");
+    assert_eq!(
+        rp.reparse_tag,
+        fs_ntfs::record_build::reparse_tag::LX_CHR,
+        "a WSL whiteout is a character-device reparse point"
+    );
+    assert_eq!(
+        write::read_lxdev(Path::new(&img), "/whiteout").unwrap(),
+        Some((0, 0)),
+        "the whiteout is device 0:0"
+    );
+    let meta = write::read_unix_metadata(Path::new(&img), "/whiteout").unwrap();
+    assert_eq!(
+        meta.mode,
+        Some(0o020_000),
+        "the whiteout's mode is a character device with no permissions"
+    );
+
+    let read_only = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(0, 0, FILE_GENERIC_READ, &everyone_sid())],
+    );
+    attach_descriptor(&img, "/", &read_only);
+    assert_eq!(
+        fs.create_special_with("/", "denied", SpecialKind::Fifo, 0, 0, 0o644, &owner)
+            .unwrap_err()
+            .kind(),
+        Kind::Refused,
+        "the parent's mode allows creation, but the native DACL does not grant FILE_ADD_FILE"
+    );
+    assert!(fs.stat("/denied").is_err());
+    fs.create_special("/", "default", SpecialKind::Fifo, 0, 0, 0o644)
+        .expect("without a mapping and token the default special-file path is unchanged");
+    assert!(fs.stat("/default").is_ok());
+}
