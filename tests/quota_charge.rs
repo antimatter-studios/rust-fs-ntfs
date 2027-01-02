@@ -56,6 +56,9 @@ use std::path::Path;
 
 /// Written by Windows with quota tracking on.
 const TRACKED: &str = "windows-interrupted-quota.recovered";
+/// Written by Windows with quota tracking on, its `$Quota` index outgrown
+/// its root and moved into an extension record.
+const SPILLED: &str = "windows-interrupted-quota-spilled.recovered";
 
 const STANDARD_INFORMATION: u32 = 0x10;
 const ATTRIBUTE_LIST: u32 = 0x20;
@@ -309,6 +312,58 @@ fn usage(vol: &Vol) -> (BTreeMap<u32, u64>, u32) {
 fn record_of(img: &str, path: &str) -> u64 {
     let mut io = PathIo::open_ro(Path::new(img)).unwrap();
     fs_ntfs::read::resolve_path(&mut io, path).unwrap_or_else(|e| panic!("resolve {path}: {e}"))
+}
+
+/// `$Quota`'s `$Q` index lives in an extension record, with its entries in
+/// INDX blocks. Unlinking a charged file still refunds its owner through
+/// that index, and the volume's quota accounting checks clean afterwards.
+#[test]
+fn unlinking_a_charged_file_updates_q_when_its_root_is_in_an_extension_record() {
+    let img = unpack(SPILLED, "spilled_unlink");
+    let path = "/d000/f0000064.bin";
+    let vol = Vol::read(&img);
+    let rec = record_of(&img, path);
+    let (owner, qc) = charge(&vol.record(rec).unwrap());
+    assert!(owner != 0 && qc != 0, "{path} is not charged to an owner");
+    let quota = vol.quota_record();
+    let quota_attrs = attrs(&quota);
+    assert!(
+        quota_attrs.iter().any(|a| a.ty == ATTRIBUTE_LIST),
+        "$Quota has no $ATTRIBUTE_LIST"
+    );
+    assert!(
+        !quota_attrs
+            .iter()
+            .any(|a| a.ty == INDEX_ROOT && a.name == "$Q"),
+        "$Quota holds $Q's root in its base record; this fixture does not prove spilled $Q"
+    );
+
+    fs_ntfs::write::unlink(Path::new(&img), path).unwrap_or_else(|e| panic!("unlink {path}: {e}"));
+
+    let mut ro = PathIo::open_ro(Path::new(&img)).unwrap();
+    assert!(
+        fs_ntfs::read::resolve_path(&mut ro, path).is_err(),
+        "{path} still resolves after unlink"
+    );
+    drop(ro);
+    let mut io = PathIo::open_rw(Path::new(&img)).unwrap();
+    let findings: Vec<_> = fs_ntfs::fsck::check_io(&mut io)
+        .expect("check_io")
+        .findings
+        .into_iter()
+        .filter(|f| {
+            matches!(
+                f,
+                fs_ntfs::fsck::CheckFinding::QuotaUsageDrift { .. }
+                    | fs_ntfs::fsck::CheckFinding::QuotaUnreadable { .. }
+                    | fs_ntfs::fsck::CheckFinding::QuotaChargeDrift { .. }
+            )
+        })
+        .collect();
+    assert!(
+        findings.is_empty(),
+        "unlink {path} left quota accounting drifted: {findings:?}"
+    );
 }
 
 /// The files of `name`'s manifest that Windows charged for non-resident
@@ -889,4 +944,141 @@ fn a_listed_files_charge_follows_a_stream_in_its_extension_record() {
              files are charged"
         );
     }
+}
+
+/// Moving a charged file to an owner new to a spilled `$Q` inserts the new
+/// owner's `$O` entry and its `$Q` record where the spilled index keeps
+/// them, moves the file's charge, and leaves the quota accounting clean.
+#[test]
+fn an_owner_change_updates_q_when_its_root_is_in_an_extension_record() {
+    let img = unpack(SPILLED, "spilled_owner_change");
+    let path = charged_files(&img, SPILLED).swap_remove(0);
+    let vol = Vol::read(&img);
+    let rec = record_of(&img, &path);
+    let (old_owner, qc) = charge(&vol.record(rec).unwrap());
+    assert!(
+        old_owner != 0 && qc != 0,
+        "{path} is not charged to an owner"
+    );
+    let quota = vol.quota_record();
+    assert!(
+        !attrs(&quota)
+            .iter()
+            .any(|a| a.ty == INDEX_ROOT && a.name == "$Q"),
+        "$Quota holds $Q's root in its base record; this fixture does not prove spilled $Q"
+    );
+    // S-1-5-21-1586-3-3-4242, a SID this volume's $O does not hold.
+    let new_sid = vec![1u8, 1, 0, 0, 0, 0, 0, 5, 21, 0, 0, 99];
+
+    let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
+    let plan = fs_ntfs::descriptor_edit::plan_io(
+        &mut io,
+        &path,
+        &[fs_ntfs::descriptor_edit::Edit::SetOwner(new_sid)],
+    )
+    .unwrap_or_else(|e| panic!("plan owner edit on {path}: {e:?}"));
+    fs_ntfs::descriptor_edit::write_io(&mut io, &path, &plan)
+        .unwrap_or_else(|e| panic!("write owner edit on {path}: {e:?}"));
+    drop(io);
+
+    let vol = Vol::read(&img);
+    let (owner, qc_after) = charge(&vol.record(rec).unwrap());
+    assert_ne!(
+        owner, old_owner,
+        "the file's recorded owner id did not follow its new owner SID"
+    );
+    assert_eq!(qc_after, qc, "the owner change changed the file's charge");
+
+    let mut io = PathIo::open_rw(Path::new(&img)).unwrap();
+    let findings: Vec<_> = fs_ntfs::fsck::check_io(&mut io)
+        .expect("check_io")
+        .findings
+        .into_iter()
+        .filter(|f| {
+            matches!(
+                f,
+                fs_ntfs::fsck::CheckFinding::QuotaUsageDrift { .. }
+                    | fs_ntfs::fsck::CheckFinding::QuotaUnreadable { .. }
+                    | fs_ntfs::fsck::CheckFinding::QuotaChargeDrift { .. }
+            )
+        })
+        .collect();
+    assert!(
+        findings.is_empty(),
+        "owner change on {path} left quota accounting drifted: {findings:?}"
+    );
+}
+
+/// How many of a view index's keys sit in interior nodes: one more for each
+/// split that added a separator.
+fn interior_keys(img: &str, index: &str) -> usize {
+    let mut io = PathIo::open_ro(Path::new(img)).unwrap();
+    let rec = fs_ntfs::read::resolve_path(&mut io, "/$Extend/$Quota").unwrap();
+    fs_ntfs::view_index::keys_io(&mut io, rec, index)
+        .unwrap()
+        .into_iter()
+        .filter(|(_, interior)| *interior)
+        .count()
+}
+
+/// Changing the owner of a charged file on a Windows-made spilled `$Q`
+/// volume fills its last leaf until that leaf has to split, writes the
+/// split's separator back into the extension record that holds `$Q`'s
+/// `$INDEX_ROOT`, and leaves the quota accounting clean.
+#[test]
+fn an_owner_change_splits_a_full_leaf_of_spilled_q_whose_root_is_in_an_extension_record() {
+    let img = unpack(SPILLED, "spilled_q_leaf_split");
+    let path = charged_files(&img, SPILLED).swap_remove(0);
+    let vol = Vol::read(&img);
+    let quota = vol.quota_record();
+    assert!(
+        !attrs(&quota)
+            .iter()
+            .any(|a| a.ty == INDEX_ROOT && a.name == "$Q"),
+        "$Quota holds $Q's root in its base record; this fixture does not prove spilled $Q"
+    );
+    let before = interior_keys(&img, fs_ntfs::view_index::QUOTA_INDEX);
+    let mut split = false;
+    for i in 0..32u32 {
+        // SIDs this volume's $O does not hold, one per owner change.
+        let mut sid = vec![1u8, 1, 0, 0, 0, 0, 0, 5];
+        sid.extend_from_slice(&(0x5151_0000u32 + i).to_le_bytes());
+        let mut io = PathIo::open_rw(Path::new(&img)).expect("open_rw");
+        let plan = fs_ntfs::descriptor_edit::plan_io(
+            &mut io,
+            &path,
+            &[fs_ntfs::descriptor_edit::Edit::SetOwner(sid)],
+        )
+        .unwrap_or_else(|e| panic!("plan owner edit {i} on {path}: {e:?}"));
+        fs_ntfs::descriptor_edit::write_io(&mut io, &path, &plan)
+            .unwrap_or_else(|e| panic!("write owner edit {i} on {path}: {e:?}"));
+        drop(io);
+        if interior_keys(&img, fs_ntfs::view_index::QUOTA_INDEX) > before {
+            split = true;
+            break;
+        }
+    }
+    assert!(
+        split,
+        "$Q's last leaf never split; this test did not reach the split path"
+    );
+
+    let mut io = PathIo::open_rw(Path::new(&img)).unwrap();
+    let findings: Vec<_> = fs_ntfs::fsck::check_io(&mut io)
+        .expect("check_io")
+        .findings
+        .into_iter()
+        .filter(|f| {
+            matches!(
+                f,
+                fs_ntfs::fsck::CheckFinding::QuotaUsageDrift { .. }
+                    | fs_ntfs::fsck::CheckFinding::QuotaUnreadable { .. }
+                    | fs_ntfs::fsck::CheckFinding::QuotaChargeDrift { .. }
+            )
+        })
+        .collect();
+    assert!(
+        findings.is_empty(),
+        "split owner change on {path} left quota accounting drifted: {findings:?}"
+    );
 }

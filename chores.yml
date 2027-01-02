@@ -977,7 +977,9 @@ tasks:
     # anyway, and the guest CI gives them is small.
     cmds:
       - bash ../rust-fs-core/scripts/tier.sh --refuse-skips kernel -- ../fs-linux-test-harness/scripts/vm.sh session cargo test --profile test-opt --locked --features cli,ffi,harness,kernel --test kernel_ntfs3 -- --test-threads=1
-      - bash ../rust-fs-core/scripts/test-floor.sh kernel 7
+      # 9 -> 10: tests/kernel_ntfs3.rs::ntfs3_grades_a_wsl_metadata_manifest_restore_and_replacement
+      # adds the independent ntfs3 grading of the WSL metadata manifest restore and replacement.
+      - bash ../rust-fs-core/scripts/test-floor.sh kernel 10
 
   test:
     desc: 'Every test tier CI runs, quietly: unit, unit (debug), mkfs, the whole suite, the kernel oracle, the installed tools, the host half of the cli matrix'

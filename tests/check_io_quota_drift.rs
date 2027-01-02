@@ -260,3 +260,91 @@ fn a_file_whose_charge_drifted_is_reported_with_both_numbers() {
         "record {record}'s charge moved by {DRIFT} bytes, and owner {owner}'s usage with it"
     );
 }
+
+/// The first manifest path on `img` that is charged to an owner.
+fn first_charged_path(img: &str) -> String {
+    let manifest =
+        std::fs::read_to_string(format!("test-disks/{TRACKED}.manifest")).expect("read manifest");
+    let mut io = PathIo::open_ro(Path::new(img)).expect("open_ro");
+    for line in manifest.lines() {
+        let path = format!("/{}", line.split('\t').next().unwrap());
+        let Ok(rec) = write::resolve_path_to_record_number_io(&mut io, &path) else {
+            continue;
+        };
+        let Ok((_, r)) = mft_io::read_mft_record_io(&mut io, rec) else {
+            continue;
+        };
+        let a = le(&r, 0x14, 2) as usize;
+        if le(&r, a, 4) != STANDARD_INFORMATION {
+            continue;
+        }
+        let v = a + le(&r, a + 0x14, 2) as usize;
+        if le(&r, v + SI_OWNER_ID, 4) != 0 && le(&r, v + SI_QUOTA_CHARGED, 8) != 0 {
+            return path;
+        }
+    }
+    panic!("{img}: no manifest file is charged to an owner");
+}
+
+#[test]
+fn a_listed_files_charge_drift_is_reported_with_both_numbers() {
+    let img = unpack(TRACKED, "listed_file_drift");
+    let path = first_charged_path(&img);
+    for i in 1..=6u8 {
+        fs_ntfs::write::write_named_stream(Path::new(&img), &path, &format!("r{i}"), &[i; 600])
+            .unwrap_or_else(|e| panic!("write {path}:r{i}: {e}"));
+    }
+    let (record, owner, was) = drift_file_charge(&img, &path);
+    let mut io = PathIo::open_ro(Path::new(&img)).expect("open_ro");
+    let (_, r) = mft_io::read_mft_record_io(&mut io, record).expect("read record");
+    let mut a = le(&r, 0x14, 2) as usize;
+    let mut listed = false;
+    while le(&r, a, 4) as u32 != 0xFFFF_FFFF {
+        if le(&r, a, 4) as u32 == ATTRIBUTE_LIST {
+            listed = true;
+            break;
+        }
+        a += le(&r, a + 4, 4) as usize;
+    }
+    assert!(
+        listed,
+        "{path} has no $ATTRIBUTE_LIST after six named streams"
+    );
+    drift_owner(&img, Some(owner));
+    assert_eq!(
+        quota_findings(&img),
+        vec![CheckFinding::QuotaChargeDrift {
+            record,
+            charged: was + DRIFT,
+            due: was,
+        }],
+        "listed record {record}'s charge moved by {DRIFT} bytes, and owner {owner}'s usage with it"
+    );
+}
+
+/// A sparse file's allocation charge covers its logical clustered span, as
+/// Windows charged the sparse files in `win-format-win-quota-mac-sparse-win-chkdsk`;
+/// a charge moved inside an equally moved owner total is still reported.
+#[test]
+fn a_sparse_files_charge_drift_is_reported_with_both_numbers() {
+    let img = unpack(TRACKED, "sparse_file_drift");
+    let path = "/sparse-drift.bin";
+    fs_ntfs::write::create_file(Path::new(&img), "/", "sparse-drift.bin")
+        .unwrap_or_else(|e| panic!("create {path}: {e}"));
+    let mut data = vec![0u8; 3 * 4096];
+    data[..4096].fill(0xAA);
+    data[2 * 4096..].fill(0xBB);
+    fs_ntfs::write::write_sparse_file(Path::new(&img), path, &data)
+        .unwrap_or_else(|e| panic!("write sparse {path}: {e}"));
+    let (record, owner, was) = drift_file_charge(&img, path);
+    drift_owner(&img, Some(owner));
+    assert_eq!(
+        quota_findings(&img),
+        vec![CheckFinding::QuotaChargeDrift {
+            record,
+            charged: was + DRIFT,
+            due: was,
+        }],
+        "sparse record {record}'s charge moved by {DRIFT} bytes, and owner {owner}'s usage with it"
+    );
+}

@@ -14,6 +14,7 @@
 //! refused with the reason named, and the input is not changed.
 
 use crate::access_check;
+use crate::block_io::BlockIo;
 use crate::security_descriptor::{
     AceBody, DecodeError, DescriptorParts, OwnedAce, OwnedAcl, SecurityDescriptor,
 };
@@ -169,6 +170,107 @@ pub fn authorize(
         }
     }
     Ok(())
+}
+
+/// Why an edit could not be planned from, or written to, a volume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VolumeEditError {
+    /// The edit itself was refused; nothing was written.
+    Edit(EditError),
+    /// Reading or writing the volume failed.
+    Io(crate::error::Error),
+    /// The file carries its own `$SECURITY_DESCRIPTOR` attribute, which
+    /// Windows reads instead of `$Secure`; writing through `$Secure` would
+    /// not change the descriptor Windows sees.
+    OwnDescriptor,
+}
+
+/// Plans `edits` against the descriptor `file_path` resolves to on the volume
+/// `io`, as Windows reads it: the file's own `$SECURITY_DESCRIPTOR` when it
+/// has one, else its security id's verified `$Secure:$SDS` entry. Nothing is
+/// written.
+pub fn plan_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    file_path: &str,
+    edits: &[Edit],
+) -> Result<EditPlan, VolumeEditError> {
+    let current = crate::sds::file_descriptor_io(io, file_path).map_err(VolumeEditError::Io)?;
+    plan(&current, edits).map_err(VolumeEditError::Edit)
+}
+
+/// Writes the descriptor `planned` produces to `file_path` through `$Secure`:
+/// the file's descriptor is re-read, [`EditPlan::apply`] refuses `Stale` when
+/// it is not the bytes the plan was made from, the edited descriptor is added
+/// with [`crate::sds::add_io`] (reusing an identical entry or appending a
+/// mirrored one indexed in `$SII` and `$SDH`), and the file's
+/// `$STANDARD_INFORMATION` security id points at it. Returns the security id.
+pub fn write_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    file_path: &str,
+    planned: &EditPlan,
+) -> Result<u32, VolumeEditError> {
+    let current = crate::sds::file_descriptor_io(io, file_path).map_err(VolumeEditError::Io)?;
+    let after = planned.apply(&current).map_err(VolumeEditError::Edit)?;
+    // Refuse what cannot take the new id before adding anything to $Secure.
+    let record = crate::read::resolve_path(io, file_path).map_err(VolumeEditError::Io)?;
+    crate::write::refuse_metafile_io(io, record, &format!("edit_security_descriptor {file_path}"))
+        .map_err(VolumeEditError::Io)?;
+    if crate::read::read_attribute_value_if_present(
+        io,
+        record,
+        crate::attr_io::AttrType::SecurityDescriptor,
+        None,
+    )
+    .map_err(VolumeEditError::Io)?
+    .is_some()
+    {
+        return Err(VolumeEditError::OwnDescriptor);
+    }
+    if crate::write::read_security_id_io(io, file_path)
+        .map_err(VolumeEditError::Io)?
+        .is_none()
+    {
+        return Err(VolumeEditError::Io(crate::error::Error::io(format!(
+            "{file_path}: $STANDARD_INFORMATION too small for security_id"
+        ))));
+    }
+    let identity_of = |bytes: &[u8]| {
+        SecurityDescriptor::parse(bytes).ok().map(|sd| {
+            (
+                sd.owner.map(|sid| sid.as_bytes().to_vec()),
+                sd.group.map(|sid| sid.as_bytes().to_vec()),
+            )
+        })
+    };
+    let old_identity = identity_of(&current);
+    let new_identity = identity_of(after);
+    let old_owner = old_identity.as_ref().and_then(|(owner, _)| owner.clone());
+    let new_owner = new_identity.as_ref().and_then(|(owner, _)| owner.clone());
+    let ownership_changed = old_identity != new_identity;
+    if ownership_changed {
+        // The set-ID strip parses the file's WSL attributes; refuse malformed
+        // ones before adding a descriptor to `$Secure`, so a refusal leaves
+        // the volume unchanged.
+        crate::write::read_unix_metadata_io(io, file_path).map_err(VolumeEditError::Io)?;
+    }
+    let quota_change = match &new_owner {
+        Some(new) if old_owner.as_deref() != Some(new.as_slice()) => {
+            crate::write::plan_quota_owner_change_io(io, file_path, new)
+                .map_err(VolumeEditError::Io)?
+        }
+        _ => None,
+    };
+    let id = crate::sds::add_io(io, after).map_err(VolumeEditError::Io)?;
+    if ownership_changed {
+        crate::write::set_security_id_stripping_set_id_io(io, file_path, id)
+            .map_err(VolumeEditError::Io)?;
+    } else {
+        crate::write::set_security_id_io(io, file_path, id).map_err(VolumeEditError::Io)?;
+    }
+    if let (Some(change), Some(new)) = (quota_change, new_owner) {
+        crate::write::apply_quota_owner_change_io(io, change, &new).map_err(VolumeEditError::Io)?;
+    }
+    Ok(id)
 }
 
 fn valid_sid(bytes: &[u8]) -> bool {
@@ -553,6 +655,7 @@ mod tests {
         access_check::Token {
             user: user.to_vec(),
             groups: groups.iter().map(|(g, a)| (g.to_vec(), *a)).collect(),
+            mandatory_policy: 0,
             privileges: access_check::Privileges::default(),
         }
     }

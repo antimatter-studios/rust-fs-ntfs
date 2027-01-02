@@ -48,6 +48,11 @@
 #                                        Get-Acl rewrote a directory's descriptor on
 #                                        a file and a file's on a directory, so one
 #                                        security id read differently on each
+#   descriptor<TAB>/path<TAB>hex          Windows' GetFileSecurityW for /path reads the
+#                                        same SDDL as the edited self-relative
+#                                        descriptor hex the host planned: the owner,
+#                                        group, DACL's ACEs and protection flag
+#                                        (descriptor_edit::plan_io/write_io, #1586)
 #
 # Args:
 #   -ImagePath  Path on the VM to the .img file.
@@ -163,6 +168,18 @@ public static class CliVerifyHandle {
     }
 }
 '@
+
+# Reading files for their SHA-256 (or copying them off the volume) updates
+# their last access times; Windows flushes that delayed update after an hour,
+# writing the $FILE_NAME read time into the parent's index entries. The
+# untouched capture keeps the captured read time, so the stopped-replay index
+# comparison and the times checks would see Windows' own reads instead of its
+# restart. Disable last-access updates before the volume is mounted, just as
+# the FILE_READ_ATTRIBUTES handles above avoid touching them.
+$behavior = (& fsutil behavior set disablelastaccess 1 2>&1 | Out-String).Trim()
+if ($LASTEXITCODE -ne 0) {
+    throw "fsutil behavior set disablelastaccess 1 failed exit=$LASTEXITCODE`: $behavior"
+}
 
 $Vhd = Get-VhdPathFor -ImagePath $ImagePath
 
@@ -430,6 +447,32 @@ try {
                     $report += "ok   acl $($f[1]) reads $($f[2])'s descriptor $got"
                 } else {
                     $report += "FAIL acl $($f[1]): Windows reads '$got'; $($f[2]) reads '$want'"
+                    $failures++
+                }
+            }
+            'descriptor' {
+                $target = "${letter}:" + ($f[1] -replace '/', '\')
+                try {
+                    $actual = [CliVerifyHandle]::Descriptor($target)
+                    if ($f[2].Length -eq 0 -or $f[2].Length % 2 -ne 0 -or $f[2] -notmatch '^[0-9a-fA-F]+$') {
+                        throw "the manifest descriptor is not even hexadecimal"
+                    }
+                    $expected = New-Object byte[] ($f[2].Length / 2)
+                    for ($i = 0; $i -lt $expected.Length; $i++) {
+                        $expected[$i] = [Convert]::ToByte($f[2].Substring(2 * $i, 2), 16)
+                    }
+                    $sections = [System.Security.AccessControl.AccessControlSections]'Owner, Group, Access'
+                    $got = [System.Security.AccessControl.RawSecurityDescriptor]::new($actual, 0).GetSddlForm($sections)
+                    $want = [System.Security.AccessControl.RawSecurityDescriptor]::new($expected, 0).GetSddlForm($sections)
+                } catch {
+                    $report += "FAIL descriptor $($f[1]): Windows cannot read it: $($_.Exception.Message)"
+                    $failures++
+                    continue
+                }
+                if ($got -and $got -ceq $want) {
+                    $report += "ok   descriptor $($f[1]) reads $got"
+                } else {
+                    $report += "FAIL descriptor $($f[1]): Windows reads '$got' through GetFileSecurityW; the edited descriptor is '$want'"
                     $failures++
                 }
             }

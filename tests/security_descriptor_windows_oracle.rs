@@ -6,6 +6,7 @@
 use fs_ntfs::security_descriptor::{
     AceBody, AclState, Component, DescriptorParts, ErrorKind, SecurityDescriptor, Sid,
 };
+use fs_ntfs::unix_metadata::SidMapping;
 // Windows reads of the DACL: the presence flag, the ACL pointer, and per-ACE pointers.
 use std::ffi::c_void;
 use std::ptr;
@@ -1498,4 +1499,55 @@ fn windows_makes_the_same_descriptor_edits() {
     let ours = plan(&before, &shifted).expect("plan");
     let (theirs, _) = windows_edit(&before, edits);
     assert_ne!(windows_sddl(ours.after()), windows_sddl(&theirs));
+}
+
+/// ACCESS-10: a Windows-authored descriptor's owner and group SIDs are read
+/// back as the caller's explicit Unix IDs through the reverse mapping, and an
+/// unmapped SID has no Unix ID instead of matching by accident.
+#[test]
+fn windows_authored_descriptor_owner_and_group_map_back_to_unix_ids() {
+    let bytes = windows_bytes("O:BAG:SYD:P(A;;FA;;;BA)");
+    assert!(
+        windows_sddl(&bytes).starts_with("O:BAG:SYD:"),
+        "Windows authored the owner and group under test"
+    );
+    let decoded = SecurityDescriptor::parse(&bytes).expect("decode Windows descriptor");
+    let owner = decoded
+        .owner
+        .expect("Windows wrote an owner")
+        .as_bytes()
+        .to_vec();
+    let group = decoded
+        .group
+        .expect("Windows wrote a group")
+        .as_bytes()
+        .to_vec();
+    let mapping = SidMapping::new()
+        .with_user(1000, windows_sid("BA"))
+        .with_group(100, windows_sid("SY"));
+    assert_eq!(
+        mapping.user_id(&owner),
+        Some(1000),
+        "the Windows-authored owner SID maps back to UID 1000"
+    );
+    assert_eq!(
+        mapping.group_id(&group),
+        Some(100),
+        "the Windows-authored group SID maps back to GID 100"
+    );
+    assert_eq!(
+        mapping.group_id(&owner),
+        None,
+        "a user SID does not resolve through the group mapping"
+    );
+    assert_eq!(
+        mapping.user_id(&group),
+        None,
+        "a group SID does not resolve through the user mapping"
+    );
+    assert_eq!(
+        mapping.user_id(&windows_sid("WD")),
+        None,
+        "an unmapped Windows SID has no Unix ID"
+    );
 }

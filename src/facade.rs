@@ -317,6 +317,9 @@ impl Filesystem {
                 attr.file_type = match tag {
                     0xA000_000C => FileType::Symlink,
                     0xA000_0003 => FileType::Junction,
+                    tag if crate::unix_metadata::SpecialKind::from_reparse_tag(tag).is_some() => {
+                        FileType::Other
+                    }
                     _ => attr.file_type,
                 };
                 if attr.file_type == FileType::Symlink {
@@ -335,8 +338,37 @@ impl Filesystem {
     /// Callers must handle that race/consistency boundary just as they would a
     /// file disappearing after an ordinary directory enumeration.
     pub fn read_dir(&self, path: &str) -> Result<Vec<DirEntry>, Error> {
+        self.read_dir_with(path, &AccessConfig::default())
+    }
+
+    /// Enumerate `path` with an optional authenticated caller token; see
+    /// [`AccessConfig`]. Without configuration this is [`read_dir`]. A token
+    /// must satisfy the directory's native DACL for `FILE_LIST_DIRECTORY`;
+    /// with a mapping configured as well, an explicit `$LXMOD` must also
+    /// grant its class the read bit.
+    pub fn read_dir_with(&self, path: &str, config: &AccessConfig) -> Result<Vec<DirEntry>, Error> {
         let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
         let current_rn = read::resolve_path(&mut io, path).map_err(Error::from)?;
+        refuse_mapping_only_policy_io(&mut io, current_rn, config)?;
+        if let Some(token) = &config.token {
+            crate::posix_mode::check_access_record_io(
+                &mut io,
+                current_rn,
+                token,
+                crate::posix_mode::FILE_READ_DATA,
+            )
+            .map_err(Error::from)?;
+        }
+        if let (Some(mapping), Some(token)) = (&config.mapping, &config.token) {
+            crate::posix_mode::check_unix_permission_record_io(
+                &mut io,
+                current_rn,
+                mapping,
+                token,
+                crate::posix_mode::CLASS_READ,
+            )
+            .map_err(Error::from)?;
+        }
         let parent_rn = if current_rn == read::ROOT_RECORD_NUMBER {
             current_rn
         } else {
@@ -395,6 +427,7 @@ impl Filesystem {
     ) -> Result<usize, Error> {
         let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
         let rec = read::resolve_path(&mut io, path).map_err(Error::from)?;
+        refuse_mapping_only_policy_io(&mut io, rec, config)?;
         if let Some(token) = &config.token {
             crate::posix_mode::check_access_record_io(
                 &mut io,
@@ -444,7 +477,9 @@ impl Filesystem {
         config: &AccessConfig,
     ) -> Result<u64, Error> {
         self.authorize_create(parent, config, crate::posix_mode::FILE_ADD_FILE)?;
-        write::create_file(&self.image, parent, basename).map_err(Error::from)
+        let rec = write::create_file(&self.image, parent, basename).map_err(Error::from)?;
+        self.inherit_setgid_after_configured_create(parent, basename, config, false)?;
+        Ok(rec)
     }
 
     pub fn mkdir(&self, parent: &str, basename: &str) -> Result<u64, Error> {
@@ -464,7 +499,48 @@ impl Filesystem {
         config: &AccessConfig,
     ) -> Result<u64, Error> {
         self.authorize_create(parent, config, crate::posix_mode::FILE_ADD_SUBDIRECTORY)?;
-        write::mkdir(&self.image, parent, basename).map_err(Error::from)
+        let rec = write::mkdir(&self.image, parent, basename).map_err(Error::from)?;
+        self.inherit_setgid_after_configured_create(parent, basename, config, true)?;
+        Ok(rec)
+    }
+
+    /// Give a child created through a configured create the parent directory's
+    /// group when the parent's explicit `$LXMOD` has set-group-ID, as Linux
+    /// does, and give a new directory the set-group-ID bit too. A parent
+    /// without `$LXMOD`, without the set-group-ID bit or without `$LXGID`
+    /// leaves the child's metadata alone, and the unconfigured create paths do
+    /// not touch it.
+    fn inherit_setgid_after_configured_create(
+        &self,
+        parent: &str,
+        basename: &str,
+        config: &AccessConfig,
+        is_dir: bool,
+    ) -> Result<(), Error> {
+        if config.token.is_none() {
+            return Ok(());
+        }
+        let meta = write::read_unix_metadata(&self.image, parent).map_err(Error::from)?;
+        if meta.mode.is_none_or(|mode| mode & 0o2000 == 0) {
+            return Ok(());
+        }
+        let Some(gid) = meta.gid else {
+            return Ok(());
+        };
+        let child = child_path_of(parent, basename);
+        let mut inherited = UnixMetadata {
+            gid: Some(gid),
+            ..UnixMetadata::default()
+        };
+        if is_dir {
+            let child_meta = write::read_unix_metadata(&self.image, &child).map_err(Error::from)?;
+            let mode = match child_meta.mode {
+                Some(mode) => mode | 0o2000,
+                None => u32::from(self.stat(&child)?.mode) | 0o2000,
+            };
+            inherited.mode = Some(mode);
+        }
+        write::set_unix_metadata(&self.image, &child, &inherited).map_err(Error::from)
     }
 
     /// Enforce `config` on creating an entry in `parent`: a supplied token
@@ -478,9 +554,15 @@ impl Filesystem {
         config: &AccessConfig,
         desired: u32,
     ) -> Result<(), Error> {
-        let Some(token) = &config.token else {
+        if config.token.is_none() {
+            if config.mapping.is_some() {
+                let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
+                let rec = read::resolve_path(&mut io, parent).map_err(Error::from)?;
+                crate::posix_mode::refuse_unsupported_policy_io(&mut io, rec)?;
+            }
             return Ok(());
-        };
+        }
+        let token = config.token.as_ref().expect("token checked above");
         let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
         let rec = read::resolve_path(&mut io, parent).map_err(Error::from)?;
         crate::posix_mode::check_access_record_io(&mut io, rec, token, desired)?;
@@ -545,9 +627,18 @@ impl Filesystem {
     /// the caller's class write and execute. Without a token the default path
     /// enforces neither.
     fn authorize_delete(&self, path: &str, config: &AccessConfig) -> Result<(), Error> {
-        let Some(token) = &config.token else {
+        if config.token.is_none() {
+            if config.mapping.is_some() {
+                let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
+                let rec = read::resolve_path(&mut io, path).map_err(Error::from)?;
+                crate::posix_mode::refuse_unsupported_policy_io(&mut io, rec)?;
+                let parent_rec =
+                    read::resolve_path(&mut io, &parent_path_of(path)).map_err(Error::from)?;
+                crate::posix_mode::refuse_unsupported_policy_io(&mut io, parent_rec)?;
+            }
             return Ok(());
-        };
+        }
+        let token = config.token.as_ref().expect("token checked above");
         let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
         let rec = read::resolve_path(&mut io, path).map_err(Error::from)?;
         crate::posix_mode::check_access_record_io(
@@ -566,6 +657,7 @@ impl Filesystem {
                 token,
                 crate::posix_mode::CLASS_WRITE | crate::posix_mode::CLASS_EXECUTE,
             )?;
+            crate::posix_mode::check_sticky_entry_io(&mut io, parent_rec, rec, mapping, token)?;
         }
         Ok(())
     }
@@ -634,9 +726,22 @@ impl Filesystem {
         new_parent: &str,
         config: &AccessConfig,
     ) -> Result<(), Error> {
-        let Some(token) = &config.token else {
+        if config.token.is_none() {
+            if config.mapping.is_some() {
+                let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
+                let source = read::resolve_path(&mut io, old_path).map_err(Error::from)?;
+                crate::posix_mode::refuse_unsupported_policy_io(&mut io, source)?;
+                let source_parent =
+                    read::resolve_path(&mut io, &parent_path_of(old_path)).map_err(Error::from)?;
+                crate::posix_mode::refuse_unsupported_policy_io(&mut io, source_parent)?;
+                let target_parent = read::resolve_path(&mut io, new_parent).map_err(Error::from)?;
+                if target_parent != source_parent {
+                    crate::posix_mode::refuse_unsupported_policy_io(&mut io, target_parent)?;
+                }
+            }
             return Ok(());
-        };
+        }
+        let token = config.token.as_ref().expect("token checked above");
         let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
         let source = read::resolve_path(&mut io, old_path).map_err(Error::from)?;
         let (_, record) = crate::mft_io::read_mft_record_io(&mut io, source)?;
@@ -665,6 +770,13 @@ impl Filesystem {
                 token,
                 crate::posix_mode::CLASS_WRITE | crate::posix_mode::CLASS_EXECUTE,
             )?;
+            crate::posix_mode::check_sticky_entry_io(
+                &mut io,
+                source_parent,
+                source,
+                mapping,
+                token,
+            )?;
             if target_parent != source_parent {
                 crate::posix_mode::check_unix_permission_record_io(
                     &mut io,
@@ -679,7 +791,98 @@ impl Filesystem {
     }
 
     pub fn rename_same_length(&self, old_path: &str, new_name: &str) -> Result<(), Error> {
+        self.rename_same_length_with(old_path, new_name, &AccessConfig::default())
+    }
+
+    /// Rename `old_path` to a same-length `new_name` with an optional
+    /// authenticated caller token; see [`AccessConfig`]. Without
+    /// configuration this is [`rename_same_length`]. A token must satisfy the
+    /// entry's native DACL for `DELETE` and the parent directory's native
+    /// DACL for `FILE_ADD_FILE` or `FILE_ADD_SUBDIRECTORY`; with a mapping
+    /// configured as well, the parent's explicit `$LXMOD` must also grant its
+    /// class write and execute.
+    pub fn rename_same_length_with(
+        &self,
+        old_path: &str,
+        new_name: &str,
+        config: &AccessConfig,
+    ) -> Result<(), Error> {
+        let parent = parent_path_of(old_path);
+        self.authorize_rename(old_path, &parent, config)?;
         write::rename_same_length(&self.image, old_path, new_name).map_err(Error::from)
+    }
+
+    /// Rename `old_path` to `new_basename` in the same directory, replacing
+    /// an existing destination name; see [`rename_replace_with`].
+    pub fn rename_replace(&self, old_path: &str, new_basename: &str) -> Result<(), Error> {
+        self.rename_replace_with(old_path, new_basename, &AccessConfig::default())
+    }
+
+    /// Rename `old_path` to `new_basename`, atomically replacing an existing
+    /// destination entry, with an optional authenticated caller token; see
+    /// [`AccessConfig`]. Without configuration this is [`rename_replace`]. A
+    /// token must satisfy the source entry's native DACL for `DELETE` and the
+    /// parent directory's native DACL for `FILE_ADD_FILE` or
+    /// `FILE_ADD_SUBDIRECTORY`; when a destination entry exists it must also
+    /// allow `DELETE`, and with a mapping configured as well the parent's
+    /// explicit `$LXMOD` must grant its class write and execute and, if it is
+    /// sticky, own the replaced entry or the caller must own it or the parent.
+    pub fn rename_replace_with(
+        &self,
+        old_path: &str,
+        new_basename: &str,
+        config: &AccessConfig,
+    ) -> Result<(), Error> {
+        let parent = parent_path_of(old_path);
+        self.authorize_rename(old_path, &parent, config)?;
+        self.authorize_replaced_entry(old_path, &parent, new_basename, config)?;
+        write::rename_replace(&self.image, old_path, new_basename).map_err(Error::from)
+    }
+
+    /// Enforce `config` on the entry a replacing rename removes. With a
+    /// mapping alone, an unevaluated Linux policy attribute on the replaced
+    /// entry refuses; with a token, the replaced entry's native DACL must
+    /// grant `DELETE`, and with a mapping the parent's sticky-bit rule is
+    /// applied to the replaced entry too.
+    fn authorize_replaced_entry(
+        &self,
+        old_path: &str,
+        parent: &str,
+        new_basename: &str,
+        config: &AccessConfig,
+    ) -> Result<(), Error> {
+        if config.token.is_none() && config.mapping.is_none() {
+            return Ok(());
+        }
+        let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
+        let target = child_path_of(parent, new_basename);
+        let existing = match read::resolve_path(&mut io, &target) {
+            Ok(rec) => rec,
+            Err(_) => return Ok(()),
+        };
+        let source = read::resolve_path(&mut io, old_path).map_err(Error::from)?;
+        if existing == source {
+            return Ok(());
+        }
+        match &config.token {
+            None => crate::posix_mode::refuse_unsupported_policy_io(&mut io, existing)
+                .map_err(Error::from),
+            Some(token) => {
+                crate::posix_mode::check_access_record_io(
+                    &mut io,
+                    existing,
+                    token,
+                    crate::access_check::DELETE,
+                )?;
+                if let Some(mapping) = &config.mapping {
+                    let parent_rec = read::resolve_path(&mut io, parent).map_err(Error::from)?;
+                    crate::posix_mode::check_sticky_entry_io(
+                        &mut io, parent_rec, existing, mapping, token,
+                    )?;
+                }
+                Ok(())
+            }
+        }
     }
 
     pub fn truncate(&self, path: &str, new_size: u64) -> Result<u64, Error> {
@@ -703,11 +906,35 @@ impl Filesystem {
             crate::posix_mode::FILE_WRITE_DATA,
             crate::posix_mode::CLASS_WRITE,
         )?;
-        write::truncate(&self.image, path, new_size).map_err(Error::from)
+        let truncated = write::truncate(&self.image, path, new_size).map_err(Error::from)?;
+        self.strip_set_id_after_configured_data_write(path, config)?;
+        Ok(truncated)
     }
 
     pub fn grow(&self, path: &str, new_size: u64) -> Result<u64, Error> {
-        write::grow_nonresident(&self.image, path, new_size).map_err(Error::from)
+        self.grow_with(path, new_size, &AccessConfig::default())
+    }
+
+    /// Grow `path` to `new_size` with an optional authenticated caller token;
+    /// see [`AccessConfig`]. Without configuration this is [`grow`]. A token
+    /// must satisfy the native DACL for `FILE_WRITE_DATA`; with a mapping
+    /// configured as well, an explicit `$LXMOD` must also grant its class the
+    /// write bit.
+    pub fn grow_with(
+        &self,
+        path: &str,
+        new_size: u64,
+        config: &AccessConfig,
+    ) -> Result<u64, Error> {
+        self.authorize_data_write(
+            path,
+            config,
+            crate::posix_mode::FILE_WRITE_DATA,
+            crate::posix_mode::CLASS_WRITE,
+        )?;
+        let grown = write::grow_nonresident(&self.image, path, new_size).map_err(Error::from)?;
+        self.strip_set_id_after_configured_data_write(path, config)?;
+        Ok(grown)
     }
 
     pub fn write_file_contents(&self, path: &str, data: &[u8]) -> Result<u64, Error> {
@@ -731,7 +958,42 @@ impl Filesystem {
             crate::posix_mode::FILE_WRITE_DATA,
             crate::posix_mode::CLASS_WRITE,
         )?;
-        write::write_file_contents(&self.image, path, data).map_err(Error::from)
+        let written = write::write_file_contents(&self.image, path, data).map_err(Error::from)?;
+        self.strip_set_id_after_configured_data_write(path, config)?;
+        Ok(written)
+    }
+
+    /// Clear a file's explicit `$LXMOD` set-ID bits after a configured data
+    /// write, as Linux's write path does without `CAP_FSETID`: set-user-ID
+    /// always clears, set-group-ID clears only when group execute is set
+    /// (otherwise it is mandatory locking), and sticky and permission bits
+    /// stay. A file without `$LXMOD` gains none and the unconfigured path
+    /// leaves the mode alone.
+    fn strip_set_id_after_configured_data_write(
+        &self,
+        path: &str,
+        config: &AccessConfig,
+    ) -> Result<(), Error> {
+        if config.token.is_none() {
+            return Ok(());
+        }
+        let meta = write::read_unix_metadata(&self.image, path).map_err(Error::from)?;
+        let Some(mode) = meta.mode else {
+            return Ok(());
+        };
+        let stripped = crate::unix_metadata::strip_set_id(mode);
+        if stripped == mode {
+            return Ok(());
+        }
+        write::set_unix_metadata(
+            &self.image,
+            path,
+            &crate::unix_metadata::UnixMetadata {
+                mode: Some(stripped),
+                ..crate::unix_metadata::UnixMetadata::default()
+            },
+        )
+        .map_err(Error::from)
     }
 
     /// Enforce `config` on an existing file's `$DATA` write: a supplied token
@@ -746,6 +1008,11 @@ impl Filesystem {
         posix: u16,
     ) -> Result<(), Error> {
         if config.token.is_none() {
+            if config.mapping.is_some() {
+                let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
+                let rec = read::resolve_path(&mut io, path).map_err(Error::from)?;
+                crate::posix_mode::refuse_unsupported_policy_io(&mut io, rec)?;
+            }
             return Ok(());
         }
         let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
@@ -762,7 +1029,30 @@ impl Filesystem {
     }
 
     pub fn write_resident_contents(&self, path: &str, data: &[u8]) -> Result<u64, Error> {
-        write::write_resident_contents(&self.image, path, data).map_err(Error::from)
+        self.write_resident_contents_with(path, data, &AccessConfig::default())
+    }
+
+    /// Replace a file's resident unnamed `$DATA` with `data` under an optional
+    /// authenticated caller token; see [`AccessConfig`]. Without configuration
+    /// this is [`write_resident_contents`]. A token must satisfy the native
+    /// DACL for `FILE_WRITE_DATA`; with a mapping configured as well, an
+    /// explicit `$LXMOD` must also grant its class the write bit.
+    pub fn write_resident_contents_with(
+        &self,
+        path: &str,
+        data: &[u8],
+        config: &AccessConfig,
+    ) -> Result<u64, Error> {
+        self.authorize_data_write(
+            path,
+            config,
+            crate::posix_mode::FILE_WRITE_DATA,
+            crate::posix_mode::CLASS_WRITE,
+        )?;
+        let written =
+            write::write_resident_contents(&self.image, path, data).map_err(Error::from)?;
+        self.strip_set_id_after_configured_data_write(path, config)?;
+        Ok(written)
     }
 
     pub fn write_named_stream(
@@ -795,20 +1085,172 @@ impl Filesystem {
                     &mut io, rec, mapping, token, 0o2,
                 )?;
             }
+        } else if config.mapping.is_some() {
+            let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
+            let rec = read::resolve_path(&mut io, path).map_err(Error::from)?;
+            crate::posix_mode::refuse_unsupported_policy_io(&mut io, rec)?;
         }
-        write::write_named_stream(&self.image, path, stream_name, data).map_err(Error::from)
+        write::write_named_stream(&self.image, path, stream_name, data).map_err(Error::from)?;
+        self.strip_set_id_after_configured_data_write(path, config)
     }
 
     pub fn delete_named_stream(&self, path: &str, stream_name: &str) -> Result<(), Error> {
+        self.delete_named_stream_with(path, stream_name, &AccessConfig::default())
+    }
+
+    /// Delete a named `$DATA` stream with an optional authenticated caller
+    /// token; see [`AccessConfig`]. Without configuration this is
+    /// [`delete_named_stream`]. A token must satisfy the file's native DACL
+    /// for `DELETE`; with a mapping configured as well, an explicit `$LXMOD`
+    /// must also grant its class the write bit.
+    pub fn delete_named_stream_with(
+        &self,
+        path: &str,
+        stream_name: &str,
+        config: &AccessConfig,
+    ) -> Result<(), Error> {
+        if let Some(token) = &config.token {
+            let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
+            let rec = read::resolve_path(&mut io, path).map_err(Error::from)?;
+            crate::posix_mode::check_access_record_io(
+                &mut io,
+                rec,
+                token,
+                crate::access_check::DELETE,
+            )?;
+            if let Some(mapping) = &config.mapping {
+                crate::posix_mode::check_unix_permission_record_io(
+                    &mut io,
+                    rec,
+                    mapping,
+                    token,
+                    crate::posix_mode::CLASS_WRITE,
+                )?;
+            }
+        } else if config.mapping.is_some() {
+            let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
+            let rec = read::resolve_path(&mut io, path).map_err(Error::from)?;
+            crate::posix_mode::refuse_unsupported_policy_io(&mut io, rec)?;
+        }
         write::delete_named_stream(&self.image, path, stream_name).map_err(Error::from)
     }
 
     pub fn write_ea(&self, path: &str, name: &[u8], value: &[u8], flags: u8) -> Result<(), Error> {
+        self.write_ea_with(path, name, value, flags, &AccessConfig::default())
+    }
+
+    /// Write or replace an extended attribute on `path` with an optional
+    /// authenticated caller token; see [`AccessConfig`]. Without configuration
+    /// this is [`write_ea`]. A token must satisfy the native DACL for
+    /// `FILE_WRITE_EA`; with a mapping configured as well, an explicit `$LXMOD`
+    /// must also grant its class the write bit.
+    pub fn write_ea_with(
+        &self,
+        path: &str,
+        name: &[u8],
+        value: &[u8],
+        flags: u8,
+        config: &AccessConfig,
+    ) -> Result<(), Error> {
+        self.authorize_data_write(
+            path,
+            config,
+            crate::posix_mode::FILE_WRITE_EA,
+            crate::posix_mode::CLASS_WRITE,
+        )?;
         write::write_ea(&self.image, path, name, value, flags).map_err(Error::from)
     }
 
     pub fn remove_ea(&self, path: &str, name: &[u8]) -> Result<(), Error> {
+        self.remove_ea_with(path, name, &AccessConfig::default())
+    }
+
+    /// Remove an extended attribute from `path` with an optional authenticated
+    /// caller token; see [`AccessConfig`]. Without configuration this is
+    /// [`remove_ea`]. A token must satisfy the native DACL for `FILE_WRITE_EA`;
+    /// with a mapping configured as well, an explicit `$LXMOD` must also grant
+    /// its class the write bit.
+    pub fn remove_ea_with(
+        &self,
+        path: &str,
+        name: &[u8],
+        config: &AccessConfig,
+    ) -> Result<(), Error> {
+        self.authorize_data_write(
+            path,
+            config,
+            crate::posix_mode::FILE_WRITE_EA,
+            crate::posix_mode::CLASS_WRITE,
+        )?;
         write::remove_ea(&self.image, path, name).map_err(Error::from)
+    }
+
+    /// Edit the stored security descriptor of `path` through `$Secure`; see
+    /// [`crate::descriptor_edit`]. Without configuration this is
+    /// [`edit_security_descriptor_with`] with the default [`AccessConfig`].
+    pub fn edit_security_descriptor(
+        &self,
+        path: &str,
+        edits: &[crate::descriptor_edit::Edit],
+    ) -> Result<u32, Error> {
+        self.edit_security_descriptor_with(path, edits, &AccessConfig::default())
+    }
+
+    /// Edit the stored security descriptor of `path` with an optional
+    /// authenticated caller token; see [`AccessConfig`]. Without configuration
+    /// this is [`edit_security_descriptor`]. A supplied token must be
+    /// authorized by the file's native descriptor for the edits
+    /// ([`crate::descriptor_edit::authorize`]): `WRITE_DAC` for a DACL or
+    /// protection change and `WRITE_OWNER` for an owner or group change, with
+    /// any new owner one the token may assign. With a mapping configured as
+    /// well, an explicit `$LXMOD` must also grant its class the write bit. A
+    /// file carrying an unevaluated Linux policy attribute is refused before
+    /// the descriptor changes. A refusal leaves the descriptor, `$Secure` and
+    /// the file unchanged.
+    pub fn edit_security_descriptor_with(
+        &self,
+        path: &str,
+        edits: &[crate::descriptor_edit::Edit],
+        config: &AccessConfig,
+    ) -> Result<u32, Error> {
+        let mut io = PathIo::open_rw(&self.image).map_err(Error::from)?;
+        if config.token.is_none() && config.mapping.is_some() {
+            let rec = read::resolve_path(&mut io, path).map_err(Error::from)?;
+            crate::posix_mode::refuse_unsupported_policy_io(&mut io, rec)?;
+        }
+        if let Some(token) = &config.token {
+            let rec = read::resolve_path(&mut io, path).map_err(Error::from)?;
+            crate::posix_mode::refuse_unsupported_policy_io(&mut io, rec)?;
+            let current = crate::sds::file_descriptor_io(&mut io, path).map_err(Error::from)?;
+            let sd =
+                crate::security_descriptor::SecurityDescriptor::parse(&current).map_err(|e| {
+                    Error::from(crate::error::Error::refused(format!(
+                        "security descriptor does not parse: {e:?}"
+                    )))
+                })?;
+            crate::descriptor_edit::authorize(&sd, edits, token).map_err(|e| {
+                Error::from(crate::error::Error::refused(format!(
+                    "security descriptor edit not authorized: {e:?}"
+                )))
+            })?;
+            if let Some(mapping) = &config.mapping {
+                crate::posix_mode::check_unix_permission_record_io(
+                    &mut io,
+                    rec,
+                    mapping,
+                    token,
+                    crate::posix_mode::CLASS_WRITE,
+                )?;
+            }
+        }
+        let map_edit = |e: crate::descriptor_edit::VolumeEditError| match e {
+            crate::descriptor_edit::VolumeEditError::Io(io) => Error::from(io),
+            other => Error::from(crate::error::Error::refused(format!(
+                "security descriptor edit refused: {other:?}"
+            ))),
+        };
+        let planned = crate::descriptor_edit::plan_io(&mut io, path, edits).map_err(map_edit)?;
+        crate::descriptor_edit::write_io(&mut io, path, &planned).map_err(map_edit)
     }
 
     /// The Linux owner, group and mode in the file's WSL attributes.
@@ -818,15 +1260,137 @@ impl Filesystem {
 
     /// Store the Linux owner, group and mode in the file's WSL attributes.
     pub fn set_unix_metadata(&self, path: &str, meta: &UnixMetadata) -> Result<(), Error> {
-        write::set_unix_metadata(&self.image, path, meta).map_err(Error::from)
+        self.set_unix_metadata_with(path, meta, &AccessConfig::default())
+    }
+
+    /// Store the Linux owner, group and mode in the file's WSL attributes
+    /// with an optional authenticated caller token; see [`AccessConfig`].
+    /// Without configuration this is [`set_unix_metadata`]. A token must
+    /// satisfy the native DACL for `FILE_WRITE_EA`; with a mapping configured
+    /// as well, an explicit `$LXMOD` must also grant its class the write bit.
+    /// A refusal leaves the file's attributes and metadata unchanged.
+    pub fn set_unix_metadata_with(
+        &self,
+        path: &str,
+        meta: &UnixMetadata,
+        config: &AccessConfig,
+    ) -> Result<(), Error> {
+        self.authorize_data_write(
+            path,
+            config,
+            crate::posix_mode::FILE_WRITE_EA,
+            crate::posix_mode::CLASS_WRITE,
+        )?;
+        let before = write::read_unix_metadata(&self.image, path).map_err(Error::from)?;
+        let ownership_changed = meta.uid.is_some_and(|uid| before.uid != Some(uid))
+            || meta.gid.is_some_and(|gid| before.gid != Some(gid));
+        write::set_unix_metadata(&self.image, path, meta).map_err(Error::from)?;
+        if config.token.is_some() && ownership_changed {
+            let current = write::read_unix_metadata(&self.image, path).map_err(Error::from)?;
+            if let Some(mode) = current.mode {
+                let stripped = crate::unix_metadata::strip_set_id(mode);
+                if stripped != mode {
+                    write::set_unix_metadata(
+                        &self.image,
+                        path,
+                        &UnixMetadata {
+                            uid: None,
+                            gid: None,
+                            mode: Some(stripped),
+                        },
+                    )
+                    .map_err(Error::from)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn write_reparse_point(&self, path: &str, tag: u32, data: &[u8]) -> Result<(), Error> {
+        self.write_reparse_point_with(path, tag, data, &AccessConfig::default())
+    }
+
+    /// Write a reparse point on `path` with an optional authenticated caller
+    /// token; see [`AccessConfig`]. Without configuration this is
+    /// [`write_reparse_point`]. A token must satisfy the file's native DACL
+    /// for `FILE_WRITE_DATA` or `FILE_WRITE_ATTRIBUTES`, either of which
+    /// Windows' `FSCTL_SET_REPARSE_POINT` gate accepts; with a mapping
+    /// configured as well, an explicit `$LXMOD` must also grant its class the
+    /// write bit. A refusal leaves the file's previous reparse state
+    /// unchanged.
+    pub fn write_reparse_point_with(
+        &self,
+        path: &str,
+        tag: u32,
+        data: &[u8],
+        config: &AccessConfig,
+    ) -> Result<(), Error> {
+        self.authorize_reparse_edit(path, config)?;
         write::write_reparse_point(&self.image, path, tag, data).map_err(Error::from)
     }
 
     pub fn remove_reparse_point(&self, path: &str) -> Result<(), Error> {
+        self.remove_reparse_point_with(path, &AccessConfig::default())
+    }
+
+    /// Remove a reparse point from `path` with an optional authenticated caller
+    /// token; see [`AccessConfig`]. Without configuration this is
+    /// [`remove_reparse_point`]. A token must satisfy the file's native DACL
+    /// for `FILE_WRITE_DATA` or `FILE_WRITE_ATTRIBUTES`, either of which
+    /// Windows' `FSCTL_DELETE_REPARSE_POINT` gate accepts; with a mapping
+    /// configured as well, an explicit `$LXMOD` must also grant its class the
+    /// write bit. A refusal leaves the file's reparse point in place.
+    pub fn remove_reparse_point_with(
+        &self,
+        path: &str,
+        config: &AccessConfig,
+    ) -> Result<(), Error> {
+        self.authorize_reparse_edit(path, config)?;
         write::remove_reparse_point(&self.image, path).map_err(Error::from)
+    }
+
+    /// Enforce `config` on writing or removing `path`'s reparse point: a
+    /// supplied token must be granted `FILE_WRITE_DATA` or
+    /// `FILE_WRITE_ATTRIBUTES` by the file's native DACL, and with a mapping
+    /// supplied as well the file's explicit `$LXMOD` must grant the caller's
+    /// class the write bit. Without a token the default path enforces neither.
+    fn authorize_reparse_edit(&self, path: &str, config: &AccessConfig) -> Result<(), Error> {
+        if config.token.is_none() {
+            if config.mapping.is_some() {
+                let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
+                let rec = read::resolve_path(&mut io, path).map_err(Error::from)?;
+                crate::posix_mode::refuse_unsupported_policy_io(&mut io, rec)?;
+            }
+            return Ok(());
+        }
+        let token = config.token.as_ref().expect("token checked above");
+        let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
+        let rec = read::resolve_path(&mut io, path).map_err(Error::from)?;
+        if crate::posix_mode::check_access_record_io(
+            &mut io,
+            rec,
+            token,
+            crate::posix_mode::FILE_WRITE_DATA,
+        )
+        .is_err()
+        {
+            crate::posix_mode::check_access_record_io(
+                &mut io,
+                rec,
+                token,
+                crate::access_check::FILE_WRITE_ATTRIBUTES,
+            )?;
+        }
+        if let Some(mapping) = &config.mapping {
+            crate::posix_mode::check_unix_permission_record_io(
+                &mut io,
+                rec,
+                mapping,
+                token,
+                crate::posix_mode::CLASS_WRITE,
+            )?;
+        }
+        Ok(())
     }
 
     /// Read the file's 16-byte `$OBJECT_ID` (GUID). Returns `Ok(None)`
@@ -844,6 +1408,23 @@ impl Filesystem {
         write::link(&self.image, existing_path, new_parent, new_basename).map_err(Error::from)
     }
 
+    /// Add a hard link at `new_parent/new_basename` to `existing_path` with an
+    /// optional authenticated caller token; see [`AccessConfig`]. Without
+    /// configuration this is [`link`]. A token must satisfy the target parent
+    /// directory's native DACL for `FILE_ADD_FILE`; with a mapping configured
+    /// as well, an explicit `$LXMOD` on the target parent directory must also
+    /// grant its class write and execute.
+    pub fn link_with(
+        &self,
+        existing_path: &str,
+        new_parent: &str,
+        new_basename: &str,
+        config: &AccessConfig,
+    ) -> Result<(), Error> {
+        self.authorize_create(new_parent, config, crate::posix_mode::FILE_ADD_FILE)?;
+        write::link(&self.image, existing_path, new_parent, new_basename).map_err(Error::from)
+    }
+
     pub fn create_symlink(
         &self,
         parent: &str,
@@ -853,6 +1434,82 @@ impl Filesystem {
     ) -> Result<u64, Error> {
         write::create_symlink(&self.image, parent, basename, target, relative).map_err(Error::from)
     }
+
+    /// Create a WSL special file (FIFO, socket, character or block device)
+    /// in `parent`. Without configuration this is authoritative over nothing:
+    /// the caller's supplied identity and mode are stored; see
+    /// [`create_special_with`].
+    pub fn create_special(
+        &self,
+        parent: &str,
+        basename: &str,
+        kind: crate::unix_metadata::SpecialKind,
+        major: u32,
+        minor: u32,
+        mode: u32,
+    ) -> Result<u64, Error> {
+        write::create_special(&self.image, parent, basename, kind, major, minor, mode)
+            .map_err(Error::from)
+    }
+
+    /// Create a WSL special file in `parent` with an optional authenticated
+    /// caller token; see [`AccessConfig`]. Without configuration this is
+    /// [`create_special`]. A token must satisfy the parent directory's native
+    /// DACL for `FILE_ADD_FILE`; with a mapping configured as well, an
+    /// explicit `$LXMOD` on the parent directory must also grant its class
+    /// write and execute.
+    pub fn create_special_with(
+        &self,
+        parent: &str,
+        basename: &str,
+        kind: crate::unix_metadata::SpecialKind,
+        major: u32,
+        minor: u32,
+        mode: u32,
+        config: &AccessConfig,
+    ) -> Result<u64, Error> {
+        self.authorize_create(parent, config, crate::posix_mode::FILE_ADD_FILE)?;
+        let rec = write::create_special(&self.image, parent, basename, kind, major, minor, mode)
+            .map_err(Error::from)?;
+        self.inherit_setgid_after_configured_create(parent, basename, config, false)?;
+        Ok(rec)
+    }
+
+    /// Create a symbolic link in `parent` with an optional authenticated caller
+    /// token; see [`AccessConfig`]. Without configuration this is
+    /// [`create_symlink`]. A token must satisfy the parent directory's native
+    /// DACL for `FILE_ADD_FILE`; with a mapping configured as well, an
+    /// explicit `$LXMOD` on the parent directory must also grant its class
+    /// write and execute.
+    pub fn create_symlink_with(
+        &self,
+        parent: &str,
+        basename: &str,
+        target: &str,
+        relative: bool,
+        config: &AccessConfig,
+    ) -> Result<u64, Error> {
+        self.authorize_create(parent, config, crate::posix_mode::FILE_ADD_FILE)?;
+        let rec = write::create_symlink(&self.image, parent, basename, target, relative)
+            .map_err(Error::from)?;
+        self.inherit_setgid_after_configured_create(parent, basename, config, false)?;
+        Ok(rec)
+    }
+}
+
+/// Refuse an unevaluated Linux policy attribute on a record when an operation
+/// was configured with only a UID/GID mapping, so a configured operation never
+/// reports the default decision as effective. With a token the access check
+/// already performs the same refusal, and the default path is unchanged.
+fn refuse_mapping_only_policy_io<T: crate::block_io::BlockIo + ?Sized>(
+    io: &mut T,
+    record_number: u64,
+    config: &AccessConfig,
+) -> Result<(), Error> {
+    if config.token.is_none() && config.mapping.is_some() {
+        crate::posix_mode::refuse_unsupported_policy_io(io, record_number)?;
+    }
+    Ok(())
 }
 
 /// The parent directory of a POSIX path, as NTFS paths are spelled here.
@@ -861,6 +1518,16 @@ fn parent_path_of(path: &str) -> String {
     match p.rfind('/') {
         Some(0) | None => "/".to_string(),
         Some(i) => p[..i].to_string(),
+    }
+}
+
+/// The path of `basename` inside `parent`, as NTFS paths are spelled here.
+fn child_path_of(parent: &str, basename: &str) -> String {
+    let p = parent.trim_end_matches('/');
+    if p.is_empty() {
+        format!("/{basename}")
+    } else {
+        format!("{p}/{basename}")
     }
 }
 

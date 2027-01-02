@@ -753,6 +753,10 @@ pub mod reparse_tag {
     pub const MOUNT_POINT: u32 = 0xA000_0003;
     pub const WOF: u32 = 0x8000_0017;
     pub const LX_SYMLINK: u32 = 0xA000_001D;
+    pub const AF_UNIX: u32 = 0x8000_0023;
+    pub const LX_FIFO: u32 = 0x8000_0024;
+    pub const LX_CHR: u32 = 0x8000_0025;
+    pub const LX_BLK: u32 = 0x8000_0026;
     pub const APPEXECLINK: u32 = 0x8000_001B;
 }
 

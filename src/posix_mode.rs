@@ -5,6 +5,10 @@
 //!
 //! 1. WSL's `$LXMOD` extended attribute, when the file carries a valid 4-byte
 //!    value, is the exact mode the file's Linux owner set (`unix_metadata`).
+//!    When the attribute is present but malformed or names another kind, the
+//!    label cannot be trusted: the mode fails closed to its type bits alone
+//!    and enforcement refuses rather than treating it as absent and falling
+//!    back to the descriptor's synthesized permissions.
 //! 2. Otherwise the mode's permission bits come from the file's Windows
 //!    security descriptor: its own `$SECURITY_DESCRIPTOR` attribute, else the
 //!    `$Secure:$SDS` entry its `$STANDARD_INFORMATION.security_id` names,
@@ -52,6 +56,8 @@ const S_IFDIR: u16 = 0o040_000;
 
 /// `FILE_WRITE_DATA`: the right a caller needs to write or truncate a file's `$DATA`.
 pub const FILE_WRITE_DATA: u32 = 0x2;
+/// `FILE_WRITE_EA`: the right a caller needs to write or remove a file's extended attributes.
+pub const FILE_WRITE_EA: u32 = 0x10;
 /// `FILE_ADD_FILE`: the directory right to create a file.
 pub const FILE_ADD_FILE: u32 = 0x2;
 /// `FILE_ADD_SUBDIRECTORY`: the directory right to create a directory.
@@ -120,8 +126,16 @@ pub(crate) fn mode_for_record_io_configured<T: BlockIo + ?Sized>(
     file_attributes: u32,
     mapping: Option<&SidMapping>,
 ) -> u16 {
-    if let Some(mode) = wsl_mode_io(io, record_number, is_dir) {
-        return mode;
+    match explicit_mode_io(io, record_number, is_dir) {
+        ExplicitMode::Valid(mode) => return mode,
+        ExplicitMode::Invalid => {
+            return match special_kind_io(io, record_number) {
+                Some(kind) => kind.type_bits() as u16,
+                None if is_dir => S_IFDIR,
+                None => S_IFREG,
+            };
+        }
+        ExplicitMode::Absent => {}
     }
     let mut perms = 0u16;
     if let Some(descriptor) = descriptor_io(io, record_number, record) {
@@ -143,21 +157,71 @@ pub(crate) fn mode_for_record_io_configured<T: BlockIo + ?Sized>(
     if file_attributes & crate::write::file_attr::READONLY != 0 {
         perms &= !MODE_WRITE;
     }
-    let kind = if is_dir { S_IFDIR } else { S_IFREG };
+    let kind = match special_kind_io(io, record_number) {
+        Some(kind) => kind.type_bits() as u16,
+        None if is_dir => S_IFDIR,
+        None => S_IFREG,
+    };
     kind | (perms & (MODE_READ | MODE_WRITE | 0o111))
 }
 
-/// `$LXMOD` when the file carries a valid 4-byte mode matching its kind.
-fn wsl_mode_io<T: BlockIo + ?Sized>(io: &mut T, record_number: u64, is_dir: bool) -> Option<u16> {
-    let raw =
-        read::read_attribute_value_if_present(io, record_number, AttrType::ExtendedAttribute, None)
-            .ok()
-            .flatten()?;
-    let eas = crate::ea_io::decode(&raw).ok()?;
-    let meta = crate::unix_metadata::from_eas(&eas).ok()?;
-    let mode = meta.mode?;
-    let checked = crate::unix_metadata::checked_mode(mode, is_dir).ok()?;
-    u16::try_from(checked).ok()
+/// The WSL special-file kind named by the record's reparse tag, if any.
+fn special_kind_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    record_number: u64,
+) -> Option<crate::unix_metadata::SpecialKind> {
+    crate::write::read_reparse_tag_record_io(io, record_number)
+        .ok()
+        .flatten()
+        .and_then(crate::unix_metadata::SpecialKind::from_reparse_tag)
+}
+
+/// What a file's explicit `$LXMOD` says: absent, a usable mode, or present
+/// but not evaluable (a malformed value, or a type naming another kind).
+enum ExplicitMode {
+    Absent,
+    Valid(u16),
+    Invalid,
+}
+
+/// Read the file's explicit `$LXMOD`.
+fn explicit_mode_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    record_number: u64,
+    is_dir: bool,
+) -> ExplicitMode {
+    let raw = match read::read_attribute_value_if_present(
+        io,
+        record_number,
+        AttrType::ExtendedAttribute,
+        None,
+    ) {
+        Ok(Some(raw)) => raw,
+        Ok(None) | Err(_) => return ExplicitMode::Absent,
+    };
+    let eas = match crate::ea_io::decode(&raw) {
+        Ok(eas) => eas,
+        Err(_) => return ExplicitMode::Absent,
+    };
+    let Some(lxmod) = eas
+        .iter()
+        .find(|ea| ea.name.eq_ignore_ascii_case(crate::unix_metadata::LXMOD))
+    else {
+        return ExplicitMode::Absent;
+    };
+    let bytes: [u8; 4] = match lxmod.value.as_slice().try_into() {
+        Ok(bytes) => bytes,
+        Err(_) => return ExplicitMode::Invalid,
+    };
+    let mode = u32::from_le_bytes(bytes);
+    let checked = match special_kind_io(io, record_number) {
+        Some(kind) => crate::unix_metadata::checked_special_mode(mode, kind).ok(),
+        None => crate::unix_metadata::checked_mode(mode, is_dir).ok(),
+    };
+    match checked.and_then(|checked| u16::try_from(checked).ok()) {
+        Some(checked) => ExplicitMode::Valid(checked),
+        None => ExplicitMode::Invalid,
+    }
 }
 
 /// The file's security descriptor: its own attribute, else the `$SDS` entry
@@ -231,6 +295,7 @@ pub fn check_access_io<T: BlockIo + ?Sized>(
     token: &Token,
     desired: u32,
 ) -> Result<Decision, Error> {
+    refuse_unsupported_policy_io(io, record_number)?;
     let bytes = descriptor_io(io, record_number, record)
         .ok_or_else(|| Error::refused("access denied: the file has no security descriptor"))?;
     let sd = SecurityDescriptor::parse(&bytes).map_err(|e| {
@@ -264,6 +329,69 @@ pub fn check_access_record_io<T: BlockIo + ?Sized>(
     check_access_io(io, record_number, &record, token, desired)
 }
 
+/// Refuse a file that carries an optional Linux policy attribute this crate
+/// does not evaluate (`system.posix_acl_access`, `system.posix_acl_default`,
+/// `security.capability`, `security.selinux`). Deciding from `$LXMOD` and the
+/// native DACL alone while ignoring one would report that policy as effective.
+/// A missing `$EA`, or one that does not decode, also refuses because the
+/// policy cannot be shown absent.
+pub(crate) fn refuse_unsupported_policy_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    record_number: u64,
+) -> Result<(), Error> {
+    let raw = match read::read_attribute_value_if_present(
+        io,
+        record_number,
+        AttrType::ExtendedAttribute,
+        None,
+    ) {
+        Ok(Some(raw)) => raw,
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            return Err(Error::refused(format!(
+                "access denied: cannot read the file's extended attributes: {error}"
+            )));
+        }
+    };
+    let eas = crate::ea_io::decode(&raw).map_err(|error| {
+        Error::refused(format!(
+            "access denied: the file's extended attributes do not parse: {error}"
+        ))
+    })?;
+    if let Some(name) = crate::unix_metadata::unsupported_policy_ea(&eas) {
+        return Err(Error::refused(format!(
+            "access denied: the file carries Linux policy attribute {name}, which this crate does not enforce"
+        )));
+    }
+    for name in [
+        crate::unix_metadata::LXUID,
+        crate::unix_metadata::LXGID,
+        crate::unix_metadata::LXMOD,
+        crate::unix_metadata::LXDEV,
+    ] {
+        if let Some(ea) = eas.iter().find(|ea| ea.name.eq_ignore_ascii_case(name)) {
+            if ea.value.len() != 4 {
+                return Err(Error::refused(format!(
+                    "access denied: the file's {} holds {} bytes; a WSL attribute holds 4",
+                    String::from_utf8_lossy(name),
+                    ea.value.len()
+                )));
+            }
+        }
+    }
+    let (_, record) = crate::mft_io::read_mft_record_io(io, record_number)?;
+    let is_dir = crate::mft_io::record_flags(&record) & crate::mft_io::MFT_FLAG_DIRECTORY != 0;
+    if matches!(
+        explicit_mode_io(io, record_number, is_dir),
+        ExplicitMode::Invalid
+    ) {
+        return Err(Error::refused(
+            "access denied: the file's $LXMOD is malformed or names another kind",
+        ));
+    }
+    Ok(())
+}
+
 /// Enforce the file's explicit POSIX mode (`$LXMOD`) for `token` under
 /// `mapping`, requiring the caller's class to hold `desired` permission bits.
 ///
@@ -272,7 +400,9 @@ pub fn check_access_record_io<T: BlockIo + ?Sized>(
 /// the owner when its user SID equals the SID `mapping` gives the file's
 /// `$LXUID`, a group member when an enabled token group equals the SID for
 /// `$LXGID`, and otherwise other. A file with an explicit mode whose
-/// `$LXUID` or `$LXGID` does not map is refused rather than allowed.
+/// `$LXUID` or `$LXGID` does not map is refused rather than allowed. A file
+/// carrying an optional Linux policy attribute this crate does not evaluate is
+/// refused before either rule applies.
 pub fn check_unix_permission_io<T: BlockIo + ?Sized>(
     io: &mut T,
     record_number: u64,
@@ -281,8 +411,15 @@ pub fn check_unix_permission_io<T: BlockIo + ?Sized>(
     token: &Token,
     desired: u16,
 ) -> Result<(), Error> {
-    let Some(mode) = wsl_mode_io(io, record_number, is_dir) else {
-        return Ok(());
+    refuse_unsupported_policy_io(io, record_number)?;
+    let mode = match explicit_mode_io(io, record_number, is_dir) {
+        ExplicitMode::Absent => return Ok(()),
+        ExplicitMode::Valid(mode) => mode,
+        ExplicitMode::Invalid => {
+            return Err(Error::refused(
+                "access denied: the file's $LXMOD is malformed or names another kind",
+            ));
+        }
     };
     let Some((owner, group)) = mapped_owner_group(io, record_number, mapping) else {
         return Err(Error::refused(
@@ -307,6 +444,58 @@ pub fn check_unix_permission_io<T: BlockIo + ?Sized>(
         )));
     }
     Ok(())
+}
+
+/// Enforce the sticky bit (`0o1000`) of a directory's explicit `$LXMOD` on
+/// removing or renaming `entry` from it. A sticky directory permits the
+/// change only for the directory's mapped owner or the entry's mapped owner,
+/// as Linux restricts sticky directories. A directory without an explicit
+/// `$LXMOD` or without the sticky bit imposes no extra rule. A sticky
+/// directory whose owner cannot be mapped, or an entry whose owner cannot be
+/// mapped, refuses rather than allowing an unowned entry to be removed.
+pub fn check_sticky_entry_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    parent_record: u64,
+    entry_record: u64,
+    mapping: &SidMapping,
+    token: &Token,
+) -> Result<(), Error> {
+    refuse_unsupported_policy_io(io, parent_record)?;
+    let mode = match explicit_mode_io(io, parent_record, true) {
+        ExplicitMode::Absent => return Ok(()),
+        ExplicitMode::Valid(mode) => mode,
+        ExplicitMode::Invalid => {
+            return Err(Error::refused(
+                "access denied: the directory's $LXMOD is malformed or names another kind",
+            ));
+        }
+    };
+    if mode & 0o1000 == 0 {
+        return Ok(());
+    }
+    let Some((parent_owner, _)) = mapped_owner_group(io, parent_record, mapping) else {
+        return Err(Error::refused(
+            "access denied: the sticky directory's $LXUID and $LXGID do not map to SIDs",
+        ));
+    };
+    if token.user == parent_owner {
+        return Ok(());
+    }
+    let raw =
+        read::read_attribute_value_if_present(io, entry_record, AttrType::ExtendedAttribute, None)
+            .ok()
+            .flatten();
+    let entry_owner = raw
+        .and_then(|raw| crate::ea_io::decode(&raw).ok())
+        .and_then(|eas| crate::unix_metadata::from_eas(&eas).ok())
+        .and_then(|meta| meta.uid)
+        .and_then(|uid| mapping.user_sid(uid).map(<[u8]>::to_vec));
+    if entry_owner.as_deref() == Some(token.user.as_slice()) {
+        return Ok(());
+    }
+    Err(Error::refused(
+        "access denied: the sticky directory's owner and the entry's owner are both other than the caller",
+    ))
 }
 
 /// [`check_unix_permission_io`] for a record number, reading its MFT record
@@ -350,16 +539,19 @@ fn descriptor_permissions(
     let owner_token = Token {
         user: owner,
         groups: vec![(everyone.clone(), SE_GROUP_ENABLED)],
+        mandatory_policy: crate::access_check::TOKEN_MANDATORY_POLICY_OFF,
         privileges: Privileges::default(),
     };
     let group_token = Token {
         user: group,
         groups: vec![(everyone.clone(), SE_GROUP_ENABLED)],
+        mandatory_policy: crate::access_check::TOKEN_MANDATORY_POLICY_OFF,
         privileges: Privileges::default(),
     };
     let other_token = Token {
         user: everyone.clone(),
         groups: Vec::new(),
+        mandatory_policy: crate::access_check::TOKEN_MANDATORY_POLICY_OFF,
         privileges: Privileges::default(),
     };
     let mut perms = 0u16;

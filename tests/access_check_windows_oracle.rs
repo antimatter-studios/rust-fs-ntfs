@@ -6,7 +6,8 @@
 #![cfg(windows)]
 
 use fs_ntfs::access_check::{
-    access_check, explain, Decision, GenericMapping, Privileges, RightExplanation, Source, Token,
+    access_check, created_descriptor, explain, Decision, GenericMapping, NewObject, Privileges,
+    RightExplanation, Source, Token,
 };
 use fs_ntfs::descriptor_edit::{authorize, required_access, AuthorizeError, Edit};
 use fs_ntfs::security_descriptor::SecurityDescriptor;
@@ -68,6 +69,7 @@ extern "system" {
         acl: *mut c_void,
         defaulted: i32,
     ) -> i32;
+    fn IsValidSecurityDescriptor(sd: *const c_void) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -91,7 +93,10 @@ struct SidAndAttributes {
 const TOKEN_USER: u32 = 1;
 const TOKEN_GROUPS: u32 = 2;
 const TOKEN_PRIVILEGES: u32 = 3;
+const TOKEN_INTEGRITY_LEVEL: u32 = 25;
+const TOKEN_MANDATORY_POLICY: u32 = 18;
 const SE_PRIVILEGE_ENABLED: u32 = 0x2;
+const SE_GROUP_INTEGRITY: u32 = 0x0000_0020;
 
 unsafe fn token_info(token: *mut c_void, class: u32) -> Vec<u64> {
     let mut len = 0u32;
@@ -141,12 +146,19 @@ unsafe fn explicit_token(token: *mut c_void) -> (Token, String) {
     let groups_buf = token_info(token, TOKEN_GROUPS);
     let count = *(groups_buf.as_ptr() as *const u32) as usize;
     let entries = (groups_buf.as_ptr() as *const u8).add(8) as *const SidAndAttributes;
-    let groups = (0..count)
+    let mut groups: Vec<(Vec<u8>, u32)> = (0..count)
         .map(|i| {
             let entry = &*entries.add(i);
             (sid_bytes(entry.sid), entry.attributes)
         })
         .collect();
+    // TOKEN_INTEGRITY_LEVEL is a SID_AND_ATTRIBUTES; the token's integrity SID is
+    // not in TOKEN_GROUPS, so carry it the way an explicit token does.
+    let integrity_buf = token_info(token, TOKEN_INTEGRITY_LEVEL);
+    let integrity_sid = *(integrity_buf.as_ptr() as *const *const c_void);
+    groups.push((sid_bytes(integrity_sid), SE_GROUP_INTEGRITY));
+    let policy_buf = token_info(token, TOKEN_MANDATORY_POLICY);
+    let mandatory_policy = *(policy_buf.as_ptr() as *const u32);
     // TOKEN_PRIVILEGES: DWORD count, then LUID_AND_ATTRIBUTES[count] (12 bytes, packed at 4).
     let privileges_buf = token_info(token, TOKEN_PRIVILEGES);
     let base = privileges_buf.as_ptr() as *const u8;
@@ -169,6 +181,7 @@ unsafe fn explicit_token(token: *mut c_void) -> (Token, String) {
         Token {
             user: sid_bytes(user_sid),
             groups,
+            mandatory_policy,
             privileges,
         },
         sid_string(user_sid),
@@ -399,6 +412,112 @@ fn edits_are_authorized_exactly_when_windows_grants_their_rights() {
     }
 }
 
+/// An edited descriptor written to a volume through `$Secure` and read back
+/// after the volume is closed and reopened is valid to Windows, and Windows'
+/// AccessCheck on the reopened bytes decides as this crate does (#1586,
+/// ACCESS-04). The inserted deny ACE refuses write data to the supplied token.
+#[test]
+fn an_edited_descriptors_volume_write_survives_close_reopen_and_windows_agrees() {
+    use fs_ntfs::block_io::{BlockIo, PathIo};
+    use fs_ntfs::descriptor_edit::{authorize, plan_io, write_io, Edit, ACCESS_DENIED};
+    use fs_ntfs::mkfs::format_filesystem;
+    use fs_ntfs::{read, sds, write};
+    use std::fs::File;
+    use std::path::Path;
+
+    const VOLUME_SIZE: u64 = 16 * 1024 * 1024;
+    let img = crate::common::temp_image_path("edited_volume");
+    let file = File::create(&img).expect("create image");
+    file.set_len(VOLUME_SIZE).expect("size image");
+    drop(file);
+    let mut io = PathIo::open_rw(Path::new(&img)).expect("open volume");
+    format_filesystem(&mut io, VOLUME_SIZE, 4096, 1024, None, Some(1)).expect("format volume");
+    write::create_file_io(&mut io, "/", "f").expect("create /f");
+    write::write_at_io(&mut io, "/f", 0, b"kept").expect("write /f");
+    let original = sds::file_descriptor_io(&mut io, "/f").expect("read /f descriptor");
+    let before = SecurityDescriptor::parse(&original).expect("parse original");
+    let owner = before
+        .owner
+        .expect("canonical descriptor has an owner")
+        .as_bytes()
+        .to_vec();
+    let everyone = vec![1u8, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+    let system = vec![1u8, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+    let edits = [
+        Edit::InsertDaclAce {
+            index: 0,
+            ace_type: ACCESS_DENIED,
+            flags: 0,
+            mask: 0x2,
+            sid: everyone,
+        },
+        Edit::SetDaclProtected(true),
+        Edit::SetGroup(system),
+    ];
+    let supplied = Token {
+        user: owner,
+        groups: Vec::new(),
+        mandatory_policy: 0,
+        privileges: Privileges {
+            security: false,
+            take_ownership: true,
+        },
+    };
+    assert_eq!(authorize(&before, &edits, &supplied), Ok(()));
+    let plan = plan_io(&mut io, "/f", &edits).expect("plan edit");
+    let id = write_io(&mut io, "/f", &plan).expect("write edited descriptor");
+    <PathIo as BlockIo>::sync(&mut io).expect("sync volume");
+    drop(io);
+
+    let mut io = PathIo::open_ro(Path::new(&img)).expect("reopen volume");
+    let reopened = sds::file_descriptor_io(&mut io, "/f").expect("read reopened descriptor");
+    assert_eq!(reopened, plan.after(), "the reopened bytes are the preview");
+    assert_eq!(
+        write::read_security_id_io(&mut io, "/f").expect("read reopened security id"),
+        Some(id)
+    );
+    let record = read::resolve_path(&mut io, "/f").expect("resolve /f");
+    assert_eq!(
+        read::read_attribute_value(&mut io, record, fs_ntfs::attr_io::AttrType::Data, None)
+            .expect("read /f data"),
+        b"kept"
+    );
+
+    unsafe {
+        let bytes = reopened.as_ptr().cast::<c_void>();
+        assert_ne!(
+            IsValidSecurityDescriptor(bytes),
+            0,
+            "Windows refuses the reopened descriptor"
+        );
+        let mut process = ptr::null_mut();
+        assert_ne!(
+            OpenProcessToken(GetCurrentProcess(), 0x0002 | 0x0008, &mut process),
+            0
+        );
+        let mut token = ptr::null_mut();
+        assert_ne!(DuplicateToken(process, 2, &mut token), 0);
+        CloseHandle(process);
+        let (ours, _) = explicit_token(token);
+        let parsed = SecurityDescriptor::parse(&reopened).expect("parse reopened descriptor");
+        for asked in [0x2u32, 0x1, 0x3] {
+            let windows = windows_access(bytes, token, asked);
+            let decided = access_check(&parsed, &ours, asked, &GenericMapping::FILE)
+                .expect("reopened AccessCheck");
+            assert_eq!(
+                decided, windows,
+                "reopened descriptor decides {asked:#x} differently from Windows"
+            );
+            if asked == 0x2 {
+                assert!(!windows.allowed, "the inserted deny ACE refuses write data");
+            }
+        }
+        CloseHandle(token);
+    }
+    drop(io);
+    std::fs::remove_file(&img).expect("remove image");
+}
+
 /// What Windows grants with `MAXIMUM_ALLOWED` against `sd`'s owner and group
 /// and a DACL Windows builds itself: the first `keep` ACEs of `sd`'s DACL,
 /// copied with GetAce/AddAce, then (when `allow_all`) an ACE allowing every
@@ -492,6 +611,13 @@ unsafe fn windows_confirms(
         Source::Unmatched => {
             if !has(granted_with_prefix(sd, token, aces, true)) {
                 return Err(format!("{r:#x}: a deny refuses it, yet none was named"));
+            }
+        }
+        Source::MandatoryLabel { .. } => {
+            if !has(granted_with_prefix(sd, token, 0, false)) {
+                return Err(format!(
+                    "{r:#x}: a mandatory label refuses it, yet the DACL grants it"
+                ));
             }
         }
         Source::Owner | Source::TakeOwnershipPrivilege | Source::SecurityPrivilege => {
@@ -609,9 +735,214 @@ fn explained_rights_name_the_entry_windows_decides_them_by() {
     }
 }
 
+fn token_integrity_rid(token: &Token) -> u32 {
+    token
+        .groups
+        .iter()
+        .find_map(|(sid, _)| {
+            (sid.len() == 12 && sid[2..8] == [0, 0, 0, 0, 0, 16])
+                .then(|| u32::from_le_bytes([sid[8], sid[9], sid[10], sid[11]]))
+        })
+        .expect("explicit token carries its integrity level SID")
+}
+
+/// Mandatory integrity labels and inherit-only labels on descriptors Windows
+/// authors from SDDL decide exactly as `access_check` does.
+#[test]
+fn labelled_descriptors_match_windows_access_check() {
+    unsafe {
+        let mut process = ptr::null_mut();
+        assert_ne!(
+            OpenProcessToken(GetCurrentProcess(), 0x0002 | 0x0008, &mut process),
+            0
+        );
+        let mut token = ptr::null_mut();
+        assert_ne!(DuplicateToken(process, 2, &mut token), 0);
+        CloseHandle(process);
+        let (ours, me) = explicit_token(token);
+        let rid = token_integrity_rid(&ours);
+        let high = format!("S-1-16-{}", rid + 0x1000);
+        let low = format!("S-1-16-{}", rid.saturating_sub(0x1000));
+        let other = "S-1-5-21-1586-3-3-1001";
+        let descriptors = [
+            format!("O:{other}G:SYD:(A;;0x27;;;WD)"),
+            format!("O:{other}G:SYD:(A;;0x27;;;WD)S:(ML;;NW;;;S-1-16-{rid})"),
+            format!("O:{other}G:SYD:(A;;0x27;;;WD)S:(ML;;NW;;;{low})"),
+            format!("O:{other}G:SYD:(A;;0x27;;;WD)S:(ML;;NW;;;{high})"),
+            format!("O:{other}G:SYD:(A;;0x27;;;WD)S:(ML;;NR;;;{high})"),
+            format!("O:{other}G:SYD:(A;;0x27;;;WD)S:(ML;;NX;;;{high})"),
+            format!("O:{other}G:SYD:NO_ACCESS_CONTROLS:(ML;;NW;;;{high})"),
+            format!("O:{other}G:SYD:(A;;0x27;;;WD)S:(ML;IO;NW;;;{high})"),
+            format!("O:{other}G:SYD:(D;;0x2;;;WD)(A;;0x27;;;WD)S:(ML;;NW;;;{high})"),
+            format!("O:{me}G:SYD:(A;;0x20000;;;OW)(A;;0x27;;;WD)S:(ML;;NR;;;{high})"),
+        ];
+        let desired = [0x1u32, 0x2, 0x3, 0x4, 0x20, 0x0200_0000];
+        let (mut compared, mut allowed, mut denied) = (0, 0, 0);
+        for (i, sddl) in descriptors.iter().enumerate() {
+            let text = wide(sddl);
+            let mut sd = ptr::null_mut();
+            let mut size = 0u32;
+            assert_ne!(
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    text.as_ptr(),
+                    1,
+                    &mut sd,
+                    &mut size
+                ),
+                0,
+                "Windows SDDL {sddl}: {}",
+                std::io::Error::last_os_error()
+            );
+            let bytes = std::slice::from_raw_parts(sd.cast::<u8>(), size as usize);
+            let parsed = SecurityDescriptor::parse(bytes).expect("Windows-made descriptor parses");
+            for &want in &desired {
+                let windows = windows_access(sd, token, want);
+                let decided = access_check(&parsed, &ours, want, &GenericMapping::FILE)
+                    .unwrap_or_else(|e| panic!("{sddl} desired {want:#x}: {e}"));
+                assert_eq!(decided, windows, "{sddl} desired {want:#x}");
+                if i == 3 && want == 0x2 {
+                    assert!(!windows.allowed, "the high label refuses write up");
+                }
+                if i == 0 && want == 0x3 {
+                    assert!(windows.allowed, "an unlabelled object is medium");
+                }
+                if windows.allowed {
+                    allowed += 1;
+                } else {
+                    denied += 1;
+                }
+                compared += 1;
+            }
+            LocalFree(sd);
+        }
+        assert!(
+            allowed > 0 && denied > 0,
+            "allowed {allowed}, denied {denied}"
+        );
+        assert_eq!(compared, descriptors.len() * desired.len());
+        println!();
+        println!("labelled access decisions compared with Windows: {compared}");
+        CloseHandle(token);
+    }
+}
+
+/// A descriptor derived from a parent's inheritable ACEs is accepted by
+/// Windows and decided by Windows' AccessCheckByType as `access_check` decides
+/// it; Windows-authored inherited ACEs (ID, inherit-only) are graded too.
+#[test]
+fn inherited_descriptors_match_windows_access_check() {
+    unsafe {
+        let mut process = ptr::null_mut();
+        assert_ne!(
+            OpenProcessToken(GetCurrentProcess(), 0x0002 | 0x0008, &mut process),
+            0
+        );
+        let mut token = ptr::null_mut();
+        assert_ne!(DuplicateToken(process, 2, &mut token), 0);
+        CloseHandle(process);
+        let (ours, _me) = explicit_token(token);
+        let rid = token_integrity_rid(&ours);
+        let high = format!("S-1-16-{}", rid + 0x1000);
+        let other = "S-1-5-21-1586-3-3-1001";
+        let sy = vec![1u8, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+        let parents = [
+            format!("O:{other}G:SYD:(D;OI;0x2;;;WD)(A;OICI;GR;;;WD)(A;CI;0x4;;;SY)(A;IO;0x8;;;WD)"),
+            format!("O:{other}G:SYD:(A;OICI;FR;;;CO)(A;OICI;GW;;;WD)(D;CI;0x1;;;WD)"),
+        ];
+        let mut descriptors = Vec::new();
+        for sddl in &parents {
+            let text = wide(sddl);
+            let mut sd = ptr::null_mut();
+            let mut size = 0u32;
+            assert_ne!(
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    text.as_ptr(),
+                    1,
+                    &mut sd,
+                    &mut size
+                ),
+                0,
+                "Windows SDDL {sddl}: {}",
+                std::io::Error::last_os_error()
+            );
+            let bytes = std::slice::from_raw_parts(sd.cast::<u8>(), size as usize);
+            let parent = SecurityDescriptor::parse(bytes).expect("parent parses");
+            for object in [NewObject::File, NewObject::Directory] {
+                let bytes = created_descriptor(
+                    &parent,
+                    None,
+                    object,
+                    &ours.user,
+                    &sy,
+                    &GenericMapping::FILE,
+                )
+                .unwrap_or_else(|e| panic!("{sddl} {object:?}: {e}"));
+                descriptors.push((format!("{sddl} {object:?}"), bytes));
+            }
+            LocalFree(sd);
+        }
+        for sddl in [
+            format!(
+                "O:{other}G:SYD:AI(D;ID;0x2;;;WD)(A;ID;0x1;;;WD)(A;IDIO;0x4;;;WD)(A;ID;0x8;;;WD)"
+            ),
+            format!("O:{other}G:SYD:AI(A;ID;0x27;;;WD)S:(ML;;NW;;;{high})"),
+        ] {
+            let text = wide(&sddl);
+            let mut sd = ptr::null_mut();
+            let mut size = 0u32;
+            assert_ne!(
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    text.as_ptr(),
+                    1,
+                    &mut sd,
+                    &mut size
+                ),
+                0,
+                "Windows SDDL {sddl}: {}",
+                std::io::Error::last_os_error()
+            );
+            let bytes = std::slice::from_raw_parts(sd.cast::<u8>(), size as usize).to_vec();
+            LocalFree(sd);
+            descriptors.push((sddl, bytes));
+        }
+        let desired = [0x1u32, 0x2, 0x4, 0x8, 0x20, 0x3, 0x100, 0x0200_0000];
+        let (mut compared, mut allowed, mut denied) = (0, 0, 0);
+        for (sddl, bytes) in &descriptors {
+            let pointer = bytes.as_ptr().cast::<c_void>();
+            assert_ne!(
+                IsValidSecurityDescriptor(pointer),
+                0,
+                "Windows refuses {sddl}"
+            );
+            let parsed = SecurityDescriptor::parse(bytes).expect("descriptor parses");
+            for &want in &desired {
+                let windows = windows_access(pointer, token, want);
+                let decided = access_check(&parsed, &ours, want, &GenericMapping::FILE)
+                    .unwrap_or_else(|e| panic!("{sddl} desired {want:#x}: {e}"));
+                assert_eq!(decided, windows, "{sddl} desired {want:#x}");
+                if windows.allowed {
+                    allowed += 1;
+                } else {
+                    denied += 1;
+                }
+                compared += 1;
+            }
+        }
+        assert!(
+            allowed > 0 && denied > 0,
+            "allowed {allowed}, denied {denied}"
+        );
+        assert_eq!(compared, descriptors.len() * desired.len());
+        println!();
+        println!("inherited access decisions compared with Windows: {compared}");
+        CloseHandle(token);
+    }
+}
+
 fn source_index(source: Source) -> u16 {
     match source {
         Source::Allow { ace_index } | Source::Deny { ace_index } => ace_index,
+        Source::MandatoryLabel { ace_index } => ace_index,
         _ => 0,
     }
 }

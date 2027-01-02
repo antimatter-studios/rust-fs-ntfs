@@ -1408,10 +1408,11 @@ pub enum CheckFinding {
     /// On a volume tracking quotas, the file whose base record is `record`
     /// is `charged` in its `$STANDARD_INFORMATION`, but its allocation is
     /// `due`: its record plus each non-resident `$DATA` stream's allocated
-    /// size, what this crate's recharge charges it (#861). Directories,
-    /// files with an `$ATTRIBUTE_LIST`, and sparse or compressed streams
-    /// are not compared: what Windows charges them is still being measured
-    /// (#1089, #1093, #1098).
+    /// size, what this crate's recharge charges it (#861). Directories and
+    /// compressed streams are not compared: what Windows charges them is
+    /// still being measured (#1098). A listed file is compared through its
+    /// list and a sparse stream as its allocation, as Windows charges it
+    /// (#1093; `win-format-win-quota-mac-sparse-win-chkdsk`).
     QuotaChargeDrift { record: u64, charged: u64, due: u64 },
     /// The hard-link count in this base record's header is `links`, and
     /// the record holds `names` `$FILE_NAME` attributes a link counts: every
@@ -1566,7 +1567,7 @@ pub fn check_io<T: FsckIo>(io: &mut T) -> Result<CheckReport, Error> {
                     crate::write::quota_charge_of(&rec).filter(|&(o, _)| o != 0)
                 {
                     *charged.entry(owner).or_default() += charge;
-                    if let Some(due) = quota_charge_compared(&rec, record_size) {
+                    if let Some(due) = quota_charge_compared(io, record, &rec, record_size)? {
                         if charge != 0 && charge != due {
                             charge_drift.push(CheckFinding::QuotaChargeDrift {
                                 record,
@@ -1968,30 +1969,64 @@ fn check_quota_usage<T: FsckIo>(
 }
 
 /// What the file whose base record is `record` is due to be charged, as
-/// this crate's recharge works it out ([`crate::write::quota_charge_due`]),
+/// this crate's recharge works it out ([`crate::write::quota_charge_due_io`]),
 /// or `None` when its charge is not compared: an extension record, which
-/// carries no charge of its own; a directory; a file with an
-/// `$ATTRIBUTE_LIST` (what Windows charges for extension records is
-/// #1093); and one with a sparse (#1089) or compressed (#1098) `$DATA`
-/// stream, whose charges Windows has not been measured making yet.
-fn quota_charge_compared(record: &[u8], record_size: u64) -> Option<u64> {
-    const SPARSE_OR_COMPRESSED: u16 = 0x8000 | 0x00FF;
+/// carries no charge of its own; a directory; and one with a compressed
+/// `$DATA` stream, whose charge Windows has not been measured making yet
+/// (#1098). A sparse stream is compared as its allocation, as Windows
+/// charges it. A file whose `$ATTRIBUTE_LIST` keeps a stream or an
+/// extension record elsewhere is compared through the list, as recharging
+/// it is.
+fn quota_charge_compared<T: FsckIo>(
+    io: &mut T,
+    record_number: u64,
+    record: &[u8],
+    record_size: u64,
+) -> Result<Option<u64>, Error> {
+    const COMPRESSED: u16 = 0x00FF;
     const ATTR_FLAGS: usize = 0x0C;
-    let base = record.get(REC_BASE_REFERENCE..REC_BASE_REFERENCE + 8)?;
+    let Some(base) = record.get(REC_BASE_REFERENCE..REC_BASE_REFERENCE + 8) else {
+        return Ok(None);
+    };
     if base != [0; 8]
         || crate::mft_io::record_flags(record) & crate::mft_io::MFT_FLAG_DIRECTORY != 0
-        || crate::attr_io::find_attribute(record, AttrType::AttributeList, None).is_some()
     {
-        return None;
+        return Ok(None);
     }
-    let plain = crate::attr_io::iter_attributes(record)
-        .filter(|a| a.type_code == AttrType::Data as u32)
-        .all(|a| {
-            record
-                .get(a.attr_offset + ATTR_FLAGS..a.attr_offset + ATTR_FLAGS + 2)
-                .is_some_and(|f| u16::from_le_bytes([f[0], f[1]]) & SPARSE_OR_COMPRESSED == 0)
-        });
-    plain.then(|| crate::write::quota_charge_due(record, record_size))
+    let plain = |rec: &[u8]| {
+        crate::attr_io::iter_attributes(rec)
+            .filter(|a| a.type_code == AttrType::Data as u32)
+            .all(|a| {
+                rec.get(a.attr_offset + ATTR_FLAGS..a.attr_offset + ATTR_FLAGS + 2)
+                    .is_some_and(|f| u16::from_le_bytes([f[0], f[1]]) & COMPRESSED == 0)
+            })
+    };
+    if !plain(record)
+        || crate::attr_io::find_attribute(record, AttrType::AttributeList, None).is_none()
+    {
+        return Ok(plain(record).then(|| crate::write::quota_charge_due(record, record_size)));
+    }
+    let list = crate::read::read_attribute_value(io, record_number, AttrType::AttributeList, None)?;
+    let mut holders: Vec<u64> = crate::read::parse_attribute_list(&list)?
+        .into_iter()
+        .filter(|e| e.type_code == AttrType::Data as u32 && e.starting_vcn == 0)
+        .map(|e| e.record_number)
+        .filter(|&n| n != record_number)
+        .collect();
+    holders.sort_unstable();
+    holders.dedup();
+    for n in holders {
+        let (_, extension) = crate::mft_io::read_mft_record_io(io, n)?;
+        if !plain(&extension) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(crate::write::quota_charge_due_io(
+        io,
+        record_number,
+        record,
+        record_size,
+    )?))
 }
 
 /// The records `$MFTMirr` holds, as stored: as many as its data declares,
