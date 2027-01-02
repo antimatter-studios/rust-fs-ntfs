@@ -12270,6 +12270,76 @@ mod tests {
     }
 
     #[test]
+    fn new_special_files_mask_their_inherited_posix_acl_by_their_mode() {
+        use crate::unix_metadata::{
+            decode_posix_acl, encode_posix_acl, inherit_posix_acl, PosixAclEntry, SpecialKind,
+            ACL_GROUP, ACL_GROUP_OBJ, ACL_MASK, ACL_OTHER, ACL_USER, ACL_USER_OBJ,
+            POSIX_ACL_ACCESS, POSIX_ACL_DEFAULT, POSIX_ACL_UNDEFINED_ID,
+        };
+        let mut dev = fresh_vol();
+        mkdir_io(&mut dev, "/", "d").unwrap();
+        let default = vec![
+            PosixAclEntry {
+                tag: ACL_USER_OBJ,
+                perm: 7,
+                id: POSIX_ACL_UNDEFINED_ID,
+            },
+            PosixAclEntry {
+                tag: ACL_USER,
+                perm: 6,
+                id: 1000,
+            },
+            PosixAclEntry {
+                tag: ACL_GROUP_OBJ,
+                perm: 5,
+                id: POSIX_ACL_UNDEFINED_ID,
+            },
+            PosixAclEntry {
+                tag: ACL_GROUP,
+                perm: 4,
+                id: 100,
+            },
+            PosixAclEntry {
+                tag: ACL_MASK,
+                perm: 7,
+                id: POSIX_ACL_UNDEFINED_ID,
+            },
+            PosixAclEntry {
+                tag: ACL_OTHER,
+                perm: 4,
+                id: POSIX_ACL_UNDEFINED_ID,
+            },
+        ];
+        write_ea_io(
+            &mut dev,
+            "/d",
+            POSIX_ACL_DEFAULT,
+            &encode_posix_acl(&default).unwrap(),
+            0,
+        )
+        .unwrap();
+
+        create_special_io(&mut dev, "/d", "fifo", SpecialKind::Fifo, 0, 0, 0o640).unwrap();
+        let stored = list_eas_io(&mut dev, "/d/fifo")
+            .unwrap()
+            .into_iter()
+            .find(|ea| ea.name.eq_ignore_ascii_case(POSIX_ACL_ACCESS))
+            .map(|ea| decode_posix_acl(&ea.value).expect("stored ACL decodes"));
+        assert_eq!(
+            stored,
+            Some(inherit_posix_acl(&default, 0o640).unwrap()),
+            "a new special file masks its inherited ACL by its requested mode"
+        );
+        assert!(
+            !list_eas_io(&mut dev, "/d/fifo")
+                .unwrap()
+                .iter()
+                .any(|ea| ea.name.eq_ignore_ascii_case(POSIX_ACL_DEFAULT)),
+            "a special file keeps no default ACL of its own"
+        );
+    }
+
+    #[test]
     fn creation_refuses_an_undefined_parent_security_id_without_writing() {
         let mut dev = fresh_vol();
         update_mft_record_io(&mut dev, 5, |record| {
