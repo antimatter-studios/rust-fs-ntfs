@@ -247,6 +247,12 @@ pub fn write_io<T: BlockIo + ?Sized>(
     let old_owner = old_identity.as_ref().and_then(|(owner, _)| owner.clone());
     let new_owner = new_identity.as_ref().and_then(|(owner, _)| owner.clone());
     let ownership_changed = old_identity != new_identity;
+    if ownership_changed {
+        // The set-ID strip parses the file's WSL attributes; refuse malformed
+        // ones before adding a descriptor to `$Secure`, so a refusal leaves
+        // the volume unchanged.
+        crate::write::read_unix_metadata_io(io, file_path).map_err(VolumeEditError::Io)?;
+    }
     let quota_change = match &new_owner {
         Some(new) if old_owner.as_deref() != Some(new.as_slice()) => {
             crate::write::plan_quota_owner_change_io(io, file_path, new)
