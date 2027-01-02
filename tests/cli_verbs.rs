@@ -91,6 +91,7 @@ fn every_verb_documents_itself_on_stdout() {
         "times",
         "security-id",
         "security-edit",
+        "special",
     ] {
         let out = run(&[verb, "--help"]);
         assert_eq!(code(&out), 0, "`{verb} --help` exit status");
@@ -364,6 +365,101 @@ fn security_edit_plans_and_writes_an_edited_descriptor_through_secure() {
         code(&run(&["security-edit", &img, "/f.txt"])),
         2,
         "no edit is a usage error"
+    );
+}
+
+/// `special` creates a FIFO, socket, character device, block device and a
+/// whiteout, each with its WSL reparse tag, `$LXMOD` and (for a device) its
+/// 4-byte `$LXDEV`: what the Windows matrix drives so chkdsk can grade a
+/// volume holding all four kinds and a whiteout (#1196, ACCESS-11).
+#[test]
+fn special_creates_each_wsl_special_file_and_whiteout() {
+    use fs_ntfs::record_build::reparse_tag::{AF_UNIX, LX_BLK, LX_CHR, LX_FIFO};
+    use fs_ntfs::unix_metadata::{S_IFBLK, S_IFCHR, S_IFIFO, S_IFSOCK};
+    use fs_ntfs::write::{read_lxdev, read_reparse_point, read_unix_metadata};
+    let img = volume("special");
+    let image = Path::new(&img);
+    type Case<'a> = (&'a [&'a str], u32, u32, Option<(u32, u32)>);
+    let cases: [Case; 5] = [
+        (
+            &["fifo", "fifo", "--mode", "0640"],
+            LX_FIFO,
+            S_IFIFO | 0o640,
+            None,
+        ),
+        (
+            &["socket", "socket", "--mode", "0660"],
+            AF_UNIX,
+            S_IFSOCK | 0o660,
+            None,
+        ),
+        (
+            &[
+                "char-device",
+                "character",
+                "--mode",
+                "0600",
+                "--major",
+                "1",
+                "--minor",
+                "3",
+            ],
+            LX_CHR,
+            S_IFCHR | 0o600,
+            Some((1, 3)),
+        ),
+        (
+            &[
+                "block-device",
+                "block",
+                "--mode",
+                "0660",
+                "--major",
+                "8",
+                "--minor",
+                "1",
+            ],
+            LX_BLK,
+            S_IFBLK | 0o660,
+            Some((8, 1)),
+        ),
+        (&["whiteout", "whiteout"], LX_CHR, S_IFCHR, Some((0, 0))),
+    ];
+    for (args, tag, mode, device) in cases {
+        let mut call = vec!["special", &img, "/"];
+        call.extend_from_slice(args);
+        let out = run(&call);
+        assert_eq!(code(&out), 0, "{call:?}: {}", stderr(&out));
+        let path = format!("/{}", args[0]);
+        let point = read_reparse_point(image, &path)
+            .expect("read the reparse point")
+            .unwrap_or_else(|| panic!("{path} has a WSL reparse point"));
+        assert_eq!(point.reparse_tag, tag, "reparse tag of {path}");
+        assert!(point.data.is_empty(), "the reparse data of {path} is empty");
+        assert_eq!(
+            read_unix_metadata(image, &path)
+                .expect("read metadata")
+                .mode,
+            Some(mode),
+            "explicit mode of {path}"
+        );
+        assert_eq!(
+            read_lxdev(image, &path).expect("read device number"),
+            device,
+            "device number of {path}"
+        );
+    }
+    assert_eq!(
+        code(&run(&["special", &img, "/", "bad", "not-a-kind"])),
+        2,
+        "an unknown kind is a usage error"
+    );
+    assert_eq!(
+        code(&run(&[
+            "special", &img, "/", "bad-mode", "fifo", "--mode", "09"
+        ])),
+        2,
+        "a mode that is not octal is a usage error"
     );
 }
 
