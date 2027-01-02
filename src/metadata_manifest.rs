@@ -1,22 +1,22 @@
 //! Versioned, checksummed WSL metadata manifests (#603, ACCESS-11).
 //!
 //! A manifest snapshots supported WSL metadata (`$LXUID`, `$LXGID`,
-//! `$LXMOD` on regular files and directories) bound to the volume serial
-//! number and to the identity of each object: its sequence-bearing MFT file
-//! reference and its creation time. Restore matches that identity, never a
-//! pathname, and writes only fields that are missing, leaving deliberate
-//! updates, unrelated EAs, reparse tags and native security descriptors as
-//! they are. Prune drops entries whose record is deleted or reused, so a
-//! restored manifest never applies a stale entry to a new object. Nothing
-//! restores automatically on mount.
+//! `$LXMOD` and, for devices, `$LXDEV`) on regular files, directories and
+//! reparse points, bound to the volume serial number and to the identity of
+//! each object: its sequence-bearing MFT file reference, its creation time
+//! and, for a WSL special file, the reparse tag that names its kind. Restore
+//! matches that identity, never a pathname, and writes only fields that are
+//! missing, leaving deliberate updates, unrelated EAs, reparse tags and
+//! native security descriptors as they are. Prune drops entries whose record
+//! is deleted or reused, so a restored manifest never applies a stale entry
+//! to a new object. Nothing restores automatically on mount.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
-use crate::attr_io::AttrType;
 use crate::block_io::{BlockIo, PathIo};
 use crate::error::Error;
-use crate::unix_metadata::UnixMetadata;
+use crate::unix_metadata::{SpecialKind, UnixMetadata};
 
 /// The manifest format version this module writes and reads.
 pub const MANIFEST_VERSION: u32 = 1;
@@ -27,7 +27,38 @@ const CHECKSUM_LEN: usize = 32;
 const MASK_UID: u8 = 0x01;
 const MASK_GID: u8 = 0x02;
 const MASK_MODE: u8 = 0x04;
-const MASK_ALL: u8 = MASK_UID | MASK_GID | MASK_MODE;
+const MASK_SPECIAL: u8 = 0x08;
+const MASK_DEVICE: u8 = 0x10;
+const MASK_ALL: u8 = MASK_UID | MASK_GID | MASK_MODE | MASK_SPECIAL | MASK_DEVICE;
+
+fn kind_code(kind: SpecialKind) -> u8 {
+    match kind {
+        SpecialKind::Fifo => 0,
+        SpecialKind::Socket => 1,
+        SpecialKind::CharacterDevice => 2,
+        SpecialKind::BlockDevice => 3,
+    }
+}
+
+fn kind_from_code(code: u8) -> Option<SpecialKind> {
+    match code {
+        0 => Some(SpecialKind::Fifo),
+        1 => Some(SpecialKind::Socket),
+        2 => Some(SpecialKind::CharacterDevice),
+        3 => Some(SpecialKind::BlockDevice),
+        _ => None,
+    }
+}
+
+fn find_lxdev(eas: &[crate::ea_io::Ea]) -> Result<Option<(u32, u32)>, Error> {
+    match eas
+        .iter()
+        .find(|ea| ea.name.eq_ignore_ascii_case(crate::unix_metadata::LXDEV))
+    {
+        Some(ea) => crate::unix_metadata::decode_lxdev(&ea.value).map(Some),
+        None => Ok(None),
+    }
+}
 
 /// A snapshot of one object's supported WSL metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +70,10 @@ pub struct ManifestEntry {
     pub creation_time: u64,
     /// The owned fields; unset fields were absent at snapshot time.
     pub metadata: UnixMetadata,
+    /// The WSL special-file kind whose reparse tag the object carried, if any.
+    pub special_kind: Option<SpecialKind>,
+    /// The object's `$LXDEV` device number, for a character or block device.
+    pub device: Option<(u32, u32)>,
 }
 
 /// A versioned manifest bound to one volume serial number.
@@ -124,29 +159,53 @@ fn walk<T: BlockIo + ?Sized>(
             )));
         }
         let is_dir = crate::mft_io::record_flags(&record) & crate::mft_io::MFT_FLAG_DIRECTORY != 0;
-        let reparse =
-            crate::read::read_attribute_value_if_present(io, rec, AttrType::ReparsePoint, None)?
-                .is_some();
-        if !reparse {
-            let stat = crate::read::read_stat(io, rec)?;
-            let metadata =
-                crate::unix_metadata::from_eas(&crate::write::list_eas_record_io(io, rec)?)?;
-            if !metadata.is_empty() {
-                let file_reference = crate::record_build::encode_file_reference(
-                    rec,
-                    crate::mft_io::record_sequence(&record),
-                );
-                out.insert(
-                    file_reference,
-                    ManifestEntry {
-                        file_reference,
-                        creation_time: stat.created_nt,
-                        metadata,
+        let tag = crate::write::read_reparse_tag_record_io(io, rec)?;
+        let eas = crate::write::list_eas_record_io(io, rec)?;
+        let metadata = crate::unix_metadata::from_eas(&eas)?;
+        let (metadata, special_kind, device) = match tag {
+            Some(tag) => match SpecialKind::from_reparse_tag(tag) {
+                Some(kind) => {
+                    let mode = metadata
+                        .mode
+                        .map(|mode| crate::unix_metadata::checked_special_mode(mode, kind))
+                        .transpose()?;
+                    let device = if kind.has_device() {
+                        find_lxdev(&eas)?
+                    } else {
+                        None
+                    };
+                    (UnixMetadata { mode, ..metadata }, Some(kind), device)
+                }
+                None => (
+                    UnixMetadata {
+                        uid: metadata.uid,
+                        gid: metadata.gid,
+                        mode: None,
                     },
-                );
-            }
+                    None,
+                    None,
+                ),
+            },
+            None => (metadata, None, None),
+        };
+        if !metadata.is_empty() || device.is_some() {
+            let stat = crate::read::read_stat(io, rec)?;
+            let file_reference = crate::record_build::encode_file_reference(
+                rec,
+                crate::mft_io::record_sequence(&record),
+            );
+            out.insert(
+                file_reference,
+                ManifestEntry {
+                    file_reference,
+                    creation_time: stat.created_nt,
+                    metadata,
+                    special_kind,
+                    device,
+                },
+            );
         }
-        if is_dir && !reparse && seen_dirs.insert(rec) {
+        if is_dir && tag.is_none() && seen_dirs.insert(rec) {
             walk(io, &path, rec, seen_dirs, out)?;
         }
     }
@@ -182,10 +241,24 @@ pub fn encode(manifest: &Manifest) -> Result<Vec<u8>, Error> {
         if entry.metadata.mode.is_some() {
             mask |= MASK_MODE;
         }
+        if entry.special_kind.is_some() {
+            mask |= MASK_SPECIAL;
+        }
+        if entry.device.is_some() {
+            if !entry.special_kind.is_some_and(|kind| kind.has_device()) {
+                return Err(Error::invalid(
+                    "metadata manifest entry carries a device number without a character or block device kind",
+                ));
+            }
+            mask |= MASK_DEVICE;
+        }
         if mask == 0 {
             return Err(Error::invalid(
-                "metadata manifest entry holds no owner, group or mode",
+                "metadata manifest entry holds no owner, group, mode, kind or device number",
             ));
+        }
+        if let (Some(kind), Some(mode)) = (entry.special_kind, entry.metadata.mode) {
+            crate::unix_metadata::checked_special_mode(mode, kind)?;
         }
         out.extend_from_slice(&entry.file_reference.to_le_bytes());
         out.extend_from_slice(&entry.creation_time.to_le_bytes());
@@ -195,6 +268,13 @@ pub fn encode(manifest: &Manifest) -> Result<Vec<u8>, Error> {
             .flatten()
         {
             out.extend_from_slice(&value.to_le_bytes());
+        }
+        if let Some(kind) = entry.special_kind {
+            out.push(kind_code(kind));
+        }
+        if let Some((major, minor)) = entry.device {
+            out.extend_from_slice(&major.to_le_bytes());
+            out.extend_from_slice(&minor.to_le_bytes());
         }
     }
     let length = (out.len() + CHECKSUM_LEN) as u64;
@@ -286,6 +366,11 @@ pub fn decode(bytes: &[u8]) -> Result<Manifest, Error> {
                 "metadata manifest entry has an unknown or empty field mask",
             ));
         }
+        if mask & !MASK_SPECIAL == 0 {
+            return Err(Error::invalid(
+                "metadata manifest entry names a kind but holds no metadata",
+            ));
+        }
         let uid = if mask & MASK_UID != 0 {
             Some(r.u32().ok_or_else(malformed)?)
         } else {
@@ -301,10 +386,37 @@ pub fn decode(bytes: &[u8]) -> Result<Manifest, Error> {
         } else {
             None
         };
+        let special_kind = if mask & MASK_SPECIAL != 0 {
+            let code = r.u8().ok_or_else(malformed)?;
+            Some(kind_from_code(code).ok_or_else(|| {
+                Error::invalid(format!(
+                    "metadata manifest entry has unknown kind code {code}"
+                ))
+            })?)
+        } else {
+            None
+        };
+        let device = if mask & MASK_DEVICE != 0 {
+            let major = r.u32().ok_or_else(malformed)?;
+            let minor = r.u32().ok_or_else(malformed)?;
+            if !special_kind.is_some_and(|kind| kind.has_device()) {
+                return Err(Error::invalid(
+                    "metadata manifest entry carries a device number without a character or block device kind",
+                ));
+            }
+            Some((major, minor))
+        } else {
+            None
+        };
+        if let (Some(kind), Some(mode)) = (special_kind, mode) {
+            crate::unix_metadata::checked_special_mode(mode, kind)?;
+        }
         entries.push(ManifestEntry {
             file_reference,
             creation_time,
             metadata: UnixMetadata { uid, gid, mode },
+            special_kind,
+            device,
         });
     }
     if r.at != body.len() {
@@ -413,8 +525,27 @@ pub fn restore(image: &Path, manifest: &Manifest) -> Result<RestoreReport, Error
                 )))
             }
         };
-        let current =
-            crate::unix_metadata::from_eas(&crate::write::list_eas_record_io(&mut io, rec)?)?;
+        let tag = crate::write::read_reparse_tag_record_io(&mut io, rec)?;
+        if let Some(kind) = entry.special_kind {
+            if tag != Some(kind.reparse_tag()) {
+                return Err(Error::refused(format!(
+                    "metadata manifest record {rec} is not the {} reparse point it recorded",
+                    kind.name()
+                )));
+            }
+        }
+        let eas = crate::write::list_eas_record_io(&mut io, rec)?;
+        let current = crate::unix_metadata::from_eas(&eas)?;
+        let device_missing = match entry.device {
+            Some((major, minor)) => {
+                if find_lxdev(&eas)?.is_none() {
+                    Some((major, minor))
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
         let missing = UnixMetadata {
             uid: if current.uid.is_none() {
                 entry.metadata.uid
@@ -432,30 +563,43 @@ pub fn restore(image: &Path, manifest: &Manifest) -> Result<RestoreReport, Error
                 None
             },
         };
-        if missing.is_empty() {
+        if missing.is_empty() && device_missing.is_none() {
             report.already_present.push(entry.file_reference);
             continue;
         }
         if let Some(mode) = missing.mode {
-            if crate::read::read_attribute_value_if_present(
-                &mut io,
-                rec,
-                AttrType::ReparsePoint,
-                None,
-            )?
-            .is_some()
-            {
-                return Err(Error::refused(format!(
-                    "metadata manifest record {rec} is a reparse point; its mode belongs with its reparse tag"
-                )));
+            match entry.special_kind {
+                Some(kind) => {
+                    crate::unix_metadata::checked_special_mode(mode, kind)?;
+                }
+                None => {
+                    if tag.is_some() {
+                        return Err(Error::refused(format!(
+                            "metadata manifest record {rec} is a reparse point; its mode belongs with its reparse tag"
+                        )));
+                    }
+                    crate::unix_metadata::checked_mode(mode, is_dir)?;
+                }
             }
-            crate::unix_metadata::checked_mode(mode, is_dir)?;
         }
-        planned.push((entry.file_reference, rec, missing));
+        planned.push((
+            entry.file_reference,
+            rec,
+            missing,
+            entry.special_kind,
+            device_missing,
+        ));
     }
-    for (file_reference, rec, missing) in planned {
+    for (file_reference, rec, missing, special_kind, device) in planned {
         let name = format!("record {rec} ({file_reference:#018x})");
-        crate::write::set_unix_metadata_record_io(&mut io, rec, &missing, &name)?;
+        crate::write::restore_unix_metadata_record_io(
+            &mut io,
+            rec,
+            &missing,
+            special_kind,
+            device,
+            &name,
+        )?;
         report.restored.push(file_reference);
     }
     Ok(report)

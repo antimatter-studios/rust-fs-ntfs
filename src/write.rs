@@ -4331,6 +4331,98 @@ pub(crate) fn set_unix_metadata_record_io<T: BlockIo + ?Sized>(
     })
 }
 
+/// The WSL reparse tag on the record `rec`, read through its
+/// `$ATTRIBUTE_LIST` when it has one, or `None` when it carries no reparse
+/// point.
+pub(crate) fn read_reparse_tag_record_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    rec: u64,
+) -> Result<Option<u32>, Error> {
+    let Some(value) =
+        crate::read::read_attribute_value_if_present(io, rec, AttrType::ReparsePoint, None)?
+    else {
+        return Ok(None);
+    };
+    if value.len() < 8 {
+        return Err(Error::io(format!(
+            "$REPARSE_POINT value too short: {} bytes",
+            value.len()
+        )));
+    }
+    Ok(Some(u32::from_le_bytes(
+        value[..4].try_into().expect("4 bytes"),
+    )))
+}
+
+/// Restore missing WSL metadata to the record `rec` that a manifest already
+/// identified by its sequence-bearing reference and creation time.
+///
+/// A mode on a WSL special file must agree with the kind's reparse tag, and
+/// the record's current reparse tag must still be that kind. A device number
+/// is written only when `device` is set. Only the fields set in `meta` and
+/// `device` are written, leaving deliberate updates alone.
+pub(crate) fn restore_unix_metadata_record_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    rec: u64,
+    meta: &crate::unix_metadata::UnixMetadata,
+    special: Option<crate::unix_metadata::SpecialKind>,
+    device: Option<(u32, u32)>,
+    name: &str,
+) -> Result<(), Error> {
+    if meta.is_empty() && device.is_none() {
+        return Err(Error::invalid(
+            "restore_unix_metadata was given no owner, group, mode or device number",
+        ));
+    }
+    refuse_metafile_io(io, rec, &format!("restore_unix_metadata {name}"))?;
+    let mut meta = *meta;
+    let tag = read_reparse_tag_record_io(io, rec)?;
+    if let Some(kind) = special {
+        if tag != Some(kind.reparse_tag()) {
+            return Err(Error::refused(format!(
+                "{name} is not the {} reparse point the manifest recorded",
+                kind.name()
+            )));
+        }
+    }
+    if let Some(mode) = meta.mode {
+        match special {
+            Some(kind) => {
+                meta.mode = Some(crate::unix_metadata::checked_special_mode(mode, kind)?);
+            }
+            None => {
+                if tag.is_some() {
+                    return Err(Error::refused(format!(
+                        "{name} is a reparse point; its mode must agree with its reparse tag, \
+                         which this crate does not write yet (#1196)"
+                    )));
+                }
+                let is_dir = crate::read::read_stat(io, rec)?.is_dir;
+                meta.mode = Some(crate::unix_metadata::checked_mode(mode, is_dir)?);
+            }
+        }
+    }
+    if device.is_some() && !special.is_some_and(|kind| kind.has_device()) {
+        return Err(Error::refused(format!(
+            "{name} is not a character or block device that can carry $LXDEV"
+        )));
+    }
+    change_eas_io(io, rec, |eas| {
+        crate::unix_metadata::apply(&meta, eas);
+        if let Some((major, minor)) = device {
+            crate::ea_io::upsert(
+                eas,
+                crate::ea_io::Ea {
+                    flags: 0,
+                    name: crate::unix_metadata::LXDEV.to_vec(),
+                    value: crate::unix_metadata::encode_lxdev(major, minor).to_vec(),
+                },
+            );
+        }
+        Ok(())
+    })
+}
+
 /// A file's Linux owner, group and mode, from WSL's `$LXUID`, `$LXGID` and
 /// `$LXMOD`. A field the file does not carry is `None`; a value of the wrong
 /// length is refused by name.

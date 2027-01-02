@@ -86,6 +86,18 @@ impl SpecialKind {
         matches!(self, Self::CharacterDevice | Self::BlockDevice)
     }
 
+    /// The special-file kind a WSL reparse tag names, or `None` for any other
+    /// reparse point (a symbolic link or a non-WSL tag).
+    pub fn from_reparse_tag(tag: u32) -> Option<Self> {
+        match tag {
+            crate::record_build::reparse_tag::LX_FIFO => Some(Self::Fifo),
+            crate::record_build::reparse_tag::AF_UNIX => Some(Self::Socket),
+            crate::record_build::reparse_tag::LX_CHR => Some(Self::CharacterDevice),
+            crate::record_build::reparse_tag::LX_BLK => Some(Self::BlockDevice),
+            _ => None,
+        }
+    }
+
     /// The kind's name as an error or a reader names it.
     pub fn name(self) -> &'static str {
         match self {
