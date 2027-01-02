@@ -1863,3 +1863,104 @@ fn a_malformed_explicit_lxmod_fails_closed_instead_of_falling_back() {
         "the mapped owner's read bit allows the read once the label is valid"
     );
 }
+
+#[test]
+fn configured_resident_contents_writes_enforce_the_explicit_unix_mode_with_the_native_dacl() {
+    let img = volume("resident_write_mode_together");
+    {
+        let mut io = PathIo::open_rw(Path::new(&img)).expect("open");
+        write::set_unix_metadata_io(
+            &mut io,
+            "/file",
+            &UnixMetadata {
+                uid: Some(1000),
+                gid: Some(100),
+                mode: Some(0o100_640),
+            },
+        )
+        .expect("set unix metadata");
+    }
+    let write_ace = ace(
+        0,
+        0,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+        &everyone_sid(),
+    );
+    let sd = descriptor(&descriptor_owner(), &descriptor_group(), &[write_ace]);
+    attach_descriptor(&img, "/file", &sd);
+
+    let mapping = SidMapping::new()
+        .with_user(1000, mapped_user())
+        .with_group(100, mapped_group());
+    let owner = AccessConfig::default()
+        .with_mapping(mapping.clone())
+        .with_token(token_for_user(mapped_user()));
+    let other = AccessConfig::default()
+        .with_mapping(mapping)
+        .with_token(token_for_user(other_user()));
+
+    let fs = Filesystem::mount(&img).unwrap();
+    let contents = |fs: &Filesystem| {
+        let mut buf = vec![0u8; 64];
+        let n = fs.read_file("/file", 0, &mut buf).unwrap();
+        buf.truncate(n);
+        buf
+    };
+    assert_eq!(contents(&fs), b"payload");
+
+    assert_eq!(
+        fs.write_resident_contents_with("/file", b"denied", &other)
+            .unwrap_err()
+            .kind(),
+        Kind::Refused,
+        "the native DACL allows the other class to write, but its mode write bit is 0"
+    );
+    assert_eq!(
+        contents(&fs),
+        b"payload",
+        "a refused configured resident write leaves the file unchanged"
+    );
+
+    fs.write_resident_contents_with("/file", b"owner", &owner)
+        .expect("the mapped owner's write bit and the native DACL both allow the write");
+    assert_eq!(contents(&fs), b"owner");
+
+    write::set_unix_metadata(
+        Path::new(&img),
+        "/file",
+        &UnixMetadata {
+            uid: None,
+            gid: None,
+            mode: Some(0o106_677),
+        },
+    )
+    .expect("set world-writable set-ID mode");
+    fs.write_resident_contents_with("/file", b"world", &other)
+        .expect("when both the mode and the native DACL grant write, the other class may write");
+    assert_eq!(contents(&fs), b"world");
+    assert_eq!(
+        write::read_unix_metadata(Path::new(&img), "/file")
+            .expect("read unix metadata")
+            .mode,
+        Some(0o100_677),
+        "a configured resident write strips set-user-ID and group-executable set-group-ID, as Linux does without CAP_FSETID"
+    );
+
+    let read_only = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(0, 0, FILE_GENERIC_READ, &everyone_sid())],
+    );
+    attach_descriptor(&img, "/file", &read_only);
+    assert_eq!(
+        fs.write_resident_contents_with("/file", b"denied", &owner)
+            .unwrap_err()
+            .kind(),
+        Kind::Refused,
+        "the mode grants write to the owner, but the native DACL does not"
+    );
+    assert_eq!(contents(&fs), b"world");
+    fs.write_resident_contents("/file", b"default")
+        .expect("without a mapping and token the default path enforces no POSIX mode or DACL");
+    assert_eq!(contents(&fs), b"default");
+}

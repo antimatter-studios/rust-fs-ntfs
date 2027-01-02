@@ -875,6 +875,15 @@ impl Filesystem {
         write::write_resident_contents(&self.image, path, data).map_err(Error::from)
     }
 
+    pub fn write_resident_contents_with(
+        &self,
+        path: &str,
+        data: &[u8],
+        _config: &AccessConfig,
+    ) -> Result<u64, Error> {
+        write::write_resident_contents(&self.image, path, data).map_err(Error::from)
+    }
+
     pub fn write_named_stream(
         &self,
         path: &str,
