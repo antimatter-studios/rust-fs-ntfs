@@ -342,14 +342,32 @@ impl Filesystem {
     }
 
     /// Enumerate `path` with an optional authenticated caller token; see
-    /// [`AccessConfig`]. Without configuration this is [`read_dir`].
-    pub fn read_dir_with(
-        &self,
-        path: &str,
-        _config: &AccessConfig,
-    ) -> Result<Vec<DirEntry>, Error> {
+    /// [`AccessConfig`]. Without configuration this is [`read_dir`]. A token
+    /// must satisfy the directory's native DACL for `FILE_LIST_DIRECTORY`;
+    /// with a mapping configured as well, an explicit `$LXMOD` must also
+    /// grant its class the read bit.
+    pub fn read_dir_with(&self, path: &str, config: &AccessConfig) -> Result<Vec<DirEntry>, Error> {
         let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
         let current_rn = read::resolve_path(&mut io, path).map_err(Error::from)?;
+        if let Some(token) = &config.token {
+            crate::posix_mode::check_access_record_io(
+                &mut io,
+                current_rn,
+                token,
+                crate::posix_mode::FILE_READ_DATA,
+            )
+            .map_err(Error::from)?;
+        }
+        if let (Some(mapping), Some(token)) = (&config.mapping, &config.token) {
+            crate::posix_mode::check_unix_permission_record_io(
+                &mut io,
+                current_rn,
+                mapping,
+                token,
+                crate::posix_mode::CLASS_READ,
+            )
+            .map_err(Error::from)?;
+        }
         let parent_rn = if current_rn == read::ROOT_RECORD_NUMBER {
             current_rn
         } else {
@@ -748,13 +766,19 @@ impl Filesystem {
 
     /// Rename `old_path` to a same-length `new_name` with an optional
     /// authenticated caller token; see [`AccessConfig`]. Without
-    /// configuration this is [`rename_same_length`].
+    /// configuration this is [`rename_same_length`]. A token must satisfy the
+    /// entry's native DACL for `DELETE` and the parent directory's native
+    /// DACL for `FILE_ADD_FILE` or `FILE_ADD_SUBDIRECTORY`; with a mapping
+    /// configured as well, the parent's explicit `$LXMOD` must also grant its
+    /// class write and execute.
     pub fn rename_same_length_with(
         &self,
         old_path: &str,
         new_name: &str,
-        _config: &AccessConfig,
+        config: &AccessConfig,
     ) -> Result<(), Error> {
+        let parent = parent_path_of(old_path);
+        self.authorize_rename(old_path, &parent, config)?;
         write::rename_same_length(&self.image, old_path, new_name).map_err(Error::from)
     }
 
