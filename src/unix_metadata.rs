@@ -54,6 +54,48 @@ pub const UNSUPPORTED_POLICY_EAS: [&[u8]; 4] = [
     SECURITY_SELINUX,
 ];
 
+/// Linux's `posix_acl_xattr_header` version.
+pub const POSIX_ACL_VERSION: u32 = 2;
+/// The undefined id Linux stores on an ACL entry that names no user or group.
+pub const POSIX_ACL_UNDEFINED_ID: u32 = 0xFFFF_FFFF;
+/// A POSIX ACL entry tag: the file owner.
+pub const ACL_USER_OBJ: u16 = 0x01;
+/// A POSIX ACL entry tag: one named user.
+pub const ACL_USER: u16 = 0x02;
+/// A POSIX ACL entry tag: the owning group.
+pub const ACL_GROUP_OBJ: u16 = 0x04;
+/// A POSIX ACL entry tag: one named group.
+pub const ACL_GROUP: u16 = 0x08;
+/// A POSIX ACL entry tag: the mask.
+pub const ACL_MASK: u16 = 0x10;
+/// A POSIX ACL entry tag: everyone else.
+pub const ACL_OTHER: u16 = 0x20;
+
+/// One entry of Linux's `system.posix_acl_access` or
+/// `system.posix_acl_default` extended attribute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PosixAclEntry {
+    pub tag: u16,
+    pub perm: u16,
+    pub id: u32,
+}
+
+/// Decode a Linux POSIX ACL xattr value, reading every entry or refusing the
+/// whole value. A truncated value, another version, a perm outside the three
+/// permission bits, a tag out of canonical order, an id where Linux requires
+/// the undefined id (or the reverse), or a missing required entry refuses.
+pub fn decode_posix_acl(bytes: &[u8]) -> Result<Vec<PosixAclEntry>, Error> {
+    let _ = bytes;
+    Err(Error::invalid("POSIX ACL decoding is not implemented"))
+}
+
+/// Encode POSIX ACL entries into Linux's xattr value after validating them
+/// with the same rules [`decode_posix_acl`] applies to stored bytes.
+pub fn encode_posix_acl(entries: &[PosixAclEntry]) -> Result<Vec<u8>, Error> {
+    let _ = entries;
+    Err(Error::invalid("POSIX ACL encoding is not implemented"))
+}
+
 /// The first unevaluated Linux policy attribute among `eas`, named as the
 /// error or feature row names it.
 pub fn unsupported_policy_ea(eas: &[Ea]) -> Option<&'static str> {
@@ -669,5 +711,96 @@ mod tests {
             &[],
         )
         .is_err());
+    }
+
+    fn acl_entry(tag: u16, perm: u16, id: u32) -> PosixAclEntry {
+        PosixAclEntry { tag, perm, id }
+    }
+
+    fn acl_bytes(entries: &[(u16, u16, u32)]) -> Vec<u8> {
+        let mut out = POSIX_ACL_VERSION.to_le_bytes().to_vec();
+        for (tag, perm, id) in entries {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&perm.to_le_bytes());
+            out.extend_from_slice(&id.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn posix_acl_entries_round_trip_entry_for_entry() {
+        let entries = vec![
+            acl_entry(ACL_USER_OBJ, 6, POSIX_ACL_UNDEFINED_ID),
+            acl_entry(ACL_USER, 4, 1000),
+            acl_entry(ACL_GROUP_OBJ, 4, POSIX_ACL_UNDEFINED_ID),
+            acl_entry(ACL_GROUP, 2, 100),
+            acl_entry(ACL_MASK, 6, POSIX_ACL_UNDEFINED_ID),
+            acl_entry(ACL_OTHER, 0, POSIX_ACL_UNDEFINED_ID),
+        ];
+        let bytes = encode_posix_acl(&entries).expect("encode");
+        assert_eq!(decode_posix_acl(&bytes).expect("decode"), entries);
+        assert_eq!(
+            bytes,
+            acl_bytes(&[
+                (ACL_USER_OBJ, 6, POSIX_ACL_UNDEFINED_ID),
+                (ACL_USER, 4, 1000),
+                (ACL_GROUP_OBJ, 4, POSIX_ACL_UNDEFINED_ID),
+                (ACL_GROUP, 2, 100),
+                (ACL_MASK, 6, POSIX_ACL_UNDEFINED_ID),
+                (ACL_OTHER, 0, POSIX_ACL_UNDEFINED_ID),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_malformed_posix_acl_is_refused_whole() {
+        let minimal = [
+            (ACL_USER_OBJ, 6, POSIX_ACL_UNDEFINED_ID),
+            (ACL_GROUP_OBJ, 4, POSIX_ACL_UNDEFINED_ID),
+            (ACL_OTHER, 4, POSIX_ACL_UNDEFINED_ID),
+        ];
+        let mut bad_version = acl_bytes(&minimal);
+        bad_version[..4].copy_from_slice(&1u32.to_le_bytes());
+        let mut truncated = acl_bytes(&minimal);
+        truncated.pop();
+        let bad_perm = acl_bytes(&[
+            (ACL_USER_OBJ, 9, POSIX_ACL_UNDEFINED_ID),
+            (ACL_GROUP_OBJ, 4, POSIX_ACL_UNDEFINED_ID),
+            (ACL_OTHER, 4, POSIX_ACL_UNDEFINED_ID),
+        ]);
+        let out_of_order = acl_bytes(&[
+            (ACL_OTHER, 4, POSIX_ACL_UNDEFINED_ID),
+            (ACL_USER_OBJ, 6, POSIX_ACL_UNDEFINED_ID),
+            (ACL_GROUP_OBJ, 4, POSIX_ACL_UNDEFINED_ID),
+        ]);
+        let named_without_mask = acl_bytes(&[
+            (ACL_USER_OBJ, 6, POSIX_ACL_UNDEFINED_ID),
+            (ACL_USER, 4, 1000),
+            (ACL_GROUP_OBJ, 4, POSIX_ACL_UNDEFINED_ID),
+            (ACL_OTHER, 4, POSIX_ACL_UNDEFINED_ID),
+        ]);
+        let obj_with_id = acl_bytes(&[
+            (ACL_USER_OBJ, 6, 5),
+            (ACL_GROUP_OBJ, 4, POSIX_ACL_UNDEFINED_ID),
+            (ACL_OTHER, 4, POSIX_ACL_UNDEFINED_ID),
+        ]);
+        let missing_other = acl_bytes(&[
+            (ACL_USER_OBJ, 6, POSIX_ACL_UNDEFINED_ID),
+            (ACL_GROUP_OBJ, 4, POSIX_ACL_UNDEFINED_ID),
+        ]);
+        for (name, bytes) in [
+            ("version", bad_version),
+            ("truncated", truncated),
+            ("perm", bad_perm),
+            ("order", out_of_order),
+            ("mask", named_without_mask),
+            ("id", obj_with_id),
+            ("other", missing_other),
+        ] {
+            assert!(
+                decode_posix_acl(&bytes).is_err(),
+                "malformed ACL ({name}) must refuse"
+            );
+        }
     }
 }
