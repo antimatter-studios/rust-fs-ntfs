@@ -9,7 +9,7 @@ use std::path::Path;
 use fs_ntfs::block_io::PathIo;
 use fs_ntfs::facade::Filesystem;
 use fs_ntfs::metadata_manifest as manifest;
-use fs_ntfs::unix_metadata::UnixMetadata;
+use fs_ntfs::unix_metadata::{SpecialKind, UnixMetadata};
 use fs_ntfs::{mkfs, write};
 
 const VOLUME_BYTES: u64 = 16 << 20;
@@ -209,6 +209,114 @@ fn a_deleted_or_reused_record_is_refused_and_pruned() {
     assert_eq!(report.pruned_reused, vec![stale_entry.file_reference]);
     assert!(!pruned.entries.iter().any(|e| e == &stale_entry));
     assert!(write::read_unix_metadata(p, "/file").unwrap().is_empty());
+}
+
+#[test]
+fn a_reparse_point_and_special_file_manifest_restores_kind_and_device_metadata() {
+    let img = volume("special");
+    let p = Path::new(&img);
+    // A FIFO, a whiteout (character device 0:0), a block device and a symlink
+    // carry WSL metadata behind reparse tags the manifest must bind to.
+    write::create_special(p, "/", "fifo", SpecialKind::Fifo, 0, 0, 0o640).unwrap();
+    write::create_special(
+        p,
+        "/",
+        "whiteout",
+        SpecialKind::CharacterDevice,
+        0,
+        0,
+        0o020000,
+    )
+    .unwrap();
+    write::create_special(p, "/", "device", SpecialKind::BlockDevice, 8, 1, 0o060600).unwrap();
+    write::create_symlink(p, "/", "link", "/file", true).unwrap();
+    write::set_unix_metadata(p, "/fifo", &meta(Some(1000), Some(100), None)).unwrap();
+    write::set_unix_metadata(p, "/whiteout", &meta(Some(0), Some(0), None)).unwrap();
+    write::set_unix_metadata(p, "/device", &meta(Some(0), Some(6), None)).unwrap();
+    write::set_unix_metadata(p, "/link", &meta(Some(7), Some(7), None)).unwrap();
+
+    let before = manifest::snapshot(p, "/").unwrap();
+    assert_eq!(
+        before.entries.len(),
+        4,
+        "the FIFO, whiteout, device and symlink are snapshotted"
+    );
+    let encoded = manifest::encode(&before).unwrap();
+    assert_eq!(manifest::decode(&encoded).unwrap(), before);
+
+    // A Windows visit strips the supported EAs from every object. The device
+    // number is deliberately updated on /device and stays; the whiteout's
+    // missing 0:0 device number is restored.
+    for path in ["/fifo", "/whiteout", "/device", "/link"] {
+        strip_metadata(p, path);
+    }
+    write::remove_ea(p, "/device", b"$LXDEV").unwrap();
+    write::write_ea(
+        p,
+        "/device",
+        b"$LXDEV",
+        &fs_ntfs::unix_metadata::encode_lxdev(9, 2),
+        0,
+    )
+    .unwrap();
+    write::remove_ea(p, "/whiteout", b"$LXDEV").unwrap();
+
+    let report = manifest::restore_bytes(p, &encoded).unwrap();
+    assert_eq!(report.restored.len(), 4);
+    assert_eq!(
+        write::read_unix_metadata(p, "/fifo").unwrap(),
+        meta(Some(1000), Some(100), Some(0o010_640)),
+        "the FIFO's mode agrees with its WSL reparse tag"
+    );
+    assert_eq!(
+        write::read_unix_metadata(p, "/whiteout").unwrap(),
+        meta(Some(0), Some(0), Some(0o020_000)),
+        "the whiteout is a character device with no permissions"
+    );
+    assert_eq!(
+        write::read_lxdev(p, "/whiteout").unwrap(),
+        Some((0, 0)),
+        "the whiteout's missing device number is restored as 0:0"
+    );
+    assert_eq!(
+        write::read_unix_metadata(p, "/device").unwrap(),
+        meta(Some(0), Some(6), Some(0o060_600))
+    );
+    assert_eq!(
+        write::read_lxdev(p, "/device").unwrap(),
+        Some((9, 2)),
+        "a present device number is a deliberate update and is not replaced"
+    );
+    assert_eq!(
+        write::read_unix_metadata(p, "/link").unwrap(),
+        meta(Some(7), Some(7), None),
+        "a symlink's owner and group are restored without inventing a mode"
+    );
+    let again = manifest::restore(p, &before).unwrap();
+    assert!(again.restored.is_empty());
+    assert_eq!(again.already_present.len(), 4);
+}
+
+#[test]
+fn a_manifest_restore_refuses_a_reparse_tag_that_no_longer_matches_the_kind() {
+    let img = volume("special_kind");
+    let p = Path::new(&img);
+    write::create_special(p, "/", "fifo", SpecialKind::Fifo, 0, 0, 0o640).unwrap();
+    let m = manifest::snapshot(p, "/").unwrap();
+    assert_eq!(m.entries.len(), 1, "the FIFO is snapshotted");
+    strip_metadata(p, "/fifo");
+    write::write_reparse_point(p, "/fifo", fs_ntfs::record_build::reparse_tag::LX_CHR, &[])
+        .unwrap();
+    let before = image_bytes(&img);
+    assert!(
+        manifest::restore(p, &m).is_err(),
+        "a record that became another special-file kind is refused"
+    );
+    assert_eq!(
+        image_bytes(&img),
+        before,
+        "a mismatched reparse tag writes nothing"
+    );
 }
 
 #[test]
