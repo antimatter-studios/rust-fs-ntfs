@@ -349,6 +349,7 @@ impl Filesystem {
     pub fn read_dir_with(&self, path: &str, config: &AccessConfig) -> Result<Vec<DirEntry>, Error> {
         let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
         let current_rn = read::resolve_path(&mut io, path).map_err(Error::from)?;
+        refuse_mapping_only_policy_io(&mut io, current_rn, config)?;
         if let Some(token) = &config.token {
             crate::posix_mode::check_access_record_io(
                 &mut io,
@@ -426,6 +427,7 @@ impl Filesystem {
     ) -> Result<usize, Error> {
         let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
         let rec = read::resolve_path(&mut io, path).map_err(Error::from)?;
+        refuse_mapping_only_policy_io(&mut io, rec, config)?;
         if let Some(token) = &config.token {
             crate::posix_mode::check_access_record_io(
                 &mut io,
@@ -552,9 +554,15 @@ impl Filesystem {
         config: &AccessConfig,
         desired: u32,
     ) -> Result<(), Error> {
-        let Some(token) = &config.token else {
+        if config.token.is_none() {
+            if config.mapping.is_some() {
+                let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
+                let rec = read::resolve_path(&mut io, parent).map_err(Error::from)?;
+                crate::posix_mode::refuse_unsupported_policy_io(&mut io, rec)?;
+            }
             return Ok(());
-        };
+        }
+        let token = config.token.as_ref().expect("token checked above");
         let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
         let rec = read::resolve_path(&mut io, parent).map_err(Error::from)?;
         crate::posix_mode::check_access_record_io(&mut io, rec, token, desired)?;
@@ -619,9 +627,15 @@ impl Filesystem {
     /// the caller's class write and execute. Without a token the default path
     /// enforces neither.
     fn authorize_delete(&self, path: &str, config: &AccessConfig) -> Result<(), Error> {
-        let Some(token) = &config.token else {
+        if config.token.is_none() {
+            if config.mapping.is_some() {
+                let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
+                let rec = read::resolve_path(&mut io, path).map_err(Error::from)?;
+                crate::posix_mode::refuse_unsupported_policy_io(&mut io, rec)?;
+            }
             return Ok(());
-        };
+        }
+        let token = config.token.as_ref().expect("token checked above");
         let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
         let rec = read::resolve_path(&mut io, path).map_err(Error::from)?;
         crate::posix_mode::check_access_record_io(
@@ -709,9 +723,22 @@ impl Filesystem {
         new_parent: &str,
         config: &AccessConfig,
     ) -> Result<(), Error> {
-        let Some(token) = &config.token else {
+        if config.token.is_none() {
+            if config.mapping.is_some() {
+                let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
+                let source = read::resolve_path(&mut io, old_path).map_err(Error::from)?;
+                crate::posix_mode::refuse_unsupported_policy_io(&mut io, source)?;
+                let source_parent =
+                    read::resolve_path(&mut io, &parent_path_of(old_path)).map_err(Error::from)?;
+                crate::posix_mode::refuse_unsupported_policy_io(&mut io, source_parent)?;
+                let target_parent = read::resolve_path(&mut io, new_parent).map_err(Error::from)?;
+                if target_parent != source_parent {
+                    crate::posix_mode::refuse_unsupported_policy_io(&mut io, target_parent)?;
+                }
+            }
             return Ok(());
-        };
+        }
+        let token = config.token.as_ref().expect("token checked above");
         let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
         let source = read::resolve_path(&mut io, old_path).map_err(Error::from)?;
         let (_, record) = crate::mft_io::read_mft_record_io(&mut io, source)?;
@@ -905,6 +932,11 @@ impl Filesystem {
         posix: u16,
     ) -> Result<(), Error> {
         if config.token.is_none() {
+            if config.mapping.is_some() {
+                let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
+                let rec = read::resolve_path(&mut io, path).map_err(Error::from)?;
+                crate::posix_mode::refuse_unsupported_policy_io(&mut io, rec)?;
+            }
             return Ok(());
         }
         let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
@@ -977,6 +1009,10 @@ impl Filesystem {
                     &mut io, rec, mapping, token, 0o2,
                 )?;
             }
+        } else if config.mapping.is_some() {
+            let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
+            let rec = read::resolve_path(&mut io, path).map_err(Error::from)?;
+            crate::posix_mode::refuse_unsupported_policy_io(&mut io, rec)?;
         }
         write::write_named_stream(&self.image, path, stream_name, data).map_err(Error::from)?;
         self.strip_set_id_after_configured_data_write(path, config)
@@ -1015,6 +1051,10 @@ impl Filesystem {
                     crate::posix_mode::CLASS_WRITE,
                 )?;
             }
+        } else if config.mapping.is_some() {
+            let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
+            let rec = read::resolve_path(&mut io, path).map_err(Error::from)?;
+            crate::posix_mode::refuse_unsupported_policy_io(&mut io, rec)?;
         }
         write::delete_named_stream(&self.image, path, stream_name).map_err(Error::from)
     }
@@ -1098,6 +1138,10 @@ impl Filesystem {
         config: &AccessConfig,
     ) -> Result<u32, Error> {
         let mut io = PathIo::open_rw(&self.image).map_err(Error::from)?;
+        if config.token.is_none() && config.mapping.is_some() {
+            let rec = read::resolve_path(&mut io, path).map_err(Error::from)?;
+            crate::posix_mode::refuse_unsupported_policy_io(&mut io, rec)?;
+        }
         if let Some(token) = &config.token {
             let rec = read::resolve_path(&mut io, path).map_err(Error::from)?;
             crate::posix_mode::refuse_unsupported_policy_io(&mut io, rec)?;
@@ -1213,9 +1257,15 @@ impl Filesystem {
     /// supplied as well the file's explicit `$LXMOD` must grant the caller's
     /// class the write bit. Without a token the default path enforces neither.
     fn authorize_reparse_edit(&self, path: &str, config: &AccessConfig) -> Result<(), Error> {
-        let Some(token) = &config.token else {
+        if config.token.is_none() {
+            if config.mapping.is_some() {
+                let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
+                let rec = read::resolve_path(&mut io, path).map_err(Error::from)?;
+                crate::posix_mode::refuse_unsupported_policy_io(&mut io, rec)?;
+            }
             return Ok(());
-        };
+        }
+        let token = config.token.as_ref().expect("token checked above");
         let mut io = PathIo::open_ro(&self.image).map_err(Error::from)?;
         let rec = read::resolve_path(&mut io, path).map_err(Error::from)?;
         if crate::posix_mode::check_access_record_io(
@@ -1347,6 +1397,21 @@ impl Filesystem {
         self.inherit_setgid_after_configured_create(parent, basename, config, false)?;
         Ok(rec)
     }
+}
+
+/// Refuse an unevaluated Linux policy attribute on a record when an operation
+/// was configured with only a UID/GID mapping, so a configured operation never
+/// reports the default decision as effective. With a token the access check
+/// already performs the same refusal, and the default path is unchanged.
+fn refuse_mapping_only_policy_io<T: crate::block_io::BlockIo + ?Sized>(
+    io: &mut T,
+    record_number: u64,
+    config: &AccessConfig,
+) -> Result<(), Error> {
+    if config.token.is_none() && config.mapping.is_some() {
+        crate::posix_mode::refuse_unsupported_policy_io(io, record_number)?;
+    }
+    Ok(())
 }
 
 /// The parent directory of a POSIX path, as NTFS paths are spelled here.
