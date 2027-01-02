@@ -2672,6 +2672,157 @@ fn a_mapping_only_configured_stat_refuses_an_unsupported_linux_policy_attribute(
 }
 
 #[test]
+fn a_mapping_only_configured_operation_refuses_an_unsupported_linux_policy_attribute() {
+    let img = volume("unsupported_linux_policy_mapping_only_operations");
+    let sd = descriptor(
+        &descriptor_owner(),
+        &descriptor_group(),
+        &[ace(
+            0,
+            0,
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            &everyone_sid(),
+        )],
+    );
+    attach_descriptor(&img, "/file", &sd);
+    let config = AccessConfig::default().with_mapping(
+        SidMapping::new()
+            .with_user(1000, mapped_user())
+            .with_group(100, mapped_group()),
+    );
+    let fs = Filesystem::mount(&img).unwrap();
+    fs.mkdir("/", "dir").expect("mkdir /dir");
+    let mut buf = [0u8; 64];
+    assert_eq!(
+        fs.read_file_with("/file", 0, &mut buf, &config).unwrap(),
+        7,
+        "without a Linux policy attribute the mapping-only configuration reads the file"
+    );
+    assert!(
+        fs.read_dir_with("/dir", &config).is_ok(),
+        "without a Linux policy attribute the mapping-only configuration lists the directory"
+    );
+    write::write_ea(
+        Path::new(&img),
+        "/file",
+        b"system.posix_acl_default",
+        b"policy",
+        0,
+    )
+    .unwrap();
+    write::write_ea(
+        Path::new(&img),
+        "/dir",
+        b"system.posix_acl_default",
+        b"policy",
+        0,
+    )
+    .unwrap();
+    let before = sds::file_descriptor(Path::new(&img), "/file").expect("read descriptor");
+    let protect = [Edit::SetDaclProtected(true)];
+    for (operation, err) in [
+        (
+            "read",
+            fs.read_file_with("/file", 0, &mut buf, &config)
+                .map(|_| ())
+                .expect_err(
+                    "a configured read must not ignore an unevaluated Linux policy attribute",
+                ),
+        ),
+        (
+            "write",
+            fs.write_file_contents_with("/file", b"changed", &config)
+                .map(|_| ())
+                .expect_err(
+                    "a configured write must not ignore an unevaluated Linux policy attribute",
+                ),
+        ),
+        (
+            "truncate",
+            fs.truncate_with("/file", 3, &config)
+                .map(|_| ())
+                .expect_err(
+                    "a configured truncate must not ignore an unevaluated Linux policy attribute",
+                ),
+        ),
+        (
+            "rename",
+            fs.rename_with("/file", "other", &config)
+                .expect_err("a configured rename must not ignore an unevaluated Linux policy attribute"),
+        ),
+        (
+            "unlink",
+            fs.unlink_with("/file", &config)
+                .expect_err("a configured delete must not ignore an unevaluated Linux policy attribute"),
+        ),
+        (
+            "descriptor edit",
+            fs.edit_security_descriptor_with("/file", &protect, &config)
+                .map(|_| ())
+                .expect_err(
+                    "a configured descriptor edit must not ignore an unevaluated Linux policy attribute",
+                ),
+        ),
+        (
+            "listing",
+            fs.read_dir_with("/dir", &config)
+                .map(|_| ())
+                .expect_err(
+                    "a configured listing must not ignore an unevaluated Linux policy attribute",
+                ),
+        ),
+        (
+            "create",
+            fs.create_file_with("/dir", "child", &config)
+                .map(|_| ())
+                .expect_err(
+                    "a configured create must not ignore an unevaluated Linux policy attribute",
+                ),
+        ),
+    ] {
+        assert_eq!(err.kind(), Kind::Refused, "{operation}: {}", err.message());
+        assert!(
+            err.message().contains("system.posix_acl_default"),
+            "{operation}: the refusal names the attribute: {}",
+            err.message()
+        );
+    }
+    assert_eq!(
+        fs.stat("/file").unwrap().size,
+        7,
+        "a refusal leaves the file unchanged"
+    );
+    assert!(
+        fs.stat("/other").is_err(),
+        "a refused rename leaves the file in place"
+    );
+    assert_eq!(
+        sds::file_descriptor(Path::new(&img), "/file").expect("read descriptor"),
+        before,
+        "a refused descriptor edit leaves the descriptor unchanged"
+    );
+    assert!(
+        fs.stat("/dir/child").is_err(),
+        "a refused create leaves no name behind"
+    );
+    let n = fs
+        .read_file("/file", 0, &mut buf)
+        .expect("the default path leaves the file's descriptor and metadata alone");
+    assert_eq!(&buf[..n], b"payload");
+    write::remove_ea(Path::new(&img), "/file", b"system.posix_acl_default").unwrap();
+    write::remove_ea(Path::new(&img), "/dir", b"system.posix_acl_default").unwrap();
+    assert_eq!(
+        fs.read_file_with("/file", 0, &mut buf, &config).unwrap(),
+        7,
+        "removing the policy attribute restores the configured read"
+    );
+    assert!(
+        fs.read_dir_with("/dir", &config).is_ok(),
+        "removing the policy attribute restores the configured listing"
+    );
+}
+
+#[test]
 fn a_token_only_configured_access_refuses_a_malformed_explicit_lxmod() {
     let img = volume("malformed_lxmod_token_only");
     let sd = descriptor(
