@@ -3022,6 +3022,17 @@ jobs:
             --vm-host="${USERNAME}@localhost" \
             --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
             --vm-workdir=C:/rust-fs-ntfs-matrix
+      # The four WSL special-file kinds and a whiteout created here: each
+      # carries its WSL reparse tag, explicit $LXMOD mode and, for a
+      # device, its 4-byte $LXDEV device number. chkdsk grades the volume
+      # Clean (#1586, ACCESS-11, SRC-1196).
+      - name: Validate WSL special files and a whiteout on Windows
+        shell: bash
+        run: |
+          bash scripts/run-matrix.sh mac-format-mac-special-files-win-chkdsk \
+            --vm-host="${USERNAME}@localhost" \
+            --ssh-key="$(cygpath -m ~/.ssh/rust-ntfs-matrix)" \
+            --vm-workdir=C:/rust-fs-ntfs-matrix
       # Files whose object ids Windows indexed past $O's root, unlinked
       # here: chkdsk grades that their entries left the index (#571).
       - name: Validate unlinking files with object ids in a spilled index

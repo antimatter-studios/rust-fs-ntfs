@@ -25,6 +25,7 @@
 //!   times      Set a file's four `$STANDARD_INFORMATION` times.
 //!   security-id  Point a file at a descriptor already in `$Secure`.
 //!   security-edit  Plan and write an edit to a file's security descriptor.
+//!   special      Create a WSL special file or whiteout.
 //!
 //! Single binary so distribution (GitHub releases, Homebrew taps) ships
 //! one artefact rather than four. Each subcommand lives in its own
@@ -51,6 +52,7 @@ mod security_edit;
 mod security_id;
 mod set_dirty;
 mod sparse;
+mod special;
 mod stream;
 mod symlink;
 mod times;
@@ -85,6 +87,7 @@ Subcommands:
   times      Set a file's creation, modification, change and access times.
   security-id  Point a file at a security descriptor already in $Secure.
   security-edit  Plan and write an edit to a file's security descriptor.
+  special      Create a WSL special file or whiteout.
 
 Run `rust-ntfs <subcommand> --help` for per-subcommand options.
 
@@ -124,6 +127,7 @@ fn main() -> ExitCode {
         "times" => times::run(rest),
         "security-id" => security_id::run(rest),
         "security-edit" => security_edit::run(rest),
+        "special" => special::run(rest),
         "-h" | "--help" => {
             print!("{HELP}");
             ExitCode::SUCCESS

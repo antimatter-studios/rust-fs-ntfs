@@ -317,6 +317,15 @@ host = "host"
 command = "{binary} symlink {image_dir}/{run_id}/{scenario.image} {step.parent} {step.basename} {step.target}"
 expect_exit = 0
 
+[ops.mac-create-special]
+# Create the four WSL special-file kinds and a whiteout under `parent`
+# through `rust-ntfs special`: each carries its WSL reparse tag, explicit
+# $LXMOD mode and, for a device, its 4-byte $LXDEV device number
+# (#1196, #1586 ACCESS-11).
+host = "host"
+command = "bash scripts/mac-create-special.sh {binary} {image_dir}/{run_id}/{scenario.image} {step.parent}"
+expect_exit = 0
+
 [ops.mac-objid]
 # rust-ntfs objid takes (image, path, object-id as 32 hex digits) and
 # writes the file's $OBJECT_ID. An object id has an entry in

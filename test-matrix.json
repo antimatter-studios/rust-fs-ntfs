@@ -1926,6 +1926,39 @@
       "image": "nfs-mac-format-mac-symlink-win-chkdsk.img",
       "_notes": "A symbolic link this crate makes is a reparse point, which $Extend\\$Reparse:$R indexes by tag and file reference. chkdsk grades that the index has its entry (#478)."
     },
+    "mac-format-mac-special-files-win-chkdsk": {
+      "status": "pending",
+      "volume_params": {
+        "size_mib": 256,
+        "label": "WSLSPECIAL",
+        "alloc_unit_size": 4096
+      },
+      "recipe": [
+        {
+          "op": "init-image"
+        },
+        {
+          "op": "mac-format"
+        },
+        {
+          "op": "mac-create-special",
+          "parent": "/"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/{scenario.image}",
+          "dest": "{vm.workdir}/{scenario.image}"
+        },
+        {
+          "op": "win-chkdsk",
+          "modes": "readonly,/scan",
+          "verdict_shape": "Clean",
+          "keep_image": "false"
+        }
+      ],
+      "image": "nfs-mac-format-mac-special-files-win-chkdsk.img",
+      "_notes": "This crate formats the volume and creates a WSL FIFO, socket, character device 1:3, block device 8:1 and whiteout (character device 0:0), each with its WSL reparse tag, explicit $LXMOD mode and, for a device, its 4-byte $LXDEV device number. Windows chkdsk grades the volume Clean in readonly and /scan (#1586, ACCESS-11, SRC-1196)."
+    },
     "mac-format-mac-objid-win-chkdsk": {
       "status": "pending",
       "volume_params": {
